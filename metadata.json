@@ -1,0 +1,6 @@
+{
+  "name": "ميزان POS | نظام نقاط البيع متعدد الفروع والشركات",
+  "description": "نظام نقاط بيع احترافي للهايبرماركت متعدد الفروع والشركات والصلاحيات، يعمل دون اتصال PWA مع طباعة حرارية وملصقات متقدمة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

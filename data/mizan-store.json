@@ -1,0 +1,1561 @@
+{
+  "tenants": [
+    {
+      "id": "tenant_nakheel",
+      "name": "أسواق النخيل هايبرماركت",
+      "slug": "nakheel",
+      "domain": "nakheel.mizan-pos.local",
+      "plan": "enterprise",
+      "status": "active",
+      "isolationMode": "shared_db",
+      "subscriptionEndsAt": "2027-12-31",
+      "vapidPublicKey": "BPxK9v4tN2qL8mZ1wR5yT0uH7jF3cV6bN8mK2pL9sW4dX1qA3zC5vB7nM9kP2wR4",
+      "vapidPrivateKeyMasked": "••••••••••••••9sW4dX",
+      "logoSvgColor": "#0F766E",
+      "settings": {
+        "currency": "د.ك",
+        "decimals": 3,
+        "taxRate": 0,
+        "receiptWidth": "80mm",
+        "receiptHeader": "أسواق النخيل هايبرماركت — جودة وطزاجة كل يوم",
+        "receiptFooter": "شكراً لتسوقكم معنا · الاستبدال خلال 14 يوماً مع الفاتورة",
+        "printerConnection": "qz_tray",
+        "printerIp": "192.168.1.210",
+        "printerPort": 9100,
+        "lowStockDefaultThreshold": 12,
+        "expenseAlertThreshold": 100,
+        "pendingSyncAlertMinutes": 15,
+        "offlineShiftAllowed": true,
+        "allowNegativeStock": false,
+        "scaleBarcodePrefixes": [
+          "20",
+          "21",
+          "22",
+          "27",
+          "28",
+          "29"
+        ]
+      },
+      "createdAt": "2025-02-01T08:00:00.000Z"
+    }
+  ],
+  "branches": [
+    {
+      "id": "br_nakheel_salmiya",
+      "tenantId": "tenant_nakheel",
+      "name": "الفرع الرئيسي - السالمية",
+      "code": "SLM-01",
+      "phone": "+965 2571 0011",
+      "address": "شارع سالم المبارك، قطعة 4",
+      "printerIp": "192.168.1.210",
+      "defaultLabelTemplateId": "tpl_50x30",
+      "active": true
+    },
+    {
+      "id": "br_nakheel_hawalli",
+      "tenantId": "tenant_nakheel",
+      "name": "فرع حولي التجاري",
+      "code": "HWL-02",
+      "phone": "+965 2261 4490",
+      "address": "شارع بيروت، مجمع النور",
+      "printerIp": "192.168.2.215",
+      "defaultLabelTemplateId": "tpl_38x25",
+      "active": true
+    },
+    {
+      "id": "br_nakheel_farwaniya",
+      "tenantId": "tenant_nakheel",
+      "name": "فرع الفروانية",
+      "code": "FRW-03",
+      "phone": "+965 2472 8810",
+      "address": "شارع حبيب مناور",
+      "printerIp": "192.168.3.220",
+      "defaultLabelTemplateId": "tpl_50x30",
+      "active": true
+    }
+  ],
+  "users": [
+    {
+      "id": "usr_super",
+      "tenantId": "tenant_nakheel",
+      "branchId": "all",
+      "name": "سلطان العتيبي",
+      "email": "super@mizan-pos.local",
+      "role": "super_admin",
+      "pinCode": "1000",
+      "active": true
+    },
+    {
+      "id": "usr_nakheel_mgr",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "name": "فهد الدوسري",
+      "email": "fahad@nakheel.local",
+      "role": "branch_manager",
+      "pinCode": "2020",
+      "active": true
+    },
+    {
+      "id": "usr_nakheel_cashier1",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "name": "أحمد الشمري",
+      "email": "ahmed@nakheel.local",
+      "role": "cashier",
+      "pinCode": "3030",
+      "active": true
+    },
+    {
+      "id": "usr_nakheel_cashier2",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_hawalli",
+      "name": "مريم العنزي",
+      "email": "mariam@nakheel.local",
+      "role": "cashier",
+      "pinCode": "4040",
+      "active": true
+    },
+    {
+      "id": "usr_nakheel_wh",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "name": "سعد المطيري",
+      "email": "saad@nakheel.local",
+      "role": "warehouse",
+      "pinCode": "5050",
+      "active": true
+    }
+  ],
+  "categories": [
+    {
+      "id": "cat_fresh",
+      "tenantId": "tenant_nakheel",
+      "parentId": null,
+      "name": "الأغذية الطازجة والمخبوزات",
+      "sortOrder": 1
+    },
+    {
+      "id": "cat_fresh_oil",
+      "tenantId": "tenant_nakheel",
+      "parentId": "cat_fresh",
+      "name": "زيوت ومخبوزات",
+      "sortOrder": 2
+    },
+    {
+      "id": "cat_dairy",
+      "tenantId": "tenant_nakheel",
+      "parentId": null,
+      "name": "الألبان والمشروبات",
+      "sortOrder": 3
+    },
+    {
+      "id": "cat_dairy_milk",
+      "tenantId": "tenant_nakheel",
+      "parentId": "cat_dairy",
+      "name": "حليب وعصائر",
+      "sortOrder": 4
+    },
+    {
+      "id": "cat_pantry",
+      "tenantId": "tenant_nakheel",
+      "parentId": null,
+      "name": "المواد التموينية والقهوة",
+      "sortOrder": 5
+    },
+    {
+      "id": "cat_home",
+      "tenantId": "tenant_nakheel",
+      "parentId": null,
+      "name": "العناية المنزلية",
+      "sortOrder": 6
+    }
+  ],
+  "units": [
+    {
+      "id": "unit_pcs",
+      "tenantId": "tenant_nakheel",
+      "name": "حبة",
+      "shortName": "حبة"
+    },
+    {
+      "id": "unit_btl",
+      "tenantId": "tenant_nakheel",
+      "name": "عبوة",
+      "shortName": "عبوة"
+    },
+    {
+      "id": "unit_kg",
+      "tenantId": "tenant_nakheel",
+      "name": "كيلوجرام",
+      "shortName": "كجم"
+    },
+    {
+      "id": "unit_ctn",
+      "tenantId": "tenant_nakheel",
+      "name": "كرتون",
+      "shortName": "كرتون"
+    }
+  ],
+  "products": [
+    {
+      "id": "prd_olive_oil",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_fresh_oil",
+      "name": "زيت زيتون بكر ممتاز عضوي",
+      "imageUrl": "/src/assets/images/pos_fresh_grocery_1797162205152.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli",
+        "br_nakheel_farwaniya"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_olive_750",
+          "sku": "OLV-750",
+          "barcode": "6291041500211",
+          "name": "زجاجة 750 مل",
+          "unitId": "unit_btl",
+          "cost": 2.1,
+          "price": 3.25,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 64,
+            "br_nakheel_hawalli": 32,
+            "br_nakheel_farwaniya": 18
+          },
+          "lowStockThreshold": 15
+        },
+        {
+          "id": "var_olive_ctn",
+          "sku": "OLV-CTN6",
+          "barcode": "6291041500228",
+          "name": "كرتون 6 زجاجات",
+          "unitId": "unit_ctn",
+          "cost": 12,
+          "price": 18.5,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 14,
+            "br_nakheel_hawalli": 6,
+            "br_nakheel_farwaniya": 4
+          },
+          "lowStockThreshold": 5
+        }
+      ]
+    },
+    {
+      "id": "prd_artisan_bread",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_fresh",
+      "name": "خبز ساور دو فرنسي طازج",
+      "imageUrl": "/src/assets/images/pos_fresh_grocery_1797162205152.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_bread_600",
+          "sku": "BRD-600",
+          "barcode": "6291041500310",
+          "name": "رغيف 600 جم",
+          "unitId": "unit_pcs",
+          "cost": 0.45,
+          "price": 0.95,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 28,
+            "br_nakheel_hawalli": 9
+          },
+          "lowStockThreshold": 12
+        }
+      ]
+    },
+    {
+      "id": "prd_milk",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_dairy_milk",
+      "name": "حليب طازج كامل الدسم المراعي",
+      "imageUrl": "/src/assets/images/pos_dairy_drinks_1797162205239.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli",
+        "br_nakheel_farwaniya"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_milk_1l",
+          "sku": "MLK-1000",
+          "barcode": "6281007040013",
+          "name": "عبوة 1 لتر",
+          "unitId": "unit_btl",
+          "cost": 0.38,
+          "price": 0.55,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 140,
+            "br_nakheel_hawalli": 85,
+            "br_nakheel_farwaniya": 50
+          },
+          "lowStockThreshold": 25
+        },
+        {
+          "id": "var_milk_2l",
+          "sku": "MLK-2000",
+          "barcode": "6281007040020",
+          "name": "جالون 2 لتر",
+          "unitId": "unit_btl",
+          "cost": 0.72,
+          "price": 1.05,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 75,
+            "br_nakheel_hawalli": 42,
+            "br_nakheel_farwaniya": 20
+          },
+          "lowStockThreshold": 15
+        }
+      ]
+    },
+    {
+      "id": "prd_orange_juice",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_dairy_milk",
+      "name": "عصير برتقال طبيعي معصور 100%",
+      "imageUrl": "/src/assets/images/pos_dairy_drinks_1797162205239.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli",
+        "br_nakheel_farwaniya"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_oj_1l",
+          "sku": "OJC-1000",
+          "barcode": "6281007041126",
+          "name": "1 لتر مبرد",
+          "unitId": "unit_btl",
+          "cost": 0.65,
+          "price": 1.15,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 52,
+            "br_nakheel_hawalli": 19,
+            "br_nakheel_farwaniya": 8
+          },
+          "lowStockThreshold": 12
+        }
+      ]
+    },
+    {
+      "id": "prd_coffee",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_pantry",
+      "name": "بن مختص محمص سومطرة",
+      "imageUrl": "/src/assets/images/pos_coffee_pantry_1797162205018.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_coffee_340",
+          "sku": "COF-340",
+          "barcode": "6291041500884",
+          "name": "حبوب كاملة 340 جم",
+          "unitId": "unit_pcs",
+          "cost": 2.4,
+          "price": 3.95,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 38,
+            "br_nakheel_hawalli": 11
+          },
+          "lowStockThreshold": 12
+        }
+      ]
+    },
+    {
+      "id": "prd_rice",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_pantry",
+      "name": "أرز بسمتي هندي فاخر طويل الحبة",
+      "imageUrl": "/src/assets/images/pos_coffee_pantry_1797162205018.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli",
+        "br_nakheel_farwaniya"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_rice_5kg",
+          "sku": "RIC-5KG",
+          "barcode": "6291041500914",
+          "name": "خيشة 5 كجم",
+          "unitId": "unit_kg",
+          "cost": 2.8,
+          "price": 4.45,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 92,
+            "br_nakheel_hawalli": 48,
+            "br_nakheel_farwaniya": 31
+          },
+          "lowStockThreshold": 20
+        },
+        {
+          "id": "var_rice_10kg",
+          "sku": "RIC-10KG",
+          "barcode": "6291041500921",
+          "name": "خيشة 10 كجم",
+          "unitId": "unit_kg",
+          "cost": 5.4,
+          "price": 8.5,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 40,
+            "br_nakheel_hawalli": 22,
+            "br_nakheel_farwaniya": 14
+          },
+          "lowStockThreshold": 10
+        }
+      ]
+    },
+    {
+      "id": "prd_detergent",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_home",
+      "name": "منظف ملابس نباتي مركز باللافندر",
+      "imageUrl": "/src/assets/images/pos_household_care_1797162205824.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli",
+        "br_nakheel_farwaniya"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_det_1l",
+          "sku": "DET-1000",
+          "barcode": "6291041501102",
+          "name": "عبوة 1 لتر",
+          "unitId": "unit_btl",
+          "cost": 1.3,
+          "price": 2.25,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 46,
+            "br_nakheel_hawalli": 29,
+            "br_nakheel_farwaniya": 17
+          },
+          "lowStockThreshold": 12
+        }
+      ]
+    },
+    {
+      "id": "prd_dish_soap",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_home",
+      "name": "سائل جلي عضوي بملح البحر والليمون",
+      "imageUrl": "/src/assets/images/pos_household_care_1797162205824.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_soap_500",
+          "sku": "SOP-500",
+          "barcode": "6291041501195",
+          "name": "ضغاط 500 مل",
+          "unitId": "unit_btl",
+          "cost": 0.75,
+          "price": 1.35,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 8,
+            "br_nakheel_hawalli": 19
+          },
+          "lowStockThreshold": 12
+        }
+      ]
+    },
+    {
+      "id": "prd_cheese_feta",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_dairy",
+      "name": "جبن فيتا أبيض طازج (ميزان)",
+      "imageUrl": "/src/assets/images/pos_dairy_drinks_1797162205239.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli",
+        "br_nakheel_farwaniya"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_feta_kg",
+          "sku": "WGT-101",
+          "barcode": "2000101000000",
+          "pluCode": "00101",
+          "isWeighable": true,
+          "name": "وزن بالكيلوجرام",
+          "unitId": "unit_kg",
+          "cost": 1.8,
+          "price": 2.85,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 42.5,
+            "br_nakheel_hawalli": 25,
+            "br_nakheel_farwaniya": 15
+          },
+          "lowStockThreshold": 10
+        }
+      ]
+    },
+    {
+      "id": "prd_tomato_kg",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_fresh",
+      "name": "طماطم عضوية طازجة (ميزان)",
+      "imageUrl": "/src/assets/images/pos_fresh_grocery_1797162205152.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli",
+        "br_nakheel_farwaniya"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_tomato_kg",
+          "sku": "WGT-102",
+          "barcode": "2000102000000",
+          "pluCode": "00102",
+          "isWeighable": true,
+          "name": "وزن بالكيلوجرام",
+          "unitId": "unit_kg",
+          "cost": 0.35,
+          "price": 0.65,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 85,
+            "br_nakheel_hawalli": 50,
+            "br_nakheel_farwaniya": 30
+          },
+          "lowStockThreshold": 15
+        }
+      ]
+    },
+    {
+      "id": "prd_nuts_kg",
+      "tenantId": "tenant_nakheel",
+      "categoryId": "cat_pantry",
+      "name": "مكسرات مشكلة محمصة فاخرة (ميزان)",
+      "imageUrl": "/src/assets/images/pos_coffee_pantry_1797162205018.jpg",
+      "branchIds": [
+        "br_nakheel_salmiya",
+        "br_nakheel_hawalli",
+        "br_nakheel_farwaniya"
+      ],
+      "active": true,
+      "variants": [
+        {
+          "id": "var_nuts_kg",
+          "sku": "WGT-103",
+          "barcode": "2000103000000",
+          "pluCode": "00103",
+          "isWeighable": true,
+          "name": "وزن بالكيلوجرام",
+          "unitId": "unit_kg",
+          "cost": 4.2,
+          "price": 6.5,
+          "stockByBranch": {
+            "br_nakheel_salmiya": 28,
+            "br_nakheel_hawalli": 18,
+            "br_nakheel_farwaniya": 12
+          },
+          "lowStockThreshold": 8
+        }
+      ]
+    }
+  ],
+  "paymentMethods": [
+    {
+      "id": "pm_cash",
+      "tenantId": "tenant_nakheel",
+      "name": "نقدي",
+      "type": "cash",
+      "active": true,
+      "sortOrder": 1
+    },
+    {
+      "id": "pm_knet",
+      "tenantId": "tenant_nakheel",
+      "name": "كي نت",
+      "type": "knet",
+      "active": true,
+      "sortOrder": 2
+    },
+    {
+      "id": "pm_visa",
+      "tenantId": "tenant_nakheel",
+      "name": "فيزا / ماستركارد",
+      "type": "card",
+      "active": true,
+      "sortOrder": 3
+    },
+    {
+      "id": "pm_credit",
+      "tenantId": "tenant_nakheel",
+      "name": "آجل عملاء",
+      "type": "credit",
+      "active": true,
+      "sortOrder": 4
+    }
+  ],
+  "customers": [
+    {
+      "id": "cus_1",
+      "tenantId": "tenant_nakheel",
+      "name": "عبدالرحمن الفضلي",
+      "phone": "99887766",
+      "loyaltyPoints": 420,
+      "totalSpent": 184.5,
+      "createdAt": "2026-12-06T03:16:34.298Z"
+    },
+    {
+      "id": "cus_2",
+      "tenantId": "tenant_nakheel",
+      "name": "نورة السبيعي",
+      "phone": "66554433",
+      "loyaltyPoints": 185,
+      "totalSpent": 76.25,
+      "createdAt": "2026-12-10T11:16:34.298Z"
+    }
+  ],
+  "shifts": [
+    {
+      "id": "shf_salmiya_open",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "userId": "usr_nakheel_cashier1",
+      "userName": "أحمد الشمري",
+      "status": "open",
+      "openingCash": 50,
+      "closingCash": null,
+      "expectedCash": 83.85,
+      "totalSales": 43.6,
+      "totalReturns": 0,
+      "totalExpenses": 5.5,
+      "invoiceCount": 2,
+      "openedAt": "2026-12-14T07:16:34.298Z",
+      "closedAt": null,
+      "events": [
+        {
+          "id": "ev_1",
+          "type": "opened",
+          "description": "فتح وردية برصيد افتتاحي",
+          "amount": 50,
+          "createdAt": "2026-12-14T07:16:34.298Z"
+        },
+        {
+          "id": "ev_2",
+          "type": "sale",
+          "description": "فاتورة INV-SLM-1001",
+          "amount": 14.25,
+          "createdAt": "2026-12-14T08:04:34.298Z"
+        },
+        {
+          "id": "ev_3",
+          "type": "expense",
+          "description": "مصروف أكياس تغليف طارئة",
+          "amount": -5.5,
+          "createdAt": "2026-12-14T09:10:34.298Z"
+        },
+        {
+          "id": "ev_4",
+          "type": "sale",
+          "description": "فاتورة INV-SLM-1002",
+          "amount": 29.35,
+          "createdAt": "2026-12-14T10:16:34.298Z"
+        }
+      ]
+    },
+    {
+      "id": "shf_hawalli_open",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_hawalli",
+      "userId": "usr_nakheel_cashier2",
+      "userName": "مريم العنزي",
+      "status": "open",
+      "openingCash": 30,
+      "closingCash": null,
+      "expectedCash": 30,
+      "totalSales": 23.75,
+      "totalReturns": 0,
+      "totalExpenses": 0,
+      "invoiceCount": 1,
+      "openedAt": "2026-12-14T08:16:34.298Z",
+      "closedAt": null,
+      "events": [
+        {
+          "id": "ev_h1",
+          "type": "opened",
+          "description": "فتح وردية برصيد افتتاحي",
+          "amount": 30,
+          "createdAt": "2026-12-14T08:16:34.298Z"
+        },
+        {
+          "id": "ev_h2",
+          "type": "sale",
+          "description": "فاتورة INV-HWL-2001",
+          "amount": 23.75,
+          "createdAt": "2026-12-14T09:46:34.298Z"
+        }
+      ]
+    },
+    {
+      "id": "shf_salmiya_closed",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "userId": "usr_nakheel_mgr",
+      "userName": "فهد الدوسري",
+      "status": "closed",
+      "openingCash": 50,
+      "closingCash": 162.4,
+      "expectedCash": 162.4,
+      "totalSales": 128.4,
+      "totalReturns": 4,
+      "totalExpenses": 12,
+      "invoiceCount": 11,
+      "openedAt": "2026-12-13T09:16:34.298Z",
+      "closedAt": "2026-12-13T17:16:34.298Z",
+      "events": [
+        {
+          "id": "ev_c1",
+          "type": "opened",
+          "description": "فتح وردية الأمس",
+          "amount": 50,
+          "createdAt": "2026-12-13T09:16:34.298Z"
+        },
+        {
+          "id": "ev_c2",
+          "type": "closed",
+          "description": "إغلاق وردية مطابق تماماً",
+          "amount": 162.4,
+          "createdAt": "2026-12-13T17:16:34.298Z"
+        }
+      ]
+    }
+  ],
+  "invoices": [
+    {
+      "id": "inv_1001",
+      "uuid": "5e29f1a0-1122-4a8e-9b10-100000001001",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "shiftId": "shf_salmiya_open",
+      "userId": "usr_nakheel_cashier1",
+      "userName": "أحمد الشمري",
+      "customerId": "cus_1",
+      "customerName": "عبدالرحمن الفضلي",
+      "invoiceNumber": "INV-SLM-1001",
+      "type": "sale",
+      "status": "completed",
+      "subtotal": 14.25,
+      "discount": 0,
+      "tax": 0,
+      "netTotal": 14.25,
+      "items": [
+        {
+          "productId": "prd_olive_oil",
+          "variantId": "var_olive_750",
+          "productName": "زيت زيتون بكر ممتاز عضوي",
+          "variantName": "زجاجة 750 مل",
+          "unitName": "عبوة",
+          "barcode": "6291041500211",
+          "qty": 2,
+          "unitPrice": 3.25,
+          "cost": 2.1,
+          "lineTotal": 6.5
+        },
+        {
+          "productId": "prd_rice",
+          "variantId": "var_rice_5kg",
+          "productName": "أرز بسمتي هندي فاخر طويل الحبة",
+          "variantName": "خيشة 5 كجم",
+          "unitName": "كجم",
+          "barcode": "6291041500914",
+          "qty": 1,
+          "unitPrice": 4.45,
+          "cost": 2.8,
+          "lineTotal": 4.45
+        },
+        {
+          "productId": "prd_milk",
+          "variantId": "var_milk_1l",
+          "productName": "حليب طازج كامل الدسم المراعي",
+          "variantName": "عبوة 1 لتر",
+          "unitName": "عبوة",
+          "barcode": "6281007040013",
+          "qty": 6,
+          "unitPrice": 0.55,
+          "cost": 0.38,
+          "lineTotal": 3.3
+        }
+      ],
+      "payments": [
+        {
+          "paymentMethodId": "pm_cash",
+          "methodName": "نقدي",
+          "amount": 10
+        },
+        {
+          "paymentMethodId": "pm_knet",
+          "methodName": "كي نت",
+          "amount": 4.25
+        }
+      ],
+      "createdOffline": false,
+      "syncStatus": "synced",
+      "deviceId": "POS-SLM-TERM-01",
+      "createdAt": "2026-12-14T08:04:34.298Z"
+    },
+    {
+      "id": "inv_1002",
+      "uuid": "5e29f1a0-1122-4a8e-9b10-100000001002",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "shiftId": "shf_salmiya_open",
+      "userId": "usr_nakheel_cashier1",
+      "userName": "أحمد الشمري",
+      "customerId": null,
+      "customerName": null,
+      "invoiceNumber": "INV-SLM-1002",
+      "type": "sale",
+      "status": "completed",
+      "subtotal": 30.35,
+      "discount": 1,
+      "tax": 0,
+      "netTotal": 29.35,
+      "items": [
+        {
+          "productId": "prd_olive_oil",
+          "variantId": "var_olive_ctn",
+          "productName": "زيت زيتون بكر ممتاز عضوي",
+          "variantName": "كرتون 6 زجاجات",
+          "unitName": "كرتون",
+          "barcode": "6291041500228",
+          "qty": 1,
+          "unitPrice": 18.5,
+          "cost": 12,
+          "lineTotal": 18.5
+        },
+        {
+          "productId": "prd_coffee",
+          "variantId": "var_coffee_340",
+          "productName": "بن مختص محمص سومطرة",
+          "variantName": "حبوب كاملة 340 جم",
+          "unitName": "حبة",
+          "barcode": "6291041500884",
+          "qty": 3,
+          "unitPrice": 3.95,
+          "cost": 2.4,
+          "lineTotal": 11.85
+        }
+      ],
+      "payments": [
+        {
+          "paymentMethodId": "pm_cash",
+          "methodName": "نقدي",
+          "amount": 29.35
+        }
+      ],
+      "createdOffline": false,
+      "syncStatus": "synced",
+      "deviceId": "POS-SLM-TERM-01",
+      "createdAt": "2026-12-14T10:16:34.298Z"
+    },
+    {
+      "id": "inv_2001",
+      "uuid": "5e29f1a0-1122-4a8e-9b10-100000002001",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_hawalli",
+      "shiftId": "shf_hawalli_open",
+      "userId": "usr_nakheel_cashier2",
+      "userName": "مريم العنزي",
+      "customerId": "cus_2",
+      "customerName": "نورة السبيعي",
+      "invoiceNumber": "INV-HWL-2001",
+      "type": "sale",
+      "status": "completed",
+      "subtotal": 23.75,
+      "discount": 0,
+      "tax": 0,
+      "netTotal": 23.75,
+      "items": [
+        {
+          "productId": "prd_rice",
+          "variantId": "var_rice_10kg",
+          "productName": "أرز بسمتي هندي فاخر طويل الحبة",
+          "variantName": "خيشة 10 كجم",
+          "unitName": "كجم",
+          "barcode": "6291041500921",
+          "qty": 2,
+          "unitPrice": 8.5,
+          "cost": 5.4,
+          "lineTotal": 17
+        },
+        {
+          "productId": "prd_detergent",
+          "variantId": "var_det_1l",
+          "productName": "منظف ملابس نباتي مركز باللافندر",
+          "variantName": "عبوة 1 لتر",
+          "unitName": "عبوة",
+          "barcode": "6291041501102",
+          "qty": 3,
+          "unitPrice": 2.25,
+          "cost": 1.3,
+          "lineTotal": 6.75
+        }
+      ],
+      "payments": [
+        {
+          "paymentMethodId": "pm_knet",
+          "methodName": "كي نت",
+          "amount": 23.75
+        }
+      ],
+      "createdOffline": false,
+      "syncStatus": "synced",
+      "deviceId": "POS-HWL-TERM-01",
+      "createdAt": "2026-12-14T09:46:34.298Z"
+    }
+  ],
+  "suppliers": [
+    {
+      "id": "sup_gulf_foods",
+      "tenantId": "tenant_nakheel",
+      "name": "شركة الخليج للتوريدات الغذائية",
+      "phone": "+965 2481 9920",
+      "taxNumber": "KW-TRD-88124",
+      "openingBalance": 450
+    },
+    {
+      "id": "sup_clean_pro",
+      "tenantId": "tenant_nakheel",
+      "name": "مؤسسة النقاء للمنظفات والمستهلكات",
+      "phone": "+965 2475 3310",
+      "taxNumber": "KW-TRD-44910",
+      "openingBalance": 120
+    }
+  ],
+  "purchases": [
+    {
+      "id": "pur_101",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "supplierId": "sup_gulf_foods",
+      "supplierName": "شركة الخليج للتوريدات الغذائية",
+      "referenceNo": "PO-2026-081",
+      "type": "purchase",
+      "totalAmount": 210,
+      "paidAmount": 150,
+      "items": [
+        {
+          "productId": "prd_olive_oil",
+          "variantId": "var_olive_750",
+          "productName": "زيت زيتون بكر ممتاز عضوي",
+          "variantName": "زجاجة 750 مل",
+          "qty": 50,
+          "unitCost": 2.1,
+          "lineTotal": 105
+        },
+        {
+          "productId": "prd_rice",
+          "variantId": "var_rice_5kg",
+          "productName": "أرز بسمتي هندي فاخر طويل الحبة",
+          "variantName": "خيشة 5 كجم",
+          "qty": 37.5,
+          "unitCost": 2.8,
+          "lineTotal": 105
+        }
+      ],
+      "createdAt": "2026-12-13T05:16:34.298Z",
+      "userId": "usr_nakheel_wh",
+      "userName": "سعد المطيري"
+    },
+    {
+      "id": "pur_102",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "supplierId": "sup_gulf_foods",
+      "supplierName": "شركة الخليج للتوريدات الغذائية",
+      "referenceNo": "PR-2026-014",
+      "type": "purchase_return",
+      "totalAmount": 21,
+      "paidAmount": 0,
+      "items": [
+        {
+          "productId": "prd_olive_oil",
+          "variantId": "var_olive_750",
+          "productName": "زيت زيتون بكر ممتاز عضوي",
+          "variantName": "زجاجة 750 مل",
+          "qty": 10,
+          "unitCost": 2.1,
+          "lineTotal": 21
+        }
+      ],
+      "createdAt": "2026-12-13T13:16:34.298Z",
+      "userId": "usr_nakheel_wh",
+      "userName": "سعد المطيري"
+    }
+  ],
+  "warehouseInvoices": [
+    {
+      "id": "whi_open_slm_01",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "referenceNo": "WH-OPN-SLM-001",
+      "type": "opening_balance",
+      "notes": "رصيد افتتاحي لمخزن الفرع الرئيسي - السالمية",
+      "totalCostImpact": 129,
+      "userId": "usr_nakheel_wh",
+      "userName": "سعد المطيري",
+      "createdAt": "2026-12-11T11:16:34.298Z",
+      "items": [
+        {
+          "productId": "prd_olive_oil",
+          "variantId": "var_olive_750",
+          "productName": "زيت زيتون بكر ممتاز عضوي",
+          "variantName": "زجاجة 750 مل",
+          "unitName": "عبوة",
+          "previousQty": 0,
+          "qty": 24,
+          "newQty": 24,
+          "unitCost": 2.1,
+          "lineTotal": 50.4
+        },
+        {
+          "productId": "prd_cheese_feta",
+          "variantId": "var_feta_kg",
+          "productName": "جبن فيتا أبيض طازج (ميزان)",
+          "variantName": "وزن بالكيلوجرام",
+          "unitName": "كجم",
+          "previousQty": 0,
+          "qty": 43.667,
+          "newQty": 43.667,
+          "unitCost": 1.8,
+          "lineTotal": 78.6
+        }
+      ]
+    },
+    {
+      "id": "whi_adj_slm_01",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "referenceNo": "WH-ADJ-SLM-001",
+      "type": "stock_adjustment",
+      "notes": "تسوية جرد أسبوعي - فرق وزن وتغليف",
+      "totalCostImpact": -2.1,
+      "userId": "usr_nakheel_wh",
+      "userName": "سعد المطيري",
+      "createdAt": "2026-12-13T23:16:34.298Z",
+      "items": [
+        {
+          "productId": "prd_cheese_feta",
+          "variantId": "var_feta_kg",
+          "productName": "جبن فيتا أبيض طازج (ميزان)",
+          "variantName": "وزن بالكيلوجرام",
+          "unitName": "كجم",
+          "previousQty": 43.667,
+          "qty": -1.167,
+          "newQty": 42.5,
+          "unitCost": 1.8,
+          "lineTotal": -2.1
+        }
+      ]
+    },
+    {
+      "id": "whi_waste_hwl_01",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_hawalli",
+      "referenceNo": "WH-WST-HWL-001",
+      "type": "waste",
+      "notes": "توالف انتهاء صلاحية وعطب مبرد",
+      "totalCostImpact": -2.25,
+      "userId": "usr_nakheel_cashier2",
+      "userName": "مريم العنزي",
+      "createdAt": "2026-12-14T03:16:34.298Z",
+      "items": [
+        {
+          "productId": "prd_artisan_bread",
+          "variantId": "var_bread_600",
+          "productName": "خبز ساور دو فرنسي طازج",
+          "variantName": "رغيف 600 جم",
+          "unitName": "حبة",
+          "previousQty": 14,
+          "qty": 5,
+          "newQty": 9,
+          "unitCost": 0.45,
+          "lineTotal": -2.25
+        }
+      ]
+    }
+  ],
+  "expenses": [
+    {
+      "id": "exp_1",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "shiftId": "shf_salmiya_open",
+      "userId": "usr_nakheel_cashier1",
+      "userName": "أحمد الشمري",
+      "category": "مستلزمات تغليف",
+      "description": "أكياس تغليف حرارية للخضار والخبز",
+      "amount": 5.5,
+      "createdAt": "2026-12-14T09:10:34.298Z"
+    }
+  ],
+  "accountingVouchers": [
+    {
+      "id": "acc_rcp_01",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "voucherNumber": "RCP-2026-001",
+      "type": "receipt",
+      "channel": "cash",
+      "fromAccount": "عميل: عبدالرحمن الفضلي",
+      "toAccount": "الصندوق النقدي (الخزينة)",
+      "category": "تحصيل دفعة عميل",
+      "partyType": "customer",
+      "partyId": "cus_1",
+      "partyName": "عبدالرحمن الفضلي",
+      "amount": 25,
+      "referenceNo": "CUS-PAY-101",
+      "notes": "تحصيل نقدي من حساب العميل الآجل",
+      "userId": "usr_nakheel_mgr",
+      "userName": "فهد الدوسري",
+      "createdAt": "2026-12-13T21:16:34.298Z"
+    },
+    {
+      "id": "acc_pay_01",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "voucherNumber": "PAY-2026-001",
+      "type": "payment",
+      "channel": "bank",
+      "fromAccount": "الحساب البنكي / الشبكة",
+      "toAccount": "مورد: شركة الخليج للتوريدات الغذائية",
+      "category": "سداد دفعة لمورد",
+      "partyType": "supplier",
+      "partyId": "sup_gulf_foods",
+      "partyName": "شركة الخليج للتوريدات الغذائية",
+      "amount": 100,
+      "referenceNo": "BNK-TRF-882",
+      "notes": "سداد دفعة من مستحقات المورد بتحويل بنكي",
+      "userId": "usr_nakheel_mgr",
+      "userName": "فهد الدوسري",
+      "createdAt": "2026-12-14T01:16:34.298Z"
+    },
+    {
+      "id": "acc_jrn_01",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "voucherNumber": "JRN-2026-001",
+      "type": "journal",
+      "channel": "cash",
+      "fromAccount": "الصندوق النقدي (الخزينة)",
+      "toAccount": "الحساب البنكي / الشبكة",
+      "category": "إيداع نقدية بالبنك",
+      "partyType": "other",
+      "amount": 50,
+      "referenceNo": "DEP-SLM-09",
+      "notes": "ترحيل فائض الصندوق النقدي إلى الحساب البنكي",
+      "userId": "usr_super",
+      "userName": "سلطان العتيبي",
+      "createdAt": "2026-12-14T05:16:34.298Z"
+    }
+  ],
+  "labelTemplates": [
+    {
+      "id": "tpl_50x30",
+      "tenantId": "tenant_nakheel",
+      "name": "ملصق رف قياسي 50×30 مم",
+      "widthMm": 50,
+      "heightMm": 30,
+      "columns": 1,
+      "rows": 1,
+      "gapXMm": 2,
+      "gapYMm": 2,
+      "dpi": 203,
+      "isDefault": true,
+      "branchId": "all",
+      "categoryId": "all",
+      "elements": [
+        {
+          "id": "el_1",
+          "type": "dynamic_field",
+          "label": "اسم المنتج",
+          "dynamicField": "product_name",
+          "xMm": 2,
+          "yMm": 2,
+          "wMm": 46,
+          "hMm": 6,
+          "fontFamily": "Cairo",
+          "fontSizePt": 9,
+          "fontWeight": "bold",
+          "color": "#0F172A",
+          "align": "right",
+          "rotation": 0
+        },
+        {
+          "id": "el_2",
+          "type": "dynamic_field",
+          "label": "التباين",
+          "dynamicField": "variant_name",
+          "xMm": 2,
+          "yMm": 8,
+          "wMm": 26,
+          "hMm": 4,
+          "fontFamily": "Cairo",
+          "fontSizePt": 7,
+          "fontWeight": "normal",
+          "color": "#475569",
+          "align": "right",
+          "rotation": 0
+        },
+        {
+          "id": "el_3",
+          "type": "dynamic_field",
+          "label": "السعر",
+          "dynamicField": "price",
+          "xMm": 29,
+          "yMm": 8,
+          "wMm": 19,
+          "hMm": 6,
+          "fontFamily": "IBM Plex Mono",
+          "fontSizePt": 11,
+          "fontWeight": "bold",
+          "color": "#0F766E",
+          "align": "left",
+          "rotation": 0
+        },
+        {
+          "id": "el_4",
+          "type": "line",
+          "label": "خط فاصل",
+          "xMm": 2,
+          "yMm": 14,
+          "wMm": 46,
+          "hMm": 1,
+          "fontFamily": "Cairo",
+          "fontSizePt": 8,
+          "fontWeight": "normal",
+          "color": "#CBD5E1",
+          "align": "center",
+          "rotation": 0
+        },
+        {
+          "id": "el_5",
+          "type": "barcode",
+          "label": "الباركود",
+          "dynamicField": "barcode",
+          "barcodeFormat": "CODE128",
+          "xMm": 3,
+          "yMm": 16,
+          "wMm": 44,
+          "hMm": 12,
+          "fontFamily": "IBM Plex Mono",
+          "fontSizePt": 8,
+          "fontWeight": "normal",
+          "color": "#0F172A",
+          "align": "center",
+          "rotation": 0
+        }
+      ]
+    },
+    {
+      "id": "tpl_38x25",
+      "tenantId": "tenant_nakheel",
+      "name": "ملصق سريع 38×25 مم",
+      "widthMm": 38,
+      "heightMm": 25,
+      "columns": 2,
+      "rows": 1,
+      "gapXMm": 2,
+      "gapYMm": 2,
+      "dpi": 203,
+      "isDefault": false,
+      "branchId": "br_nakheel_hawalli",
+      "categoryId": "all",
+      "elements": [
+        {
+          "id": "el_s1",
+          "type": "dynamic_field",
+          "label": "اسم المنتج",
+          "dynamicField": "product_name",
+          "xMm": 2,
+          "yMm": 2,
+          "wMm": 34,
+          "hMm": 5,
+          "fontFamily": "Cairo",
+          "fontSizePt": 8,
+          "fontWeight": "bold",
+          "color": "#0F172A",
+          "align": "right",
+          "rotation": 0
+        },
+        {
+          "id": "el_s2",
+          "type": "dynamic_field",
+          "label": "السعر",
+          "dynamicField": "price",
+          "xMm": 2,
+          "yMm": 7,
+          "wMm": 34,
+          "hMm": 5,
+          "fontFamily": "IBM Plex Mono",
+          "fontSizePt": 10,
+          "fontWeight": "bold",
+          "color": "#0F172A",
+          "align": "center",
+          "rotation": 0
+        },
+        {
+          "id": "el_s3",
+          "type": "barcode",
+          "label": "الباركود",
+          "dynamicField": "barcode",
+          "barcodeFormat": "EAN13",
+          "xMm": 2,
+          "yMm": 13,
+          "wMm": 34,
+          "hMm": 10,
+          "fontFamily": "IBM Plex Mono",
+          "fontSizePt": 7,
+          "fontWeight": "normal",
+          "color": "#0F172A",
+          "align": "center",
+          "rotation": 0
+        }
+      ]
+    }
+  ],
+  "printJobs": [
+    {
+      "id": "pj_1",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "userName": "سعد المطيري",
+      "templateName": "ملصق رف قياسي 50×30 مم",
+      "language": "ZPL",
+      "transport": "IP_9100",
+      "totalLabels": 40,
+      "summary": "زيت زيتون بكر ممتاز (25) + أرز بسمتي 5 كجم (15)",
+      "createdAt": "2026-12-14T06:16:34.298Z"
+    }
+  ],
+  "pushRules": [
+    {
+      "event": "shift.opened",
+      "label": "فتح وردية جديدة في أي فرع",
+      "enabled": true,
+      "roles": [
+        "super_admin",
+        "tenant_admin",
+        "branch_manager"
+      ]
+    },
+    {
+      "event": "shift.closed",
+      "label": "إغلاق وردية مع ملخص المبيعات والعجز/الزيادة",
+      "enabled": true,
+      "roles": [
+        "super_admin",
+        "tenant_admin",
+        "branch_manager"
+      ]
+    },
+    {
+      "event": "sync.failed",
+      "label": "فشل مزامنة عمليات دون اتصال",
+      "enabled": true,
+      "roles": [
+        "super_admin",
+        "tenant_admin",
+        "branch_manager",
+        "cashier"
+      ]
+    },
+    {
+      "event": "sync.pending_overdue",
+      "label": "عمليات معلّقة تجاوزت 15 دقيقة",
+      "enabled": true,
+      "roles": [
+        "super_admin",
+        "tenant_admin",
+        "branch_manager"
+      ]
+    },
+    {
+      "event": "stock.low",
+      "label": "منتج قارب على النفاد (Low Stock)",
+      "enabled": true,
+      "roles": [
+        "super_admin",
+        "tenant_admin",
+        "branch_manager",
+        "warehouse"
+      ]
+    },
+    {
+      "event": "invoice.return",
+      "label": "إصدار فاتورة مرتجع جديدة",
+      "enabled": true,
+      "roles": [
+        "super_admin",
+        "tenant_admin",
+        "branch_manager"
+      ]
+    },
+    {
+      "event": "purchase.created",
+      "label": "تسجيل فاتورة مشتريات جديدة",
+      "enabled": true,
+      "roles": [
+        "super_admin",
+        "tenant_admin",
+        "warehouse"
+      ]
+    },
+    {
+      "event": "expense.threshold",
+      "label": "مصروف تجاوز الحد المسموح",
+      "enabled": true,
+      "roles": [
+        "super_admin",
+        "tenant_admin",
+        "branch_manager"
+      ]
+    },
+    {
+      "event": "security.alert",
+      "label": "تنبيه أمني أو محاولة تجاوز صلاحية",
+      "enabled": true,
+      "roles": [
+        "super_admin",
+        "tenant_admin"
+      ]
+    },
+    {
+      "event": "app.update",
+      "label": "إشعار توفر تحديث لنسخة PWA",
+      "enabled": true,
+      "roles": [
+        "super_admin",
+        "tenant_admin",
+        "branch_manager",
+        "cashier",
+        "warehouse"
+      ]
+    }
+  ],
+  "pushSubscriptions": [
+    {
+      "id": "sub_1",
+      "tenantId": "tenant_nakheel",
+      "userId": "usr_nakheel_mgr",
+      "userName": "فهد الدوسري",
+      "branchId": "br_nakheel_salmiya",
+      "deviceName": "Chrome Desktop · كاشير الإدارة",
+      "endpointMasked": "https://fcm.googleapis.com/fcm/send/dK8s...9xP2",
+      "active": true,
+      "createdAt": "2026-12-12T11:16:34.298Z"
+    },
+    {
+      "id": "sub_2",
+      "tenantId": "tenant_nakheel",
+      "userId": "usr_nakheel_cashier1",
+      "userName": "أحمد الشمري",
+      "branchId": "br_nakheel_salmiya",
+      "deviceName": "POS Touch Terminal #1",
+      "endpointMasked": "https://fcm.googleapis.com/fcm/send/mQ3w...4nL7",
+      "active": true,
+      "createdAt": "2026-12-13T11:16:34.298Z"
+    }
+  ],
+  "notifications": [
+    {
+      "id": "ntf_1",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "type": "stock.low",
+      "title": "تنبيه مخزون منخفض",
+      "body": "سائل جلي عضوي (ضغاط 500 مل) وصل إلى 8 حبات في فرع السالمية (الحد الأدنى 12).",
+      "deepLinkView": "reports",
+      "read": false,
+      "createdAt": "2026-12-14T10:04:34.298Z"
+    },
+    {
+      "id": "ntf_2",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_hawalli",
+      "type": "shift.opened",
+      "title": "تم فتح وردية جديدة",
+      "body": "فتحت مريم العنزي وردية جديدة في فرع حولي برصيد افتتاحي 30.000 د.ك.",
+      "deepLinkView": "dashboard",
+      "read": false,
+      "createdAt": "2026-12-14T08:16:34.298Z"
+    }
+  ],
+  "apiKeys": [
+    {
+      "id": "key_mobile_1",
+      "tenantId": "tenant_nakheel",
+      "name": "تطبيق الجوال للعملاء والمدراء v1",
+      "prefix": "mz_live_nkh_",
+      "tokenPreview": "mz_live_nkh_9a4f••••••••••c82e",
+      "scopes": [
+        "products:read",
+        "invoices:write",
+        "reports:read",
+        "sync:write"
+      ],
+      "lastUsedAt": "2026-12-14T10:46:34.298Z",
+      "revoked": false,
+      "createdAt": "2026-12-09T11:16:34.298Z"
+    }
+  ],
+  "webhooks": [
+    {
+      "id": "wh_1",
+      "tenantId": "tenant_nakheel",
+      "url": "https://erp.nakheel-group.example/webhooks/mizan-pos",
+      "events": [
+        "invoice.created",
+        "shift.closed",
+        "stock.low"
+      ],
+      "secretMasked": "whsec_••••••••71b4",
+      "active": true,
+      "lastStatus": 200
+    }
+  ],
+  "auditLogs": [
+    {
+      "id": "aud_1",
+      "tenantId": "tenant_nakheel",
+      "userId": "usr_nakheel_mgr",
+      "userName": "فهد الدوسري",
+      "action": "shift.closed",
+      "entity": "Shift #shf_salmiya_closed",
+      "details": "تم إغلاق الوردية بمبلغ مطابق 162.400 د.ك",
+      "createdAt": "2026-12-13T17:16:34.298Z"
+    }
+  ],
+  "processedIdempotencyKeys": {},
+  "conflicts": [],
+  "activeSessions": {
+    "usr_super": {
+      "sessionId": "sess_mxn6glyc_bsgicq",
+      "deviceId": "POS-WEB-2KLU26",
+      "deviceLabel": "Chrome · POS-WEB-2KLU26",
+      "loginAt": "2026-12-14T11:16:42.766Z"
+    }
+  }
+}

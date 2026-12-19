@@ -2,11 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownUp,
+  ArrowLeftRight,
   Barcode,
   Boxes,
+  Building2,
   Calendar,
   Check,
   ClipboardCheck,
+  ClipboardList,
   Download,
   Eye,
   FilePlus2,
@@ -23,9 +26,22 @@ import {
 import { exportCsv, usePos } from '../context/PosContext';
 import { Product, ProductVariant, WarehouseInvoice, WarehouseInvoiceType } from '../types/pos';
 import { formatDateEn, formatDateTimeEn, formatTimeEn } from '../utils/formatters';
+import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
 import { BarcodeSvg } from './BarcodeSvg';
+import { CompanyDocumentHeader } from './CompanyDocumentHeader';
+import { WarehouseManagementPanel } from './WarehouseManagementPanel';
 
-type WarehouseSubTab = 'stock' | 'opening' | 'adjustment' | 'waste' | 'history' | 'movements';
+type WarehouseSubTab =
+  | 'stock'
+  | 'warehouses'
+  | 'branches'
+  | 'item_card'
+  | 'opening'
+  | 'adjustment'
+  | 'waste'
+  | 'transfer'
+  | 'history'
+  | 'movements';
 
 interface DraftWarehouseItem {
   productId: string;
@@ -42,7 +58,14 @@ interface DraftWarehouseItem {
 }
 
 const generateWhRef = (type: WarehouseInvoiceType) => {
-  const prefix = type === 'opening_balance' ? 'WH-OB' : type === 'stock_adjustment' ? 'WH-ADJ' : 'WH-WST';
+  const prefix =
+    type === 'opening_balance'
+      ? 'WH-OB'
+      : type === 'stock_adjustment'
+      ? 'WH-ADJ'
+      : type === 'transfer'
+      ? 'WH-TR'
+      : 'WH-WST';
   return `${prefix}-${Math.floor(10000 + Math.random() * 90000)}`;
 };
 
@@ -54,7 +77,7 @@ const TYPE_META: Record<
     label: 'فاتورة أول المدة',
     shortLabel: 'أول المدة',
     badgeClass: 'bg-teal-50 text-teal-800 border-teal-200 dark:bg-teal-950/40 dark:text-teal-300 dark:border-teal-800',
-    desc: 'إثبات الأرصدة الافتتاحية للمنتجات في مخزن الفرع وزيادة الرصيد المخزني بتكلفتها.',
+    desc: 'إثبات الأرصدة الافتتاحية للمنتجات في المخزن المحدد وزيادة الرصيد المخزني بتكلفتها.',
   },
   stock_adjustment: {
     label: 'فاتورة تسوية الرصيد المخزني',
@@ -66,7 +89,13 @@ const TYPE_META: Record<
     label: 'فاتورة توالف (خصم مخزني)',
     shortLabel: 'توالف',
     badgeClass: 'bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800',
-    desc: 'خصم الكميات التالفة أو المنتهية الصلاحية من مخزن الفرع واحتساب خسارة التالف مالياً.',
+    desc: 'خصم الكميات التالفة أو المنتهية الصلاحية من المخزن المحدد واحتساب خسارة التالف مالياً.',
+  },
+  transfer: {
+    label: 'سند تحويل بين المخازن والأفرع',
+    shortLabel: 'تحويل مخزني',
+    badgeClass: 'bg-indigo-50 text-indigo-800 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-800',
+    desc: 'نقل أصناف من مخزن/فرع إلى مخزن/فرع آخر مع تحديث الأرصدة فورياً دون أثر مشوّه على الأرباح والخسائر الموحدة.',
   },
 };
 
@@ -74,8 +103,8 @@ export const WarehouseView: React.FC = () => {
   const {
     currentTenant,
     branches,
+    warehouses,
     currentBranch,
-    currentUser,
     isSuperAdmin,
     can,
     canAccessRecord,
@@ -95,13 +124,21 @@ export const WarehouseView: React.FC = () => {
 
   const decimals = currentTenant.settings.decimals;
 
+  const canStockCard = can('warehouse.stock_card');
   const canOpening = can('warehouse.opening');
   const canAdjustment = can('warehouse.adjustment');
   const canWaste = can('warehouse.waste');
+  const canTransfer = can('warehouse.transfer');
+  const canManageWh = can('warehouse.manage') || can('settings.manage');
   const canDeleteWh = can('warehouse.delete');
 
   const [viewTab, setViewTab] = useState<WarehouseSubTab>('stock');
   const [selectedBranchId, setSelectedBranchId] = useState<string>(currentBranch.id);
+  const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>(
+    () => resolveDefaultWarehouseForBranch(warehouses, currentBranch.id)?.id || 'all'
+  );
+  const [targetBranchId, setTargetBranchId] = useState<string>(currentBranch.id);
+  const [targetWarehouseId, setTargetWarehouseId] = useState<string>('');
 
   useEffect(() => {
     if (!isSuperAdmin) {
@@ -112,9 +149,13 @@ export const WarehouseView: React.FC = () => {
   useEffect(() => {
     if (
       activeSubTab === 'stock' ||
+      activeSubTab === 'warehouses' ||
+      activeSubTab === 'branches' ||
+      activeSubTab === 'item_card' ||
       activeSubTab === 'opening' ||
       activeSubTab === 'adjustment' ||
       activeSubTab === 'waste' ||
+      activeSubTab === 'transfer' ||
       activeSubTab === 'history' ||
       activeSubTab === 'movements'
     ) {
@@ -129,32 +170,107 @@ export const WarehouseView: React.FC = () => {
 
   const activeBranchId = isSuperAdmin ? selectedBranchId : currentBranch.id;
   const activeBranch = branches.find((b) => b.id === activeBranchId) || currentBranch;
+  const branchWarehouses = useMemo(
+    () => warehouses.filter((w) => w.branchId === activeBranchId),
+    [activeBranchId, warehouses]
+  );
+  const defaultBranchWh = useMemo(
+    () => resolveDefaultWarehouseForBranch(warehouses, activeBranchId) || branchWarehouses[0],
+    [activeBranchId, branchWarehouses, warehouses]
+  );
+
+  // Keep selectedWarehouseId valid for the active branch
+  useEffect(() => {
+    if (selectedWarehouseId === 'all') return;
+    if (!branchWarehouses.some((w) => w.id === selectedWarehouseId)) {
+      setSelectedWarehouseId(defaultBranchWh?.id || 'all');
+    }
+  }, [branchWarehouses, defaultBranchWh?.id, selectedWarehouseId]);
+
+  const isFormTab =
+    viewTab === 'opening' || viewTab === 'adjustment' || viewTab === 'waste' || viewTab === 'transfer';
+
+  const activeWarehouseIdForFilter =
+    selectedWarehouseId !== 'all' && branchWarehouses.some((w) => w.id === selectedWarehouseId)
+      ? selectedWarehouseId
+      : isFormTab || viewTab === 'item_card'
+      ? defaultBranchWh?.id || ''
+      : 'all';
+
+  const activeWarehouse =
+    warehouses.find((w) => w.id === activeWarehouseIdForFilter) ||
+    (isFormTab ? defaultBranchWh : undefined);
+
+  const targetBranchWarehouses = useMemo(
+    () => warehouses.filter((w) => w.branchId === targetBranchId && w.active),
+    [targetBranchId, warehouses]
+  );
+
+  // Auto-select a valid destination warehouse that differs from source when transferring
+  useEffect(() => {
+    if (viewTab !== 'transfer') return;
+    const srcId = activeWarehouse?.id;
+    const currentValid =
+      targetWarehouseId &&
+      targetWarehouseId !== srcId &&
+      warehouses.some((w) => w.id === targetWarehouseId && w.branchId === targetBranchId);
+    if (currentValid) return;
+
+    const altInSameBranch = warehouses.find((w) => w.branchId === activeBranchId && w.id !== srcId && w.active);
+    if (altInSameBranch) {
+      setTargetBranchId(activeBranchId);
+      setTargetWarehouseId(altInSameBranch.id);
+      return;
+    }
+    const altAnyBranch = warehouses.find((w) => w.id !== srcId && w.active);
+    if (altAnyBranch) {
+      setTargetBranchId(altAnyBranch.branchId);
+      setTargetWarehouseId(altAnyBranch.id);
+    }
+  }, [activeBranchId, activeWarehouse?.id, targetBranchId, targetWarehouseId, viewTab, warehouses]);
 
   // Stock Balances State
   const [stockSearch, setStockSearch] = useState('');
   const [stockCategory, setStockCategory] = useState('all');
   const [stockStatus, setStockStatus] = useState<'all' | 'negative' | 'low' | 'out' | 'healthy'>('all');
 
-  // Voucher Form State (shared between opening, adjustment, waste)
+  // Voucher Form State (shared between opening, adjustment, waste, transfer)
   const voucherType: WarehouseInvoiceType =
-    viewTab === 'opening' ? 'opening_balance' : viewTab === 'adjustment' ? 'stock_adjustment' : 'waste';
+    viewTab === 'opening'
+      ? 'opening_balance'
+      : viewTab === 'adjustment'
+      ? 'stock_adjustment'
+      : viewTab === 'transfer'
+      ? 'transfer'
+      : 'waste';
   const [refNo, setRefNo] = useState(() => generateWhRef('opening_balance'));
   const [notes, setNotes] = useState('');
   const [draftItems, setDraftItems] = useState<DraftWarehouseItem[]>([]);
   const [itemQuery, setItemQuery] = useState('');
   const searchRef = useRef<HTMLInputElement | null>(null);
 
-  // Reset form when switching between the 3 invoice forms or changing active branch
+  // Reset form when switching between voucher forms or changing source branch/warehouse
   useEffect(() => {
-    if (viewTab === 'opening' || viewTab === 'adjustment' || viewTab === 'waste') {
+    if (
+      viewTab === 'opening' ||
+      viewTab === 'adjustment' ||
+      viewTab === 'waste' ||
+      viewTab === 'transfer'
+    ) {
       const nextType: WarehouseInvoiceType =
-        viewTab === 'opening' ? 'opening_balance' : viewTab === 'adjustment' ? 'stock_adjustment' : 'waste';
+        viewTab === 'opening'
+          ? 'opening_balance'
+          : viewTab === 'adjustment'
+          ? 'stock_adjustment'
+          : viewTab === 'transfer'
+          ? 'transfer'
+          : 'waste';
       setRefNo(generateWhRef(nextType));
       setNotes('');
       setDraftItems([]);
       setItemQuery('');
     }
-  }, [viewTab, activeBranchId]);
+  }, [viewTab, activeBranchId, activeWarehouse?.id]);
 
   // History & Preview State
   const [historySearch, setHistorySearch] = useState('');
@@ -168,24 +284,42 @@ export const WarehouseView: React.FC = () => {
   const [movSearch, setMovSearch] = useState('');
   const [movSourceFilter, setMovSourceFilter] = useState<'all' | 'sale' | 'return' | 'purchase' | 'purchase_return' | WarehouseInvoiceType>('all');
 
+  // Item Card (كارت الصنف) State
+  const [cardVariantId, setCardVariantId] = useState<string>('');
+  const [cardItemQuery, setCardItemQuery] = useState('');
+  const [cardDateFrom, setCardDateFrom] = useState('');
+  const [cardDateTo, setCardDateTo] = useState('');
+
   const branchVariantOptions = useMemo(() => {
     const list: { product: Product; variant: ProductVariant; currentStock: number; unitName: string; catName: string }[] = [];
+    const targetWhId = activeWarehouseIdForFilter !== 'all' ? activeWarehouseIdForFilter : undefined;
+
     products.forEach((product) => {
-      if (!product.branchIds.includes(activeBranchId)) return;
+      const assignedToBranch = product.branchIds.includes(activeBranchId);
+      const assignedToWh = targetWhId
+        ? Array.isArray(product.warehouseIds)
+          ? product.warehouseIds.includes(targetWhId)
+          : assignedToBranch
+        : assignedToBranch;
       const catName = categories.find((c) => c.id === product.categoryId)?.name || 'أخرى';
+
       product.variants.forEach((variant) => {
+        const currentStock = targetWhId
+          ? getVariantWarehouseStock(variant, targetWhId, activeBranchId, warehouses)
+          : Number((variant.stockByBranch[activeBranchId] ?? 0).toFixed(3));
+        if (!assignedToWh && Math.abs(currentStock) < 0.0001) return;
         const unitName = units.find((u) => u.id === variant.unitId)?.shortName || 'حبة';
         list.push({
           product,
           variant,
-          currentStock: Number((variant.stockByBranch[activeBranchId] ?? 0).toFixed(3)),
+          currentStock,
           unitName,
           catName,
         });
       });
     });
     return list;
-  }, [activeBranchId, categories, products, units]);
+  }, [activeBranchId, activeWarehouseIdForFilter, categories, products, units, warehouses]);
 
   const filteredStockRows = useMemo(() => {
     const q = stockSearch.trim().toLowerCase();
@@ -260,7 +394,8 @@ export const WarehouseView: React.FC = () => {
         prev.map((it, idx) => {
           if (idx !== existingIdx) return it;
           const nextQty = Number((it.qty + 1).toFixed(3));
-          const cappedQty = voucherType === 'waste' && !allowNeg ? Math.min(Math.max(0, it.previousQty), nextQty) : nextQty;
+          const isOut = voucherType === 'waste' || voucherType === 'transfer';
+          const cappedQty = isOut && !allowNeg ? Math.min(Math.max(0, it.previousQty), nextQty) : nextQty;
           const newQty =
             voucherType === 'opening_balance'
               ? Number((it.previousQty + cappedQty).toFixed(3))
@@ -314,7 +449,7 @@ export const WarehouseView: React.FC = () => {
       } else {
         const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
         if (currentStock <= 0) {
-          notifyToast('warning', `رصيد "${product.name} (${variant.name})" في هذا الفرع ${currentStock}.`);
+          notifyToast('warning', `رصيد "${product.name} (${variant.name})" في هذا المخزن ${currentStock}.`);
         }
         const qty = allowNeg ? 1 : currentStock > 0 ? Math.min(1, currentStock) : 1;
         setDraftItems((prev) => [
@@ -330,7 +465,10 @@ export const WarehouseView: React.FC = () => {
             qty,
             newQty: allowNeg ? Number((currentStock - qty).toFixed(3)) : Number(Math.max(0, currentStock - qty).toFixed(3)),
             unitCost,
-            lineTotal: -Number((qty * unitCost).toFixed(decimals)),
+            lineTotal:
+              voucherType === 'transfer'
+                ? Number((qty * unitCost).toFixed(decimals))
+                : -Number((qty * unitCost).toFixed(decimals)),
           },
         ]);
       }
@@ -409,7 +547,10 @@ export const WarehouseView: React.FC = () => {
           ...it,
           qty,
           newQty: allowNeg ? Number((it.previousQty - qty).toFixed(3)) : Number(Math.max(0, it.previousQty - qty).toFixed(3)),
-          lineTotal: -Number((qty * it.unitCost).toFixed(decimals)),
+          lineTotal:
+            voucherType === 'transfer'
+              ? Number((qty * it.unitCost).toFixed(decimals))
+              : -Number((qty * it.unitCost).toFixed(decimals)),
         };
       })
     );
@@ -449,6 +590,32 @@ export const WarehouseView: React.FC = () => {
       notifyToast('error', 'ليس لديك صلاحية لإنشاء فاتورة توالف.');
       return;
     }
+    if (voucherType === 'transfer' && !canTransfer) {
+      notifyToast('error', 'ليس لديك صلاحية لتنفيذ تحويل بين المخازن.');
+      return;
+    }
+
+    const srcWh = activeWarehouse || defaultBranchWh;
+    if (!srcWh) {
+      notifyToast('error', 'يرجى اختيار المخزن المصدر أولاً.');
+      return;
+    }
+
+    const targetWh =
+      voucherType === 'transfer'
+        ? warehouses.find((w) => w.id === targetWarehouseId)
+        : undefined;
+
+    if (voucherType === 'transfer') {
+      if (!targetWh) {
+        notifyToast('warning', 'يرجى اختيار المخزن المستلم للتحويل.');
+        return;
+      }
+      if (targetWh.id === srcWh.id) {
+        notifyToast('warning', 'لا يمكن التحويل من المخزن إلى نفسه، اختر مخزناً مستلماً مختلفاً.');
+        return;
+      }
+    }
 
     const validItems =
       voucherType === 'stock_adjustment'
@@ -467,8 +634,13 @@ export const WarehouseView: React.FC = () => {
 
     const totalCostImpact = Number(validItems.reduce((s, it) => s + it.lineTotal, 0).toFixed(decimals));
 
-    addWarehouseInvoice({
+    const created = addWarehouseInvoice({
       branchId: activeBranchId,
+      warehouseId: srcWh.id,
+      warehouseName: srcWh.name,
+      targetBranchId: targetWh?.branchId,
+      targetWarehouseId: targetWh?.id,
+      targetWarehouseName: targetWh?.name,
       referenceNo: refNo.trim() || generateWhRef(voucherType),
       type: voucherType,
       notes: notes.trim() || TYPE_META[voucherType].label,
@@ -486,9 +658,11 @@ export const WarehouseView: React.FC = () => {
       })),
     });
 
-    setRefNo(generateWhRef(voucherType));
-    setNotes('');
-    setDraftItems([]);
+    if (created) {
+      setRefNo(generateWhRef(voucherType));
+      setNotes('');
+      setDraftItems([]);
+    }
   };
 
   // Filtered History
@@ -496,11 +670,22 @@ export const WarehouseView: React.FC = () => {
     const q = historySearch.trim().toLowerCase();
     const fromTime = historyDateFrom ? new Date(`${historyDateFrom}T00:00:00`).getTime() : null;
     const toTime = historyDateTo ? new Date(`${historyDateTo}T23:59:59.999`).getTime() : null;
+    const whFilter = activeWarehouseIdForFilter !== 'all' ? activeWarehouseIdForFilter : undefined;
 
     return warehouseInvoices
       .filter((w) => {
-        if (!canAccessRecord({ userId: w.userId, branchId: w.branchId })) return false;
-        if (w.branchId !== activeBranchId) return false;
+        const accessSrc = canAccessRecord({ userId: w.userId, branchId: w.branchId });
+        const accessTgt = w.targetBranchId ? canAccessRecord({ userId: w.userId, branchId: w.targetBranchId }) : false;
+        if (!accessSrc && !accessTgt) return false;
+
+        const matchesBranch = w.branchId === activeBranchId || (w.type === 'transfer' && w.targetBranchId === activeBranchId);
+        if (!matchesBranch) return false;
+
+        if (whFilter) {
+          const isSrc = w.warehouseId ? w.warehouseId === whFilter : defaultBranchWh?.id === whFilter && w.branchId === activeBranchId;
+          const isTgt = w.type === 'transfer' && w.targetWarehouseId === whFilter;
+          if (!isSrc && !isTgt) return false;
+        }
         if (historyTypeFilter !== 'all' && w.type !== historyTypeFilter) return false;
         const ts = new Date(w.createdAt).getTime();
         if (fromTime !== null && ts < fromTime) return false;
@@ -509,26 +694,30 @@ export const WarehouseView: React.FC = () => {
         return (
           w.referenceNo.toLowerCase().includes(q) ||
           w.notes.toLowerCase().includes(q) ||
+          (w.warehouseName || '').toLowerCase().includes(q) ||
+          (w.targetWarehouseName || '').toLowerCase().includes(q) ||
           w.userName.toLowerCase().includes(q) ||
           w.items.some((it) => it.productName.toLowerCase().includes(q) || it.variantName.toLowerCase().includes(q))
         );
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [activeBranchId, canAccessRecord, historyDateFrom, historyDateTo, historySearch, historyTypeFilter, warehouseInvoices]);
+  }, [activeBranchId, activeWarehouseIdForFilter, canAccessRecord, defaultBranchWh?.id, historyDateFrom, historyDateTo, historySearch, historyTypeFilter, warehouseInvoices]);
 
   const historyStats = useMemo(() => {
     let opening = 0;
     let adjustment = 0;
     let waste = 0;
+    let transfers = 0;
     filteredHistory.forEach((w) => {
       if (w.type === 'opening_balance') opening += w.totalCostImpact;
       else if (w.type === 'stock_adjustment') adjustment += w.totalCostImpact;
+      else if (w.type === 'transfer') transfers += Math.abs(w.totalCostImpact);
       else waste += Math.abs(w.totalCostImpact);
     });
-    return { count: filteredHistory.length, opening, adjustment, waste };
+    return { count: filteredHistory.length, opening, adjustment, waste, transfers };
   }, [filteredHistory]);
 
-  // Unified Stock Movements Ledger for Active Branch
+  // Unified Stock Movements Ledger for Active Branch / Warehouse
   const branchMovements = useMemo(() => {
     type MovRow = {
       id: string;
@@ -536,6 +725,7 @@ export const WarehouseView: React.FC = () => {
       sourceType: 'sale' | 'return' | 'purchase' | 'purchase_return' | WarehouseInvoiceType;
       sourceLabel: string;
       referenceNo: string;
+      warehouseLabel: string;
       productName: string;
       variantName: string;
       qtyDelta: number;
@@ -543,10 +733,17 @@ export const WarehouseView: React.FC = () => {
       userName: string;
     };
 
+    const whFilter = activeWarehouseIdForFilter !== 'all' ? activeWarehouseIdForFilter : undefined;
     const list: MovRow[] = [];
 
     invoices
-      .filter((i) => i.status === 'completed' && i.branchId === activeBranchId && canAccessRecord(i))
+      .filter((i) => {
+        if (i.status !== 'completed' || i.branchId !== activeBranchId || !canAccessRecord(i)) return false;
+        if (whFilter) {
+          return i.warehouseId ? i.warehouseId === whFilter : defaultBranchWh?.id === whFilter;
+        }
+        return true;
+      })
       .forEach((inv) => {
         const sign = inv.type === 'sale' ? -1 : 1;
         inv.items.forEach((it, idx) => {
@@ -556,6 +753,7 @@ export const WarehouseView: React.FC = () => {
             sourceType: inv.type,
             sourceLabel: inv.type === 'sale' ? 'فاتورة بيع' : 'مرتجع مبيعات',
             referenceNo: inv.invoiceNumber,
+            warehouseLabel: inv.warehouseName || defaultBranchWh?.name || activeBranch.name,
             productName: it.productName,
             variantName: it.variantName,
             qtyDelta: sign * it.qty,
@@ -566,7 +764,13 @@ export const WarehouseView: React.FC = () => {
       });
 
     purchases
-      .filter((p) => p.branchId === activeBranchId && canAccessRecord({ userId: p.userId, branchId: p.branchId }))
+      .filter((p) => {
+        if (p.branchId !== activeBranchId || !canAccessRecord({ userId: p.userId, branchId: p.branchId })) return false;
+        if (whFilter) {
+          return p.warehouseId ? p.warehouseId === whFilter : defaultBranchWh?.id === whFilter;
+        }
+        return true;
+      })
       .forEach((p) => {
         const sign = p.type === 'purchase' ? 1 : -1;
         p.items.forEach((it, idx) => {
@@ -576,6 +780,7 @@ export const WarehouseView: React.FC = () => {
             sourceType: p.type,
             sourceLabel: p.type === 'purchase' ? 'فاتورة مشتريات' : 'مرتجع مشتريات',
             referenceNo: p.referenceNo,
+            warehouseLabel: p.warehouseName || defaultBranchWh?.name || activeBranch.name,
             productName: it.productName,
             variantName: it.variantName,
             qtyDelta: sign * it.qty,
@@ -585,25 +790,68 @@ export const WarehouseView: React.FC = () => {
         });
       });
 
-    warehouseInvoices
-      .filter((w) => w.branchId === activeBranchId && canAccessRecord({ userId: w.userId, branchId: w.branchId }))
-      .forEach((w) => {
-        w.items.forEach((it, idx) => {
-          const qtyDelta = w.type === 'waste' ? -Math.abs(it.qty) : it.qty;
-          list.push({
-            id: `wh_${w.id}_${idx}`,
-            createdAt: w.createdAt,
-            sourceType: w.type,
-            sourceLabel: TYPE_META[w.type].label,
-            referenceNo: w.referenceNo,
-            productName: it.productName,
-            variantName: it.variantName,
-            qtyDelta,
-            costImpact: it.lineTotal,
-            userName: w.userName,
+    warehouseInvoices.forEach((w) => {
+      if (w.type === 'transfer') {
+        const srcMatches =
+          w.branchId === activeBranchId && (!whFilter || (w.warehouseId || defaultBranchWh?.id) === whFilter);
+        const tgtMatches =
+          w.targetBranchId === activeBranchId && (!whFilter || w.targetWarehouseId === whFilter);
+        if (srcMatches && canAccessRecord({ userId: w.userId, branchId: w.branchId })) {
+          w.items.forEach((it, idx) => {
+            list.push({
+              id: `wh_out_${w.id}_${idx}`,
+              createdAt: w.createdAt,
+              sourceType: 'transfer',
+              sourceLabel: 'تحويل صادر',
+              referenceNo: w.referenceNo,
+              warehouseLabel: `${w.warehouseName || '—'} ← ${w.targetWarehouseName || '—'}`,
+              productName: it.productName,
+              variantName: it.variantName,
+              qtyDelta: -Math.abs(it.qty),
+              costImpact: -Math.abs(it.lineTotal),
+              userName: w.userName,
+            });
           });
+        }
+        if (tgtMatches && (canAccessRecord({ userId: w.userId, branchId: w.targetBranchId || w.branchId }) || canAccessRecord({ userId: w.userId, branchId: w.branchId }))) {
+          w.items.forEach((it, idx) => {
+            list.push({
+              id: `wh_in_${w.id}_${idx}`,
+              createdAt: w.createdAt,
+              sourceType: 'transfer',
+              sourceLabel: 'تحويل وارد',
+              referenceNo: w.referenceNo,
+              warehouseLabel: `${w.warehouseName || '—'} ← ${w.targetWarehouseName || '—'}`,
+              productName: it.productName,
+              variantName: it.variantName,
+              qtyDelta: Math.abs(it.qty),
+              costImpact: Math.abs(it.lineTotal),
+              userName: w.userName,
+            });
+          });
+        }
+        return;
+      }
+
+      if (w.branchId !== activeBranchId || !canAccessRecord({ userId: w.userId, branchId: w.branchId })) return;
+      if (whFilter && (w.warehouseId ? w.warehouseId !== whFilter : defaultBranchWh?.id !== whFilter)) return;
+      w.items.forEach((it, idx) => {
+        const qtyDelta = w.type === 'waste' ? -Math.abs(it.qty) : it.qty;
+        list.push({
+          id: `wh_${w.id}_${idx}`,
+          createdAt: w.createdAt,
+          sourceType: w.type,
+          sourceLabel: TYPE_META[w.type].label,
+          referenceNo: w.referenceNo,
+          warehouseLabel: w.warehouseName || defaultBranchWh?.name || activeBranch.name,
+          productName: it.productName,
+          variantName: it.variantName,
+          qtyDelta,
+          costImpact: it.lineTotal,
+          userName: w.userName,
         });
       });
+    });
 
     const q = movSearch.trim().toLowerCase();
     return list
@@ -614,72 +862,390 @@ export const WarehouseView: React.FC = () => {
           r.referenceNo.toLowerCase().includes(q) ||
           r.productName.toLowerCase().includes(q) ||
           r.variantName.toLowerCase().includes(q) ||
+          r.warehouseLabel.toLowerCase().includes(q) ||
           r.userName.toLowerCase().includes(q)
         );
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [activeBranchId, canAccessRecord, invoices, movSearch, movSourceFilter, purchases, warehouseInvoices]);
+  }, [activeBranch.name, activeBranchId, activeWarehouseIdForFilter, canAccessRecord, defaultBranchWh?.id, defaultBranchWh?.name, invoices, movSearch, movSourceFilter, purchases, warehouseInvoices]);
+
+  // Item Card (كارت الصنف) Chronological Running-Balance Ledger
+  const filteredCardOptions = useMemo(() => {
+    const q = cardItemQuery.trim().toLowerCase();
+    if (!q) return branchVariantOptions;
+    return branchVariantOptions.filter(
+      ({ product, variant }) =>
+        product.name.toLowerCase().includes(q) ||
+        variant.name.toLowerCase().includes(q) ||
+        variant.barcode.toLowerCase().includes(q) ||
+        variant.sku.toLowerCase().includes(q)
+    );
+  }, [branchVariantOptions, cardItemQuery]);
+
+  const selectedCardItem = useMemo(() => {
+    return (
+      branchVariantOptions.find((opt) => opt.variant.id === cardVariantId) ||
+      filteredCardOptions[0] ||
+      branchVariantOptions[0] ||
+      null
+    );
+  }, [branchVariantOptions, cardVariantId, filteredCardOptions]);
+
+  const itemCardLedger = useMemo(() => {
+    if (!selectedCardItem) {
+      return {
+        rows: [] as {
+          id: string;
+          createdAt: string;
+          sourceLabel: string;
+          referenceNo: string;
+          notes: string;
+          qtyBefore: number;
+          inQty: number;
+          outQty: number;
+          qtyAfter: number;
+          unitCost: number;
+          unitPrice?: number;
+          userName: string;
+          isBaseline?: boolean;
+        }[],
+        openingQty: 0,
+        totalIn: 0,
+        totalOut: 0,
+        closingQty: 0,
+      };
+    }
+
+    const vId = selectedCardItem.variant.id;
+    type RawCardEvent = {
+      id: string;
+      createdAt: string;
+      sourceLabel: string;
+      referenceNo: string;
+      notes: string;
+      inQty: number;
+      outQty: number;
+      unitCost: number;
+      unitPrice?: number;
+      userName: string;
+    };
+
+    const events: RawCardEvent[] = [];
+
+    const whFilter = activeWarehouseIdForFilter !== 'all' ? activeWarehouseIdForFilter : undefined;
+
+    invoices
+      .filter((i) => {
+        if (i.status !== 'completed' || i.branchId !== activeBranchId || !canAccessRecord(i)) return false;
+        if (whFilter) {
+          return i.warehouseId ? i.warehouseId === whFilter : defaultBranchWh?.id === whFilter;
+        }
+        return true;
+      })
+      .forEach((inv) => {
+        inv.items.forEach((it, idx) => {
+          if (it.variantId !== vId) return;
+          const isSale = inv.type === 'sale';
+          events.push({
+            id: `ic_inv_${inv.id}_${idx}`,
+            createdAt: inv.createdAt,
+            sourceLabel: isSale ? 'فاتورة مبيعات POS' : 'مرتجع مبيعات POS',
+            referenceNo: inv.invoiceNumber,
+            notes: inv.customerName ? `العميل: ${inv.customerName}` : isSale ? 'بيع نقدي/شبكة' : 'استرداد مرتجع',
+            inQty: isSale ? 0 : it.qty,
+            outQty: isSale ? it.qty : 0,
+            unitCost: it.cost,
+            unitPrice: it.unitPrice,
+            userName: inv.userName,
+          });
+        });
+      });
+
+    purchases
+      .filter((p) => {
+        if (p.branchId !== activeBranchId || !canAccessRecord({ userId: p.userId, branchId: p.branchId })) return false;
+        if (whFilter) {
+          return p.warehouseId ? p.warehouseId === whFilter : defaultBranchWh?.id === whFilter;
+        }
+        return true;
+      })
+      .forEach((p) => {
+        p.items.forEach((it, idx) => {
+          if (it.variantId !== vId) return;
+          const isPur = p.type === 'purchase';
+          events.push({
+            id: `ic_pur_${p.id}_${idx}`,
+            createdAt: p.createdAt,
+            sourceLabel: isPur ? 'فاتورة مشتريات' : 'مرتجع مشتريات',
+            referenceNo: p.referenceNo,
+            notes: `المورد: ${p.supplierName}`,
+            inQty: isPur ? it.qty : 0,
+            outQty: isPur ? 0 : it.qty,
+            unitCost: it.unitCost,
+            userName: p.userName,
+          });
+        });
+      });
+
+    warehouseInvoices.forEach((w) => {
+      if (w.type === 'transfer') {
+        const srcMatch =
+          w.branchId === activeBranchId && (!whFilter || (w.warehouseId || defaultBranchWh?.id) === whFilter);
+        const tgtMatch =
+          w.targetBranchId === activeBranchId && (!whFilter || w.targetWarehouseId === whFilter);
+        if (srcMatch && canAccessRecord({ userId: w.userId, branchId: w.branchId })) {
+          w.items.forEach((it, idx) => {
+            if (it.variantId !== vId) return;
+            events.push({
+              id: `ic_wh_out_${w.id}_${idx}`,
+              createdAt: w.createdAt,
+              sourceLabel: 'تحويل صادر',
+              referenceNo: w.referenceNo,
+              notes: `إلى: ${w.targetWarehouseName || w.targetBranchId || '—'}`,
+              inQty: 0,
+              outQty: Math.abs(it.qty),
+              unitCost: it.unitCost,
+              userName: w.userName,
+            });
+          });
+        }
+        if (tgtMatch) {
+          w.items.forEach((it, idx) => {
+            if (it.variantId !== vId) return;
+            events.push({
+              id: `ic_wh_in_${w.id}_${idx}`,
+              createdAt: w.createdAt,
+              sourceLabel: 'تحويل وارد',
+              referenceNo: w.referenceNo,
+              notes: `من: ${w.warehouseName || w.branchId}`,
+              inQty: Math.abs(it.qty),
+              outQty: 0,
+              unitCost: it.unitCost,
+              userName: w.userName,
+            });
+          });
+        }
+        return;
+      }
+
+      if (w.branchId !== activeBranchId || !canAccessRecord({ userId: w.userId, branchId: w.branchId })) return;
+      if (whFilter && (w.warehouseId ? w.warehouseId !== whFilter : defaultBranchWh?.id !== whFilter)) return;
+      w.items.forEach((it, idx) => {
+        if (it.variantId !== vId) return;
+        const delta = w.type === 'waste' ? -Math.abs(it.qty) : it.qty;
+        events.push({
+          id: `ic_wh_${w.id}_${idx}`,
+          createdAt: w.createdAt,
+          sourceLabel: TYPE_META[w.type].label,
+          referenceNo: w.referenceNo,
+          notes: w.notes || TYPE_META[w.type].shortLabel,
+          inQty: delta > 0 ? delta : 0,
+          outQty: delta < 0 ? Math.abs(delta) : 0,
+          unitCost: it.unitCost,
+          userName: w.userName,
+        });
+      });
+    });
+
+    events.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+
+    const totalRecordedDelta = events.reduce((s, ev) => s + ev.inQty - ev.outQty, 0);
+    const baselineQty = Number((selectedCardItem.currentStock - totalRecordedDelta).toFixed(3));
+
+    const allEventsWithBaseline: RawCardEvent[] =
+      Math.abs(baselineQty) > 0.0001
+        ? [
+            {
+              id: `ic_base_${vId}`,
+              createdAt: events[0]
+                ? new Date(new Date(events[0].createdAt).getTime() - 1000).toISOString()
+                : new Date(0).toISOString(),
+              sourceLabel: 'رصيد تأسيسي أولي (كتالوج)',
+              referenceNo: 'INIT-STOCK',
+              notes: `الرصيد التأسيسي الأولي للصنف في ${activeBranch.name}`,
+              inQty: baselineQty > 0 ? baselineQty : 0,
+              outQty: baselineQty < 0 ? Math.abs(baselineQty) : 0,
+              unitCost: selectedCardItem.variant.cost,
+              userName: 'النظام',
+            },
+            ...events,
+          ]
+        : events;
+
+    const fromTs = cardDateFrom ? new Date(`${cardDateFrom}T00:00:00`).getTime() : null;
+    const toTs = cardDateTo ? new Date(`${cardDateTo}T23:59:59.999`).getTime() : null;
+
+    let running = 0;
+    let carriedBalance = 0;
+    const rowsInPeriod: {
+      id: string;
+      createdAt: string;
+      sourceLabel: string;
+      referenceNo: string;
+      notes: string;
+      qtyBefore: number;
+      inQty: number;
+      outQty: number;
+      qtyAfter: number;
+      unitCost: number;
+      unitPrice?: number;
+      userName: string;
+      isBaseline?: boolean;
+    }[] = [];
+
+    for (const ev of allEventsWithBaseline) {
+      const ts = new Date(ev.createdAt).getTime();
+      const qtyBefore = Number(running.toFixed(3));
+      running = Number((running + ev.inQty - ev.outQty).toFixed(3));
+      const qtyAfter = running;
+
+      if (fromTs !== null && ts < fromTs) {
+        carriedBalance = qtyAfter;
+        continue;
+      }
+      if (toTs !== null && ts > toTs) {
+        continue;
+      }
+
+      rowsInPeriod.push({
+        ...ev,
+        qtyBefore,
+        qtyAfter,
+        isBaseline: ev.referenceNo === 'INIT-STOCK',
+      });
+    }
+
+    const totalIn = Number(rowsInPeriod.reduce((s, r) => s + r.inQty, 0).toFixed(3));
+    const totalOut = Number(rowsInPeriod.reduce((s, r) => s + r.outQty, 0).toFixed(3));
+    const openingQty =
+      fromTs !== null
+        ? carriedBalance
+        : rowsInPeriod.length > 0 && rowsInPeriod[0].isBaseline
+        ? rowsInPeriod[0].inQty - rowsInPeriod[0].outQty
+        : 0;
+    const closingQty =
+      rowsInPeriod.length > 0 ? rowsInPeriod[rowsInPeriod.length - 1].qtyAfter : carriedBalance;
+
+    return {
+      rows: rowsInPeriod,
+      openingQty,
+      totalIn,
+      totalOut,
+      closingQty,
+    };
+  }, [
+    activeBranch.name,
+    activeBranchId,
+    activeWarehouseIdForFilter,
+    canAccessRecord,
+    cardDateFrom,
+    cardDateTo,
+    defaultBranchWh?.id,
+    invoices,
+    purchases,
+    selectedCardItem,
+    warehouseInvoices,
+  ]);
 
   const tabItems: { id: WarehouseSubTab; label: string; icon: React.ComponentType<{ className?: string }>; visible: boolean }[] = [
-    { id: 'stock', label: 'أرصدة المخزن', icon: Boxes, visible: true },
-    { id: 'opening', label: 'فاتورة أول المدة', icon: FilePlus2, visible: canOpening },
-    { id: 'adjustment', label: 'فاتورة تسوية رصيد', icon: ClipboardCheck, visible: canAdjustment },
-    { id: 'waste', label: 'فاتورة توالف', icon: AlertTriangle, visible: canWaste },
-    { id: 'history', label: 'سجل فواتير المخزن', icon: History, visible: true },
-    { id: 'movements', label: 'دفتر حركات المخزن', icon: ArrowDownUp, visible: true },
+    { id: 'stock', label: 'أرصدة المخازن', icon: Boxes, visible: true },
+    { id: 'warehouses', label: 'إدارة المخازن', icon: Warehouse, visible: canManageWh },
+    { id: 'branches', label: 'إنشاء وإدارة الأفرع', icon: Building2, visible: canManageWh },
+    { id: 'item_card', label: 'كارت الصنف', icon: ClipboardList, visible: canStockCard },
+    { id: 'opening', label: 'أول المدة', icon: FilePlus2, visible: canOpening },
+    { id: 'adjustment', label: 'تسوية رصيد', icon: ClipboardCheck, visible: canAdjustment },
+    { id: 'waste', label: 'توالف', icon: AlertTriangle, visible: canWaste },
+    { id: 'transfer', label: 'تحويل مخزني', icon: ArrowLeftRight, visible: canTransfer },
+    { id: 'history', label: 'سجل السندات', icon: History, visible: true },
+    { id: 'movements', label: 'دفتر الحركات', icon: ArrowDownUp, visible: true },
   ];
 
-  const isVoucherTab = viewTab === 'opening' || viewTab === 'adjustment' || viewTab === 'waste';
+  const isVoucherTab =
+    viewTab === 'opening' || viewTab === 'adjustment' || viewTab === 'waste' || viewTab === 'transfer';
 
   return (
     <div className="space-y-5">
       {/* Print Header */}
       {!previewWh && (
         <div className="hidden print:block border-b border-slate-300 pb-3 mb-4 text-xs">
-          <div className="text-lg font-bold">
-            {currentTenant.name} — نظام مخازن الفرع ({activeBranch.name})
-          </div>
-          <div className="text-slate-600 mt-1">
-            تاريخ الطباعة: {formatDateTimeEn(new Date())} · القسم: {tabItems.find((t) => t.id === viewTab)?.label}
+          <div className="flex items-center gap-3">
+            {currentTenant.settings.logoDataUrl && (
+              <img
+                src={currentTenant.settings.logoDataUrl}
+                alt={currentTenant.name}
+                className="w-12 h-12 object-contain shrink-0"
+              />
+            )}
+            <div>
+              <div className="text-lg font-bold">
+                {currentTenant.name} — نظام مخازن الفرع ({activeBranch.name})
+              </div>
+              <div className="text-slate-600 mt-1">
+                تاريخ الطباعة: {formatDateTimeEn(new Date())} · القسم: {tabItems.find((t) => t.id === viewTab)?.label}
+              </div>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Header + Branch Switcher */}
+      {/* Header + Branch & Warehouse Switchers */}
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
         <div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
             <Warehouse className="w-6 h-6 text-teal-700 dark:text-teal-400" />
-            <span>إدارة مخزن الفرع — {activeBranch.name}</span>
+            <span>
+              نظام المخازن — {activeBranch.name}
+              {activeWarehouse ? ` / ${activeWarehouse.name}` : ''}
+            </span>
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            نظام مخازن مستقل لكل فرع: أرصدة أول المدة، تسويات الجرد المخزني، وفواتير التوالف والربط المالي المباشر
+            تعدد المخازن والأفرع، أرصدة أول المدة، تسويات الجرد، التوالف، والتحويلات بين المخازن والأفرع بربط مالي ومحاسبي كامل
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {isSuperAdmin ? (
+        {viewTab !== 'warehouses' && viewTab !== 'branches' && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {isSuperAdmin ? (
+              <div className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5">
+                <span className="text-slate-500 font-semibold">الفرع:</span>
+                <select
+                  value={activeBranchId}
+                  onChange={(e) => setSelectedBranchId(e.target.value)}
+                  className="bg-transparent font-bold text-teal-700 dark:text-teal-400 focus:outline-none"
+                >
+                  {branches.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} ({b.code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 font-semibold">
+                <Lock className="w-3.5 h-3.5" />
+                <span>فرعك المخوّل ({activeBranch.code})</span>
+              </span>
+            )}
+
             <div className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5">
-              <span className="text-slate-500 font-semibold">مخزن الفرع:</span>
+              <span className="text-slate-500 font-semibold">المخزن:</span>
               <select
-                value={activeBranchId}
-                onChange={(e) => setSelectedBranchId(e.target.value)}
+                value={activeWarehouseIdForFilter}
+                onChange={(e) => setSelectedWarehouseId(e.target.value)}
                 className="bg-transparent font-bold text-teal-700 dark:text-teal-400 focus:outline-none"
               >
-                {branches.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name} ({b.code})
+                {!isFormTab && viewTab !== 'item_card' && (
+                  <option value="all">جميع مخازن الفرع ({branchWarehouses.length})</option>
+                )}
+                {branchWarehouses.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name} ({w.code})
                   </option>
                 ))}
               </select>
             </div>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 font-semibold">
-              <Lock className="w-3.5 h-3.5" />
-              <span>مخزن فرعك المخوّل فقط ({activeBranch.code})</span>
-            </span>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Sub-Tabs Navigation */}
@@ -706,6 +1272,18 @@ export const WarehouseView: React.FC = () => {
             );
           })}
       </div>
+
+      {/* WAREHOUSES & BRANCHES MANAGEMENT TABS */}
+      {(viewTab === 'warehouses' || viewTab === 'branches') && (
+        <WarehouseManagementPanel
+          mode={viewTab}
+          onOpenWarehouseStock={(brId, whId) => {
+            if (isSuperAdmin) setSelectedBranchId(brId);
+            setSelectedWarehouseId(whId || 'all');
+            switchTab('stock');
+          }}
+        />
+      )}
 
       {/* =========================================================
           TAB 1: أرصدة المخزن المستقل للفرع
@@ -822,12 +1400,13 @@ export const WarehouseView: React.FC = () => {
                     <th className="py-2.5 px-3">تكلفة الوحدة</th>
                     <th className="py-2.5 px-3">القيمة بالتكلفة</th>
                     <th className="py-2.5 px-3">القيمة بالبيع</th>
+                    <th className="py-2.5 px-3 text-left no-print">كارت الصنف</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {filteredStockRows.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-8 text-center text-slate-400">
+                      <td colSpan={9} className="py-8 text-center text-slate-400">
                         لا توجد أصناف مطابقة في مخزن هذا الفرع.
                       </td>
                     </tr>
@@ -870,6 +1449,21 @@ export const WarehouseView: React.FC = () => {
                         <td className="py-2.5 px-3 tabular-nums font-bold text-teal-700 dark:text-teal-400">
                           {formatMoney(r.retailValue)}
                         </td>
+                        <td className="py-2.5 px-3 text-left whitespace-nowrap no-print">
+                          {canStockCard && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCardVariantId(r.variant.id);
+                                switchTab('item_card');
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800 font-semibold hover:bg-teal-100 inline-flex items-center gap-1"
+                            >
+                              <ClipboardList className="w-3.5 h-3.5" />
+                              <span>كارت الصنف</span>
+                            </button>
+                          )}
+                        </td>
                       </tr>
                     ))
                   )}
@@ -877,6 +1471,259 @@ export const WarehouseView: React.FC = () => {
               </table>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* =========================================================
+          TAB 1B: كارت الصنف وحركة الرصيد التراكمي
+         ========================================================= */}
+      {viewTab === 'item_card' && !canStockCard && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500">
+          ليس لديك صلاحية استعراض كارت الصنف وحركة المخزون.
+        </div>
+      )}
+
+      {viewTab === 'item_card' && canStockCard && (
+        <div className="space-y-4">
+          {/* Selector + Date Range Bar */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs no-print">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={cardItemQuery}
+                onChange={(e) => setCardItemQuery(e.target.value)}
+                placeholder="تصفية قائمة الأصناف..."
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
+              />
+            </div>
+
+            <select
+              value={selectedCardItem?.variant.id || ''}
+              onChange={(e) => setCardVariantId(e.target.value)}
+              className="lg:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 font-bold"
+            >
+              {filteredCardOptions.map((opt) => (
+                <option key={opt.variant.id} value={opt.variant.id}>
+                  {opt.product.name} — {opt.variant.name} ({opt.variant.barcode}) · رصيد: {opt.currentStock}
+                </option>
+              ))}
+            </select>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-500">من:</span>
+              <input
+                type="date"
+                value={cardDateFrom}
+                onChange={(e) => setCardDateFrom(e.target.value)}
+                className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 tabular-nums"
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-500">إلى:</span>
+              <input
+                type="date"
+                value={cardDateTo}
+                onChange={(e) => setCardDateTo(e.target.value)}
+                className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 tabular-nums"
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-1"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>طباعة</span>
+              </button>
+              <button
+                type="button"
+                disabled={!selectedCardItem}
+                onClick={() => {
+                  if (!selectedCardItem) return;
+                  exportCsv(
+                    `item-card-${selectedCardItem.variant.barcode}-${activeBranch.code}.csv`,
+                    ['التاريخ', 'نوع الحركة', 'المرجع', 'البيان', 'قبل الحركة', 'وارد (+)', 'صادر (-)', 'بعد الحركة', 'التكلفة', 'المستخدم'],
+                    itemCardLedger.rows.map((r) => [
+                      formatDateTimeEn(r.createdAt),
+                      r.sourceLabel,
+                      r.referenceNo,
+                      r.notes,
+                      r.qtyBefore,
+                      r.inQty,
+                      r.outQty,
+                      r.qtyAfter,
+                      r.unitCost,
+                      r.userName,
+                    ])
+                  );
+                }}
+                className="flex-1 px-2.5 py-1.5 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 inline-flex items-center justify-center gap-1 disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>CSV</span>
+              </button>
+            </div>
+          </div>
+
+          {selectedCardItem ? (
+            <>
+              {/* Item Identity Header Card */}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 font-bold">
+                      كارت الصنف
+                    </span>
+                    <span className="text-slate-500">{selectedCardItem.catName}</span>
+                    <span className="text-slate-400">·</span>
+                    <span className="text-slate-500">المخزن: {activeBranch.name}</span>
+                  </div>
+                  <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                    {selectedCardItem.product.name} — {selectedCardItem.variant.name}
+                  </h2>
+                  <div className="flex flex-wrap items-center gap-4 text-slate-600 dark:text-slate-300 pt-0.5">
+                    <span>
+                      SKU: <strong className="font-mono-tabular">{selectedCardItem.variant.sku}</strong>
+                    </span>
+                    <span>
+                      الوحدة: <strong>{selectedCardItem.unitName}</strong>
+                    </span>
+                    <span>
+                      التكلفة: <strong className="tabular-nums">{formatMoney(selectedCardItem.variant.cost)}</strong>
+                    </span>
+                    <span>
+                      سعر البيع: <strong className="tabular-nums text-teal-700 dark:text-teal-400">{formatMoney(selectedCardItem.variant.price)}</strong>
+                    </span>
+                    <span>
+                      حد التنبيه: <strong className="tabular-nums">{selectedCardItem.variant.lowStockThreshold}</strong>
+                    </span>
+                  </div>
+                </div>
+                <div className="bg-white p-2 rounded-lg border border-slate-200">
+                  <BarcodeSvg value={selectedCardItem.variant.barcode} height={34} width={1.3} displayValue />
+                </div>
+              </div>
+
+              {/* 4 KPI Strip */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                  <div className="text-xs text-slate-500">
+                    {cardDateFrom ? 'الرصيد المنقول قبل الفترة' : 'الرصيد التأسيسي / أول المدة'}
+                  </div>
+                  <div className="text-xl font-bold tabular-nums mt-1">{itemCardLedger.openingQty}</div>
+                </div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                  <div className="text-xs text-slate-500">إجمالي الوارد (+)</div>
+                  <div className="text-xl font-bold tabular-nums mt-1 text-emerald-700 dark:text-emerald-400">
+                    +{itemCardLedger.totalIn}
+                  </div>
+                </div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                  <div className="text-xs text-slate-500">إجمالي الصادر (-)</div>
+                  <div className="text-xl font-bold tabular-nums mt-1 text-rose-600">
+                    -{itemCardLedger.totalOut}
+                  </div>
+                </div>
+                <div className="bg-gradient-to-br from-teal-50 to-white dark:from-teal-950/30 dark:to-slate-900 border border-teal-200 dark:border-teal-800/60 rounded-xl p-4">
+                  <div className="text-xs text-teal-800 dark:text-teal-300 font-semibold">
+                    الرصيد الفعلي الحالي بالمخزن
+                  </div>
+                  <div className="text-xl font-bold tabular-nums mt-1 text-teal-700 dark:text-teal-300">
+                    {selectedCardItem.currentStock} {selectedCardItem.unitName}
+                  </div>
+                </div>
+              </div>
+
+              {/* Chronological Running Balance Table */}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                  <span className="font-bold text-sm">
+                    سجل حركة كارت الصنف التفصيلي ({itemCardLedger.rows.length} حركة)
+                  </span>
+                  <span className="text-xs text-slate-500">مرتب زمنياً مع الرصيد قبل وبعد كل حركة</span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-right">
+                    <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                      <tr>
+                        <th className="py-2.5 px-3">التاريخ والوقت</th>
+                        <th className="py-2.5 px-3">نوع الحركة / المستند</th>
+                        <th className="py-2.5 px-3">رقم المرجع</th>
+                        <th className="py-2.5 px-3">البيان / الجهة</th>
+                        <th className="py-2.5 px-3">قبل الحركة</th>
+                        <th className="py-2.5 px-3">وارد (+)</th>
+                        <th className="py-2.5 px-3">صادر (-)</th>
+                        <th className="py-2.5 px-3">الرصيد بعد</th>
+                        <th className="py-2.5 px-3">سعر الوحدة</th>
+                        <th className="py-2.5 px-3">المسؤول</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {cardDateFrom && (
+                        <tr className="bg-slate-50/70 dark:bg-slate-950/50 font-semibold">
+                          <td colSpan={4} className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
+                            رصيد منقول من حركات سابقة قبل {cardDateFrom}
+                          </td>
+                          <td className="py-2.5 px-3 tabular-nums">—</td>
+                          <td className="py-2.5 px-3 tabular-nums">—</td>
+                          <td className="py-2.5 px-3 tabular-nums">—</td>
+                          <td className="py-2.5 px-3 tabular-nums font-bold text-teal-700 dark:text-teal-400">
+                            {itemCardLedger.openingQty}
+                          </td>
+                          <td colSpan={2}></td>
+                        </tr>
+                      )}
+                      {itemCardLedger.rows.length === 0 ? (
+                        <tr>
+                          <td colSpan={10} className="py-8 text-center text-slate-400">
+                            لا توجد حركات مسجلة لهذا الصنف ضمن الفترة المحددة.
+                          </td>
+                        </tr>
+                      ) : (
+                        itemCardLedger.rows.map((r) => (
+                          <tr
+                            key={r.id}
+                            className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/30 ${
+                              r.isBaseline ? 'bg-teal-50/30 dark:bg-teal-950/10' : ''
+                            }`}
+                          >
+                            <td className="py-2.5 px-3 tabular-nums text-slate-500 whitespace-nowrap">
+                              {r.isBaseline ? 'تأسيس أولي' : formatDateTimeEn(r.createdAt)}
+                            </td>
+                            <td className="py-2.5 px-3 font-semibold whitespace-nowrap">{r.sourceLabel}</td>
+                            <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap">{r.referenceNo}</td>
+                            <td className="py-2.5 px-3">{r.notes}</td>
+                            <td className="py-2.5 px-3 tabular-nums text-slate-500">{r.qtyBefore}</td>
+                            <td className="py-2.5 px-3 tabular-nums font-bold text-emerald-700 dark:text-emerald-400">
+                              {r.inQty > 0 ? `+${r.inQty}` : '—'}
+                            </td>
+                            <td className="py-2.5 px-3 tabular-nums font-bold text-rose-600">
+                              {r.outQty > 0 ? `-${r.outQty}` : '—'}
+                            </td>
+                            <td className="py-2.5 px-3 tabular-nums font-bold text-teal-700 dark:text-teal-400">
+                              {r.qtyAfter}
+                            </td>
+                            <td className="py-2.5 px-3 tabular-nums whitespace-nowrap">
+                              {r.unitPrice !== undefined ? formatMoney(r.unitPrice) : formatMoney(r.unitCost)}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-500 whitespace-nowrap">{r.userName}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-400">
+              لا توجد أصناف متاحة في مخزن هذا الفرع لعرض كارت الصنف.
+            </div>
+          )}
         </div>
       )}
 
@@ -903,7 +1750,7 @@ export const WarehouseView: React.FC = () => {
           </div>
 
           {/* Voucher Metadata */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
             <div>
               <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">رقم السند / المرجع</label>
               <input
@@ -915,15 +1762,61 @@ export const WarehouseView: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">الفرع المستهدف</label>
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
+                {voucherType === 'transfer' ? 'الفرع والمخزن المصدر' : 'الفرع والمخزن المستهدف'}
+              </label>
               <input
                 type="text"
                 readOnly
-                value={`${activeBranch.name} (${activeBranch.code})`}
+                value={`${activeBranch.name} — ${activeWarehouse?.name || defaultBranchWh?.name || '—'}`}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-semibold"
               />
             </div>
-            <div>
+            {voucherType === 'transfer' && (
+              <>
+                <div>
+                  <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">الفرع المستلم *</label>
+                  <select
+                    value={targetBranchId}
+                    onChange={(e) => {
+                      const nextBr = e.target.value;
+                      setTargetBranchId(nextBr);
+                      const firstWh = warehouses.find(
+                        (w) => w.branchId === nextBr && w.active && w.id !== activeWarehouse?.id
+                      );
+                      setTargetWarehouseId(firstWh?.id || '');
+                    }}
+                    required
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
+                  >
+                    {branches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} ({b.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">المخزن المستلم *</label>
+                  <select
+                    value={targetWarehouseId}
+                    onChange={(e) => setTargetWarehouseId(e.target.value)}
+                    required
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
+                  >
+                    <option value="">اختر المخزن المستلم...</option>
+                    {targetBranchWarehouses
+                      .filter((w) => w.id !== activeWarehouse?.id)
+                      .map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.name} ({w.code})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </>
+            )}
+            <div className={voucherType === 'transfer' ? 'sm:col-span-2 lg:col-span-4' : 'sm:col-span-2'}>
               <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
                 {voucherType === 'waste' ? 'سبب التلف / الملاحظات *' : 'ملاحظات السند'}
               </label>
@@ -937,6 +1830,8 @@ export const WarehouseView: React.FC = () => {
                     ? 'رصيد افتتاحي عند بدء التشغيل...'
                     : voucherType === 'stock_adjustment'
                     ? 'جرد شهري / تسوية فروقات...'
+                    : voucherType === 'transfer'
+                    ? 'سبب التحويل أو رقم الشحنة الداخلية...'
                     : 'انتهاء صلاحية / تلف تغليف / كسر...'
                 }
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
@@ -1018,6 +1913,8 @@ export const WarehouseView: React.FC = () => {
                           ? 'كمية أول المدة (+)'
                           : voucherType === 'stock_adjustment'
                           ? 'الرصيد الفعلي (الجرد)'
+                          : voucherType === 'transfer'
+                          ? 'الكمية المحوّلة'
                           : 'كمية التالف (-)'}
                       </th>
                       <th className="py-2.5 px-3">
@@ -1127,7 +2024,9 @@ export const WarehouseView: React.FC = () => {
                     </strong>
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    سيتم تحديث أرصدة مخزن ({activeBranch.name}) وربط الحركة مالياً فور الاعتماد.
+                    {voucherType === 'transfer'
+                      ? `سيتم الخصم من (${activeWarehouse?.name || defaultBranchWh?.name || '—'}) والإضافة فوراً إلى (${warehouses.find((w) => w.id === targetWarehouseId)?.name || '—'}).`
+                      : `سيتم تحديث أرصدة مخزن (${activeWarehouse?.name || defaultBranchWh?.name || activeBranch.name}) وربط الحركة مالياً فور الاعتماد.`}
                   </div>
                 </div>
                 <button
@@ -1148,7 +2047,7 @@ export const WarehouseView: React.FC = () => {
          ========================================================= */}
       {viewTab === 'history' && (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
               <div className="text-xs text-slate-500">إجمالي السندات</div>
               <div className="text-xl font-bold tabular-nums mt-1">{historyStats.count}</div>
@@ -1167,6 +2066,12 @@ export const WarehouseView: React.FC = () => {
                 }`}
               >
                 {formatMoney(historyStats.adjustment)}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-slate-500">التحويلات المخزنية</div>
+              <div className="text-xl font-bold tabular-nums mt-1 text-indigo-700 dark:text-indigo-400">
+                {formatMoney(historyStats.transfers)}
               </div>
             </div>
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
@@ -1236,6 +2141,7 @@ export const WarehouseView: React.FC = () => {
                   <option value="opening_balance">فواتير أول المدة</option>
                   <option value="stock_adjustment">فواتير التسوية</option>
                   <option value="waste">فواتير التوالف</option>
+                  <option value="transfer">سندات التحويل</option>
                 </select>
                 <div className="flex items-center gap-1.5">
                   <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -1283,8 +2189,21 @@ export const WarehouseView: React.FC = () => {
                       <tr key={w.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                         <td className="py-2.5 px-3 whitespace-nowrap">
                           <div className="font-mono-tabular font-bold">{w.referenceNo}</div>
-                          <div className="text-[11px] font-semibold text-teal-700 dark:text-teal-400">
+                          <div
+                            className={`text-[11px] font-semibold ${
+                              w.type === 'transfer'
+                                ? 'text-indigo-700 dark:text-indigo-400'
+                                : w.type === 'waste'
+                                ? 'text-rose-600'
+                                : 'text-teal-700 dark:text-teal-400'
+                            }`}
+                          >
                             {TYPE_META[w.type].label}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            {w.type === 'transfer'
+                              ? `${w.warehouseName || '—'} ← ${w.targetWarehouseName || '—'}`
+                              : w.warehouseName || defaultBranchWh?.name || activeBranch.name}
                           </div>
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap tabular-nums">
@@ -1383,6 +2302,7 @@ export const WarehouseView: React.FC = () => {
                 <option value="opening_balance">فواتير أول المدة</option>
                 <option value="stock_adjustment">تسويات الجرد</option>
                 <option value="waste">التوالف</option>
+                <option value="transfer">التحويلات المخزنية</option>
                 <option value="purchase">المشتريات</option>
                 <option value="purchase_return">مرتجعات المشتريات</option>
                 <option value="sale">المبيعات</option>
@@ -1440,7 +2360,10 @@ export const WarehouseView: React.FC = () => {
                       <td className="py-2.5 px-3 tabular-nums whitespace-nowrap text-slate-500">
                         {formatDateTimeEn(m.createdAt)}
                       </td>
-                      <td className="py-2.5 px-3 font-semibold">{m.sourceLabel}</td>
+                      <td className="py-2.5 px-3 font-semibold">
+                        <div>{m.sourceLabel}</div>
+                        <div className="text-[10px] font-normal text-slate-400">{m.warehouseLabel}</div>
+                      </td>
                       <td className="py-2.5 px-3 font-mono-tabular font-semibold">{m.referenceNo}</td>
                       <td className="py-2.5 px-3">
                         <span className="font-bold">{m.productName}</span>{' '}
@@ -1483,10 +2406,10 @@ export const WarehouseView: React.FC = () => {
               </button>
             </div>
             <div className="p-5 bg-white text-slate-900 text-xs space-y-4 overflow-y-auto">
-              <div className="text-center border-b border-dashed border-slate-300 pb-3">
-                <div className="text-base font-bold">{currentTenant.name}</div>
-                <div className="text-slate-600 font-semibold mt-0.5">{TYPE_META[previewWh.type].label}</div>
-              </div>
+              <CompanyDocumentHeader
+                tenant={currentTenant}
+                subtitle={TYPE_META[previewWh.type].label}
+              />
               <div className="grid grid-cols-2 gap-2 text-[11px]">
                 <div>
                   المرجع: <strong className="font-mono-tabular">{previewWh.referenceNo}</strong>
@@ -1496,6 +2419,19 @@ export const WarehouseView: React.FC = () => {
                   الفرع: <strong>{branches.find((b) => b.id === previewWh.branchId)?.name}</strong>
                 </div>
                 <div className="text-left">المسؤول: {previewWh.userName}</div>
+                <div className="col-span-2">
+                  {previewWh.type === 'transfer' ? (
+                    <>
+                      المسار: <strong>{previewWh.warehouseName || '—'}</strong> ←{' '}
+                      <strong>{previewWh.targetWarehouseName || '—'}</strong>{' '}
+                      ({branches.find((b) => b.id === previewWh.targetBranchId)?.name || ''})
+                    </>
+                  ) : (
+                    <>
+                      المخزن: <strong>{previewWh.warehouseName || 'المخزن الرئيسي'}</strong>
+                    </>
+                  )}
+                </div>
               </div>
               {previewWh.notes && (
                 <div className="p-2 rounded bg-slate-50 border border-slate-200 text-[11px]">

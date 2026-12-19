@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'ميزان POS | نظام نقاط البيع',
-          short_name: 'ميزان POS',
-          description: 'نظام نقاط بيع احترافي متعدد الفروع والشركات يعمل دون اتصال PWA',
+          name: 'A33maly | نظام نقاط البيع',
+          short_name: 'A33maly',
+          description: 'نظام A33maly الاحترافي متعدد الفروع والشركات يعمل دون اتصال PWA',
           theme_color: '#0F766E',
           background_color: '#F8FAFC',
           display: 'standalone',

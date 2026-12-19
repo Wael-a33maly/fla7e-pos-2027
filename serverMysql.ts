@@ -1,0 +1,2360 @@
+import fs from 'fs';
+import mysql, { Connection, Pool, PoolConnection } from 'mysql2/promise';
+import type {
+  AccountingVoucher,
+  ApiKeyRecord,
+  AppNotification,
+  AuditLog,
+  Branch,
+  Category,
+  ChartAccountNode,
+  ConflictRecord,
+  Customer,
+  Expense,
+  Invoice,
+  LabelTemplate,
+  PaymentMethod,
+  PrintJob,
+  Product,
+  PurchaseInvoice,
+  PushRule,
+  PushSubscriptionRecord,
+  SalesRep,
+  Shift,
+  Supplier,
+  Tenant,
+  Unit,
+  User,
+  Warehouse,
+  WarehouseInvoice,
+  WebhookRecord,
+} from './src/types/pos';
+
+export interface MysqlConnectionConfig {
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  password?: string;
+  prefix?: string;
+  socketPath?: string;
+}
+
+export interface MysqlActiveSessionRow {
+  sessionId: string;
+  deviceId: string;
+  deviceLabel: string;
+  loginAt: string;
+}
+
+export interface MysqlChartAccountRow extends ChartAccountNode {
+  tenantId: string;
+}
+
+export interface MysqlStoreSnapshot {
+  tenants: Tenant[];
+  branches: Branch[];
+  warehouses: Warehouse[];
+  users: User[];
+  categories: Category[];
+  units: Unit[];
+  products: Product[];
+  paymentMethods: PaymentMethod[];
+  salesReps: SalesRep[];
+  customers: Customer[];
+  suppliers: Supplier[];
+  shifts: Shift[];
+  invoices: Invoice[];
+  purchases: PurchaseInvoice[];
+  warehouseInvoices: WarehouseInvoice[];
+  expenses: Expense[];
+  chartAccounts: MysqlChartAccountRow[];
+  accountingVouchers: AccountingVoucher[];
+  labelTemplates: LabelTemplate[];
+  printJobs: PrintJob[];
+  notifications: AppNotification[];
+  pushSubscriptions: PushSubscriptionRecord[];
+  apiKeys: ApiKeyRecord[];
+  webhooks: WebhookRecord[];
+  auditLogs: AuditLog[];
+  conflicts: ConflictRecord[];
+  pushRules: PushRule[];
+  processedIdempotencyKeys: Record<string, { invoiceId: string; createdAt: string }>;
+  activeSessions: Record<string, MysqlActiveSessionRow>;
+  installLockJson?: string;
+  adminPasswordSha256?: string;
+}
+
+function sanitizePrefix(raw?: string): string {
+  const cleaned = String(raw || 'a33_').replace(/[^a-zA-Z0-9_]/g, '');
+  return cleaned || 'a33_';
+}
+
+const COMMON_LINUX_SOCKETS = [
+  '/var/run/mysqld/mysqld.sock',
+  '/var/lib/mysql/mysql.sock',
+  '/tmp/mysql.sock',
+];
+
+function buildConnectCandidates(cfg: MysqlConnectionConfig): mysql.ConnectionOptions[] {
+  const base = {
+    user: cfg.username,
+    password: cfg.password || '',
+    database: cfg.database,
+    charset: 'utf8mb4',
+    connectTimeout: 5000,
+  };
+
+  if (cfg.socketPath && cfg.socketPath.trim()) {
+    return [{ ...base, socketPath: cfg.socketPath.trim() }];
+  }
+
+  const host = (cfg.host || '127.0.0.1').trim();
+  const port = Number(cfg.port) || 3306;
+  const candidates: mysql.ConnectionOptions[] = [{ ...base, host, port }];
+
+  if (host === 'localhost') {
+    candidates.push({ ...base, host: '127.0.0.1', port });
+    for (const sock of COMMON_LINUX_SOCKETS) {
+      if (fs.existsSync(sock)) {
+        candidates.push({ ...base, socketPath: sock });
+      }
+    }
+  }
+  return candidates;
+}
+
+export async function openMysqlConnection(cfg: MysqlConnectionConfig): Promise<{
+  conn: Connection;
+  resolvedOption: mysql.ConnectionOptions;
+}> {
+  const candidates = buildConnectCandidates(cfg);
+  let lastError: unknown = null;
+
+  for (const opt of candidates) {
+    try {
+      const conn = await mysql.createConnection(opt);
+      await conn.ping();
+      return { conn, resolvedOption: opt };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('تعذر الاتصال بخادم MySQL.');
+}
+
+export function formatMysqlErrorArabic(err: unknown, cfg: MysqlConnectionConfig): string {
+  const e = err as { code?: string; errno?: number; message?: string };
+  switch (e?.code) {
+    case 'ER_ACCESS_DENIED_ERROR':
+      return `تم رفض الدخول لقاعدة البيانات: تأكد من اسم المستخدم (${cfg.username}) وكلمة المرور من لوحة هوستنجر hPanel.`;
+    case 'ER_BAD_DB_ERROR':
+      return `قاعدة البيانات (${cfg.database}) غير موجودة. يرجى إنشاؤها أولاً من قسم Databases في لوحة هوستنجر.`;
+    case 'ENOTFOUND':
+      return `تعذر العثور على مضيف قاعدة البيانات (${cfg.host}). في استضافة هوستنجر المشتركة استخدم localhost أو 127.0.0.1.`;
+    case 'ECONNREFUSED':
+    case 'ETIMEDOUT':
+      return `تعذر الوصول إلى خادم MySQL على ${cfg.host}:${cfg.port}. تأكد من استخدام localhost على استضافة هوستنجر المشتركة.`;
+    default:
+      return e?.message || 'فشل الاتصال بقاعدة بيانات MySQL.';
+  }
+}
+
+export async function testMysqlConnection(cfg: MysqlConnectionConfig): Promise<{
+  ok: boolean;
+  version?: string;
+  resolvedSocketOrHost?: string;
+  message: string;
+}> {
+  const prefix = sanitizePrefix(cfg.prefix);
+  let conn: Connection | null = null;
+  try {
+    const opened = await openMysqlConnection(cfg);
+    conn = opened.conn;
+    const [rows] = await conn.query('SELECT VERSION() AS version, DATABASE() AS dbName');
+    const info = Array.isArray(rows) && rows.length > 0 ? (rows[0] as { version?: string; dbName?: string }) : {};
+
+    const probeTable = `\`${prefix}install_probe\``;
+    await conn.query(
+      `CREATE TABLE IF NOT EXISTS ${probeTable} (id INT PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+    );
+    await conn.query(`DROP TABLE IF EXISTS ${probeTable}`);
+
+    const via = opened.resolvedOption.socketPath
+      ? `Socket: ${opened.resolvedOption.socketPath}`
+      : `${opened.resolvedOption.host}:${opened.resolvedOption.port}`;
+
+    return {
+      ok: true,
+      version: info.version || 'MySQL/MariaDB',
+      resolvedSocketOrHost: via,
+      message: `تم الاتصال بقاعدة بيانات هوستنجر بنجاح (${info.version || 'MySQL'} · ${via}) وتم التحقق من صلاحية إنشاء جميع الجداول.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: formatMysqlErrorArabic(err, cfg),
+    };
+  } finally {
+    if (conn) {
+      await conn.end().catch(() => {});
+    }
+  }
+}
+
+function getCreateTableStatements(rawPrefix?: string): string[] {
+  const p = sanitizePrefix(rawPrefix);
+  return [
+    `CREATE TABLE IF NOT EXISTS \`${p}app_state\` (
+      state_key VARCHAR(64) NOT NULL PRIMARY KEY,
+      payload LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}tenants\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      name VARCHAR(255) NOT NULL,
+      slug VARCHAR(120) NOT NULL DEFAULT '',
+      domain VARCHAR(255) NOT NULL DEFAULT '',
+      plan VARCHAR(32) NOT NULL DEFAULT 'enterprise',
+      status VARCHAR(32) NOT NULL DEFAULT 'active',
+      isolation_mode VARCHAR(32) NOT NULL DEFAULT 'shared_db',
+      currency VARCHAR(32) NOT NULL,
+      decimals TINYINT(1) NOT NULL DEFAULT 3,
+      tax_rate DECIMAL(10,3) NOT NULL DEFAULT 0,
+      logo_data_url MEDIUMTEXT NULL,
+      settings_json LONGTEXT NOT NULL,
+      created_at VARCHAR(40) NOT NULL DEFAULT '',
+      updated_at VARCHAR(40) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}branches\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      code VARCHAR(80) NOT NULL,
+      phone VARCHAR(64) NULL,
+      address VARCHAR(500) NULL,
+      printer_ip VARCHAR(64) NULL,
+      default_label_template_id VARCHAR(80) NULL,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      INDEX idx_branches_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}warehouses\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      code VARCHAR(80) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      name_en VARCHAR(255) NULL,
+      type VARCHAR(32) NOT NULL DEFAULT 'main',
+      is_default TINYINT(1) NOT NULL DEFAULT 0,
+      address VARCHAR(500) NULL,
+      keeper_name VARCHAR(255) NULL,
+      phone VARCHAR(64) NULL,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_warehouses_tenant (tenant_id),
+      INDEX idx_warehouses_branch (branch_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}users\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      email VARCHAR(255) NOT NULL,
+      role VARCHAR(64) NOT NULL,
+      pin_code VARCHAR(16) NOT NULL,
+      password_sha256 VARCHAR(128) NULL,
+      custom_permissions_json TEXT NULL,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      INDEX idx_users_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}categories\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      parent_id VARCHAR(80) NULL,
+      name VARCHAR(255) NOT NULL,
+      sort_order INT NOT NULL DEFAULT 0,
+      INDEX idx_categories_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}units\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      name VARCHAR(120) NOT NULL,
+      short_name VARCHAR(32) NOT NULL,
+      INDEX idx_units_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}products\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      category_id VARCHAR(80) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      name_en VARCHAR(255) NULL,
+      image_url MEDIUMTEXT NULL,
+      branch_ids_json TEXT NOT NULL,
+      warehouse_ids_json TEXT NULL,
+      variants_json LONGTEXT NOT NULL,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      INDEX idx_products_tenant (tenant_id),
+      INDEX idx_products_cat (category_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}payment_methods\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      name VARCHAR(120) NOT NULL,
+      type VARCHAR(32) NOT NULL,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      sort_order INT NOT NULL DEFAULT 0,
+      INDEX idx_pm_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}sales_reps\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      code VARCHAR(64) NOT NULL DEFAULT '',
+      name VARCHAR(255) NOT NULL,
+      name_en VARCHAR(255) NULL,
+      phone VARCHAR(64) NOT NULL DEFAULT '',
+      commission_rate DECIMAL(6,2) NOT NULL DEFAULT 0,
+      commission_scheme_id VARCHAR(80) NULL,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_sales_reps_tenant (tenant_id),
+      INDEX idx_sales_reps_branch (branch_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}customers\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      phone VARCHAR(64) NOT NULL DEFAULT '',
+      account_number VARCHAR(80) NULL,
+      address VARCHAR(500) NULL,
+      sales_rep_id VARCHAR(80) NULL,
+      sales_rep_name VARCHAR(255) NULL,
+      loyalty_points INT NOT NULL DEFAULT 0,
+      total_spent DECIMAL(14,3) NOT NULL DEFAULT 0,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_customers_tenant (tenant_id),
+      INDEX idx_customers_rep (sales_rep_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}suppliers\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      phone VARCHAR(64) NOT NULL DEFAULT '',
+      tax_number VARCHAR(120) NOT NULL DEFAULT '',
+      opening_balance DECIMAL(14,3) NOT NULL DEFAULT 0,
+      INDEX idx_suppliers_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}shifts\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      user_id VARCHAR(80) NOT NULL,
+      user_name VARCHAR(255) NOT NULL DEFAULT '',
+      status VARCHAR(32) NOT NULL,
+      opening_cash DECIMAL(14,3) NOT NULL DEFAULT 0,
+      closing_cash DECIMAL(14,3) NULL,
+      expected_cash DECIMAL(14,3) NOT NULL DEFAULT 0,
+      total_sales DECIMAL(14,3) NOT NULL DEFAULT 0,
+      total_returns DECIMAL(14,3) NOT NULL DEFAULT 0,
+      total_expenses DECIMAL(14,3) NOT NULL DEFAULT 0,
+      invoice_count INT NOT NULL DEFAULT 0,
+      opened_at VARCHAR(40) NOT NULL,
+      closed_at VARCHAR(40) NULL,
+      created_offline TINYINT(1) NOT NULL DEFAULT 0,
+      events_json LONGTEXT NULL,
+      INDEX idx_shifts_tenant_branch (tenant_id, branch_id),
+      INDEX idx_shifts_status (status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}invoices\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      uuid VARCHAR(80) NOT NULL DEFAULT '',
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      warehouse_id VARCHAR(80) NULL,
+      warehouse_name VARCHAR(255) NULL,
+      shift_id VARCHAR(80) NOT NULL,
+      user_id VARCHAR(80) NOT NULL,
+      user_name VARCHAR(255) NOT NULL DEFAULT '',
+      customer_id VARCHAR(80) NULL,
+      customer_name VARCHAR(255) NULL,
+      sales_rep_id VARCHAR(80) NULL,
+      sales_rep_name VARCHAR(255) NULL,
+      parent_invoice_id VARCHAR(80) NULL,
+      invoice_number VARCHAR(100) NOT NULL,
+      offline_invoice_number VARCHAR(100) NULL,
+      type VARCHAR(32) NOT NULL,
+      invoice_category VARCHAR(32) NULL,
+      print_format VARCHAR(16) NULL,
+      collection_status VARCHAR(24) NULL,
+      collected_amount DECIMAL(14,3) NULL,
+      collected_at VARCHAR(40) NULL,
+      collection_voucher_id VARCHAR(80) NULL,
+      due_date VARCHAR(40) NULL,
+      invoice_notes TEXT NULL,
+      invoice_notes_en TEXT NULL,
+      status VARCHAR(32) NOT NULL DEFAULT 'completed',
+      subtotal DECIMAL(14,3) NOT NULL DEFAULT 0,
+      discount DECIMAL(14,3) NOT NULL DEFAULT 0,
+      tax DECIMAL(14,3) NOT NULL DEFAULT 0,
+      net_total DECIMAL(14,3) NOT NULL DEFAULT 0,
+      items_json LONGTEXT NULL,
+      payments_json LONGTEXT NULL,
+      created_offline TINYINT(1) NOT NULL DEFAULT 0,
+      sync_status VARCHAR(32) NOT NULL DEFAULT 'synced',
+      device_id VARCHAR(80) NOT NULL DEFAULT '',
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_invoices_tenant_shift (tenant_id, shift_id),
+      INDEX idx_invoices_branch_date (branch_id, created_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}purchases\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      warehouse_id VARCHAR(80) NULL,
+      warehouse_name VARCHAR(255) NULL,
+      supplier_id VARCHAR(80) NOT NULL,
+      supplier_name VARCHAR(255) NOT NULL,
+      reference_no VARCHAR(100) NOT NULL,
+      type VARCHAR(32) NOT NULL,
+      total_amount DECIMAL(14,3) NOT NULL DEFAULT 0,
+      paid_amount DECIMAL(14,3) NOT NULL DEFAULT 0,
+      items_json LONGTEXT NOT NULL,
+      user_id VARCHAR(80) NOT NULL,
+      user_name VARCHAR(255) NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_purchases_tenant (tenant_id),
+      INDEX idx_purchases_supplier (supplier_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}warehouse_invoices\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      warehouse_id VARCHAR(80) NULL,
+      warehouse_name VARCHAR(255) NULL,
+      target_branch_id VARCHAR(80) NULL,
+      target_warehouse_id VARCHAR(80) NULL,
+      target_warehouse_name VARCHAR(255) NULL,
+      reference_no VARCHAR(100) NOT NULL,
+      type VARCHAR(40) NOT NULL,
+      notes TEXT NULL,
+      total_cost_impact DECIMAL(14,3) NOT NULL DEFAULT 0,
+      items_json LONGTEXT NOT NULL,
+      user_id VARCHAR(80) NOT NULL,
+      user_name VARCHAR(255) NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_wh_tenant (tenant_id),
+      INDEX idx_wh_branch (branch_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}expenses\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      shift_id VARCHAR(80) NOT NULL,
+      user_id VARCHAR(80) NOT NULL,
+      user_name VARCHAR(255) NOT NULL,
+      category VARCHAR(120) NOT NULL,
+      description VARCHAR(500) NOT NULL,
+      amount DECIMAL(14,3) NOT NULL DEFAULT 0,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_expenses_shift (tenant_id, shift_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}chart_accounts\` (
+      id VARCHAR(80) NOT NULL,
+      tenant_id VARCHAR(80) NOT NULL,
+      code VARCHAR(32) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      parent_id VARCHAR(80) NULL,
+      level TINYINT(1) NOT NULL DEFAULT 4,
+      type VARCHAR(32) NOT NULL,
+      normal_balance VARCHAR(16) NOT NULL,
+      sub_group VARCHAR(32) NULL,
+      is_group TINYINT(1) NOT NULL DEFAULT 0,
+      system_key VARCHAR(64) NULL,
+      closing_section VARCHAR(32) NULL,
+      is_system TINYINT(1) NOT NULL DEFAULT 0,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      PRIMARY KEY (tenant_id, id),
+      INDEX idx_coa_code (tenant_id, code)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}accounting_vouchers\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      voucher_number VARCHAR(100) NOT NULL,
+      type VARCHAR(32) NOT NULL,
+      channel VARCHAR(32) NOT NULL,
+      from_account_id VARCHAR(80) NULL,
+      to_account_id VARCHAR(80) NULL,
+      from_account VARCHAR(255) NOT NULL,
+      to_account VARCHAR(255) NOT NULL,
+      category VARCHAR(120) NOT NULL,
+      party_type VARCHAR(32) NULL,
+      party_id VARCHAR(80) NULL,
+      party_name VARCHAR(255) NULL,
+      sales_rep_id VARCHAR(80) NULL,
+      sales_rep_name VARCHAR(255) NULL,
+      amount DECIMAL(14,3) NOT NULL DEFAULT 0,
+      reference_no VARCHAR(120) NULL,
+      linked_invoice_id VARCHAR(80) NULL,
+      notes TEXT NULL,
+      user_id VARCHAR(80) NOT NULL,
+      user_name VARCHAR(255) NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_vouchers_tenant (tenant_id),
+      INDEX idx_vouchers_date (created_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}label_templates\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      width_mm DECIMAL(8,2) NOT NULL,
+      height_mm DECIMAL(8,2) NOT NULL,
+      columns_count INT NOT NULL DEFAULT 1,
+      rows_count INT NOT NULL DEFAULT 1,
+      gap_x_mm DECIMAL(8,2) NOT NULL DEFAULT 2,
+      gap_y_mm DECIMAL(8,2) NOT NULL DEFAULT 2,
+      dpi INT NOT NULL DEFAULT 203,
+      is_default TINYINT(1) NOT NULL DEFAULT 0,
+      branch_id VARCHAR(80) NOT NULL DEFAULT 'all',
+      category_id VARCHAR(80) NOT NULL DEFAULT 'all',
+      elements_json LONGTEXT NOT NULL,
+      INDEX idx_labels_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}print_jobs\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      user_name VARCHAR(255) NOT NULL,
+      template_name VARCHAR(255) NOT NULL,
+      language VARCHAR(32) NOT NULL,
+      transport VARCHAR(32) NOT NULL,
+      total_labels INT NOT NULL DEFAULT 1,
+      summary VARCHAR(500) NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_printjobs_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}notifications\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      type VARCHAR(64) NOT NULL,
+      title VARCHAR(255) NOT NULL,
+      body TEXT NOT NULL,
+      deep_link_view VARCHAR(80) NOT NULL,
+      is_read TINYINT(1) NOT NULL DEFAULT 0,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_notif_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}push_subscriptions\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      user_id VARCHAR(80) NOT NULL,
+      user_name VARCHAR(255) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      device_name VARCHAR(255) NOT NULL,
+      endpoint_masked VARCHAR(500) NOT NULL,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_pushsub_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}api_keys\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      prefix VARCHAR(32) NOT NULL,
+      token_preview VARCHAR(120) NOT NULL,
+      scopes_json TEXT NOT NULL,
+      last_used_at VARCHAR(40) NULL,
+      revoked TINYINT(1) NOT NULL DEFAULT 0,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_apikeys_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}webhooks\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      url VARCHAR(500) NOT NULL,
+      events_json TEXT NOT NULL,
+      secret_masked VARCHAR(120) NOT NULL,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      last_status INT NULL,
+      INDEX idx_webhooks_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}audit_logs\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      user_id VARCHAR(80) NOT NULL,
+      user_name VARCHAR(255) NOT NULL,
+      action VARCHAR(120) NOT NULL,
+      entity VARCHAR(120) NOT NULL,
+      details TEXT NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_audit_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}conflicts\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      uuid VARCHAR(80) NOT NULL,
+      entity_type VARCHAR(32) NOT NULL,
+      reason TEXT NOT NULL,
+      local_summary TEXT NOT NULL,
+      server_resolution TEXT NOT NULL,
+      resolved TINYINT(1) NOT NULL DEFAULT 0,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_conflicts_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}active_sessions\` (
+      user_id VARCHAR(80) NOT NULL PRIMARY KEY,
+      session_id VARCHAR(120) NOT NULL,
+      device_id VARCHAR(120) NOT NULL DEFAULT '',
+      device_label VARCHAR(255) NOT NULL DEFAULT '',
+      login_at VARCHAR(40) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  ];
+}
+
+export function generateMysqlSchemaSql(rawPrefix = 'a33_'): string {
+  const p = sanitizePrefix(rawPrefix);
+  const statements = getCreateTableStatements(p);
+  return [
+    '-- ============================================================================',
+    `-- A33maly Complete MySQL / MariaDB Schema (${statements.length} Tables, Prefix: ${p})`,
+    '-- Compatible with Hostinger Shared Hosting (hPanel MySQL Databases)',
+    '-- ============================================================================',
+    'SET NAMES utf8mb4;',
+    'SET time_zone = "+00:00";',
+    '',
+    ...statements.map((stmt) => `${stmt};`),
+    '',
+  ].join('\n');
+}
+
+const migratedSchemaPrefixes = new Set<string>();
+
+const SAFE_IDENTIFIER_RE = /^[a-zA-Z0-9_]+$/;
+
+async function ensureColumn(
+  connOrPool: Connection | Pool | PoolConnection,
+  tableName: string,
+  colName: string,
+  colDefinitionSql: string
+): Promise<void> {
+  if (!SAFE_IDENTIFIER_RE.test(tableName) || !SAFE_IDENTIFIER_RE.test(colName)) {
+    throw new Error(`Unsafe SQL identifier blocked: ${tableName}.${colName}`);
+  }
+  const [rows] = await connOrPool.query(`SHOW COLUMNS FROM \`${tableName}\` LIKE ?`, [colName]);
+  if (!Array.isArray(rows) || rows.length === 0) {
+    await connOrPool.query(`ALTER TABLE \`${tableName}\` ADD COLUMN ${colDefinitionSql}`);
+  }
+}
+
+export async function ensureMysqlSchema(
+  connOrPool: Connection | Pool | PoolConnection,
+  rawPrefix?: string,
+  schemaCacheKey?: string
+): Promise<void> {
+  const p = sanitizePrefix(rawPrefix);
+  const cacheId = `${schemaCacheKey || 'default'}|${p}`;
+  if (migratedSchemaPrefixes.has(cacheId)) {
+    return;
+  }
+
+  for (const ddl of getCreateTableStatements(p)) {
+    await connOrPool.query(ddl);
+  }
+
+  // Safe auto-migration for installations created by earlier schema versions
+  await ensureColumn(connOrPool, `${p}tenants`, 'slug', "slug VARCHAR(120) NOT NULL DEFAULT ''");
+  await ensureColumn(connOrPool, `${p}tenants`, 'domain', "domain VARCHAR(255) NOT NULL DEFAULT ''");
+  await ensureColumn(connOrPool, `${p}tenants`, 'plan', "plan VARCHAR(32) NOT NULL DEFAULT 'enterprise'");
+  await ensureColumn(connOrPool, `${p}tenants`, 'status', "status VARCHAR(32) NOT NULL DEFAULT 'active'");
+  await ensureColumn(connOrPool, `${p}tenants`, 'isolation_mode', "isolation_mode VARCHAR(32) NOT NULL DEFAULT 'shared_db'");
+  await ensureColumn(connOrPool, `${p}tenants`, 'decimals', 'decimals TINYINT(1) NOT NULL DEFAULT 3');
+  await ensureColumn(connOrPool, `${p}tenants`, 'created_at', "created_at VARCHAR(40) NOT NULL DEFAULT ''");
+
+  await ensureColumn(connOrPool, `${p}branches`, 'printer_ip', 'printer_ip VARCHAR(64) NULL');
+  await ensureColumn(connOrPool, `${p}branches`, 'default_label_template_id', 'default_label_template_id VARCHAR(80) NULL');
+
+  await ensureColumn(connOrPool, `${p}users`, 'custom_permissions_json', 'custom_permissions_json TEXT NULL');
+
+  await ensureColumn(connOrPool, `${p}shifts`, 'user_name', "user_name VARCHAR(255) NOT NULL DEFAULT ''");
+  await ensureColumn(connOrPool, `${p}shifts`, 'total_sales', 'total_sales DECIMAL(14,3) NOT NULL DEFAULT 0');
+  await ensureColumn(connOrPool, `${p}shifts`, 'total_returns', 'total_returns DECIMAL(14,3) NOT NULL DEFAULT 0');
+  await ensureColumn(connOrPool, `${p}shifts`, 'total_expenses', 'total_expenses DECIMAL(14,3) NOT NULL DEFAULT 0');
+  await ensureColumn(connOrPool, `${p}shifts`, 'invoice_count', 'invoice_count INT NOT NULL DEFAULT 0');
+  await ensureColumn(connOrPool, `${p}shifts`, 'created_offline', 'created_offline TINYINT(1) NOT NULL DEFAULT 0');
+  await ensureColumn(connOrPool, `${p}shifts`, 'events_json', 'events_json LONGTEXT NULL');
+
+  await ensureColumn(connOrPool, `${p}invoices`, 'uuid', "uuid VARCHAR(80) NOT NULL DEFAULT ''");
+  await ensureColumn(connOrPool, `${p}invoices`, 'user_name', "user_name VARCHAR(255) NOT NULL DEFAULT ''");
+  await ensureColumn(connOrPool, `${p}invoices`, 'customer_id', 'customer_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'customer_name', 'customer_name VARCHAR(255) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'parent_invoice_id', 'parent_invoice_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'status', "status VARCHAR(32) NOT NULL DEFAULT 'completed'");
+  await ensureColumn(connOrPool, `${p}invoices`, 'items_json', 'items_json LONGTEXT NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'payments_json', 'payments_json LONGTEXT NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'created_offline', 'created_offline TINYINT(1) NOT NULL DEFAULT 0');
+  await ensureColumn(connOrPool, `${p}invoices`, 'sync_status', "sync_status VARCHAR(32) NOT NULL DEFAULT 'synced'");
+  await ensureColumn(connOrPool, `${p}invoices`, 'device_id', "device_id VARCHAR(80) NOT NULL DEFAULT ''");
+  await ensureColumn(connOrPool, `${p}invoices`, 'invoice_category', 'invoice_category VARCHAR(32) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'print_format', 'print_format VARCHAR(16) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'collection_status', 'collection_status VARCHAR(24) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'collected_amount', 'collected_amount DECIMAL(14,3) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'collected_at', 'collected_at VARCHAR(40) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'collection_voucher_id', 'collection_voucher_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}products`, 'name_en', 'name_en VARCHAR(255) NULL');
+
+  await ensureColumn(connOrPool, `${p}customers`, 'account_number', 'account_number VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}customers`, 'address', 'address VARCHAR(500) NULL');
+  await ensureColumn(connOrPool, `${p}customers`, 'sales_rep_id', 'sales_rep_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}customers`, 'sales_rep_name', 'sales_rep_name VARCHAR(255) NULL');
+
+  await ensureColumn(connOrPool, `${p}invoices`, 'due_date', 'due_date VARCHAR(40) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'invoice_notes', 'invoice_notes TEXT NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'invoice_notes_en', 'invoice_notes_en TEXT NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'sales_rep_id', 'sales_rep_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'sales_rep_name', 'sales_rep_name VARCHAR(255) NULL');
+  await ensureColumn(connOrPool, `${p}accounting_vouchers`, 'linked_invoice_id', 'linked_invoice_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}accounting_vouchers`, 'sales_rep_id', 'sales_rep_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}accounting_vouchers`, 'sales_rep_name', 'sales_rep_name VARCHAR(255) NULL');
+  await ensureColumn(connOrPool, `${p}sales_reps`, 'commission_scheme_id', 'commission_scheme_id VARCHAR(80) NULL');
+
+  await ensureColumn(connOrPool, `${p}products`, 'warehouse_ids_json', 'warehouse_ids_json TEXT NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'warehouse_id', 'warehouse_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'warehouse_name', 'warehouse_name VARCHAR(255) NULL');
+  await ensureColumn(connOrPool, `${p}purchases`, 'warehouse_id', 'warehouse_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}purchases`, 'warehouse_name', 'warehouse_name VARCHAR(255) NULL');
+  await ensureColumn(connOrPool, `${p}warehouse_invoices`, 'warehouse_id', 'warehouse_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}warehouse_invoices`, 'target_branch_id', 'target_branch_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}warehouse_invoices`, 'target_warehouse_id', 'target_warehouse_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}warehouse_invoices`, 'target_warehouse_name', 'target_warehouse_name VARCHAR(255) NULL');
+
+  migratedSchemaPrefixes.add(cacheId);
+}
+
+let cachedPoolKey = '';
+let cachedPool: Pool | null = null;
+
+export async function getMysqlPool(cfg: MysqlConnectionConfig): Promise<Pool> {
+  const key = JSON.stringify({
+    host: cfg.host,
+    port: cfg.port,
+    database: cfg.database,
+    username: cfg.username,
+    password: cfg.password || '',
+    socketPath: cfg.socketPath || '',
+  });
+  if (cachedPool && cachedPoolKey === key) {
+    return cachedPool;
+  }
+  if (cachedPool) {
+    await cachedPool.end().catch(() => {});
+    cachedPool = null;
+  }
+  const { conn, resolvedOption } = await openMysqlConnection(cfg);
+  await conn.end().catch(() => {});
+
+  cachedPool = mysql.createPool({
+    ...resolvedOption,
+    waitForConnections: true,
+    connectionLimit: 4,
+    queueLimit: 0,
+  });
+  cachedPoolKey = key;
+  return cachedPool;
+}
+
+async function upsertChunks(
+  conn: PoolConnection,
+  tableName: string,
+  columns: string[],
+  rows: unknown[][],
+  updateAssignments: string[],
+  chunkSize = 100
+): Promise<void> {
+  if (rows.length === 0) return;
+  const rowPlaceholder = `(${columns.map(() => '?').join(', ')})`;
+  const colList = columns.map((c) => `\`${c}\``).join(', ');
+  const updateSql = updateAssignments.join(', ');
+
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const slice = rows.slice(i, i + chunkSize);
+    const placeholders = slice.map(() => rowPlaceholder).join(', ');
+    const flatValues = slice.flat();
+    await conn.query(
+      `INSERT INTO \`${tableName}\` (${colList}) VALUES ${placeholders} ON DUPLICATE KEY UPDATE ${updateSql}`,
+      flatValues
+    );
+  }
+}
+
+async function pruneMissingBySinglePk(
+  conn: PoolConnection,
+  tableName: string,
+  pkCol: string,
+  activeIds: string[],
+  chunkSize = 400
+): Promise<void> {
+  if (activeIds.length === 0) {
+    await conn.query(`DELETE FROM \`${tableName}\``);
+    return;
+  }
+  if (activeIds.length <= chunkSize) {
+    const placeholders = activeIds.map(() => '?').join(', ');
+    await conn.query(`DELETE FROM \`${tableName}\` WHERE \`${pkCol}\` NOT IN (${placeholders})`, activeIds);
+    return;
+  }
+  const keepSet = new Set(activeIds);
+  const [existingRows] = await conn.query(`SELECT \`${pkCol}\` AS id FROM \`${tableName}\``);
+  if (!Array.isArray(existingRows)) return;
+  const toDelete = (existingRows as Array<{ id: string }>).map((r) => r.id).filter((id) => !keepSet.has(id));
+  for (let i = 0; i < toDelete.length; i += chunkSize) {
+    const batch = toDelete.slice(i, i + chunkSize);
+    const placeholders = batch.map(() => '?').join(', ');
+    await conn.query(`DELETE FROM \`${tableName}\` WHERE \`${pkCol}\` IN (${placeholders})`, batch);
+  }
+}
+
+function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise<string | null> {
+  try {
+    const [tenantRows] = await pool.query(`SELECT * FROM \`${p}tenants\``);
+    if (!Array.isArray(tenantRows) || tenantRows.length === 0) return null;
+
+    const queryRows = async (table: string): Promise<Record<string, unknown>[]> => {
+      const [r] = await pool.query(`SELECT * FROM \`${p}${table}\``);
+      return Array.isArray(r) ? (r as Record<string, unknown>[]) : [];
+    };
+
+    const [
+      branchRows,
+      warehouseRows,
+      userRows,
+      catRows,
+      unitRows,
+      prodRows,
+      pmRows,
+      repRows,
+      custRows,
+      supRows,
+      shiftRows,
+      invRows,
+      purRows,
+      whRows,
+      expRows,
+      coaRows,
+      voucherRows,
+      tplRows,
+      jobRows,
+      notifRows,
+      pushSubRows,
+      apiKeyRows,
+      webhookRows,
+      auditRows,
+      conflictRows,
+      sessionRows,
+      appStateRows,
+    ] = await Promise.all([
+      queryRows('branches'),
+      queryRows('warehouses'),
+      queryRows('users'),
+      queryRows('categories'),
+      queryRows('units'),
+      queryRows('products'),
+      queryRows('payment_methods'),
+      queryRows('sales_reps'),
+      queryRows('customers'),
+      queryRows('suppliers'),
+      queryRows('shifts'),
+      queryRows('invoices'),
+      queryRows('purchases'),
+      queryRows('warehouse_invoices'),
+      queryRows('expenses'),
+      queryRows('chart_accounts'),
+      queryRows('accounting_vouchers'),
+      queryRows('label_templates'),
+      queryRows('print_jobs'),
+      queryRows('notifications'),
+      queryRows('push_subscriptions'),
+      queryRows('api_keys'),
+      queryRows('webhooks'),
+      queryRows('audit_logs'),
+      queryRows('conflicts'),
+      queryRows('active_sessions'),
+      queryRows('app_state'),
+    ]);
+
+    const coaByTenant = new Map<string, ChartAccountNode[]>();
+    for (const r of coaRows) {
+      const tId = String(r.tenant_id || '');
+      const list = coaByTenant.get(tId) || [];
+      list.push({
+        id: String(r.id),
+        code: String(r.code),
+        name: String(r.name),
+        parentId: r.parent_id ? String(r.parent_id) : null,
+        level: Number(r.level || 4) as 1 | 2 | 3 | 4,
+        type: String(r.type) as ChartAccountNode['type'],
+        normalBalance: String(r.normal_balance) as ChartAccountNode['normalBalance'],
+        subGroup: r.sub_group ? (String(r.sub_group) as ChartAccountNode['subGroup']) : undefined,
+        isGroup: Boolean(r.is_group),
+        systemKey: r.system_key ? (String(r.system_key) as ChartAccountNode['systemKey']) : undefined,
+        closingSection: r.closing_section ? (String(r.closing_section) as ChartAccountNode['closingSection']) : undefined,
+        isSystem: Boolean(r.is_system),
+        active: Boolean(r.active),
+      });
+      coaByTenant.set(tId, list);
+    }
+
+    const tenants = (tenantRows as Record<string, unknown>[]).map((r) => {
+      const id = String(r.id);
+      const settings = safeParseJson<Record<string, unknown>>(String(r.settings_json || '{}'), {});
+      const tableCoa = coaByTenant.get(id);
+      if (tableCoa && tableCoa.length > 0 && !settings.chartOfAccounts) {
+        settings.chartOfAccounts = tableCoa;
+      }
+      return {
+        id,
+        name: String(r.name || ''),
+        slug: String(r.slug || id),
+        domain: String(r.domain || ''),
+        plan: String(r.plan || 'enterprise'),
+        status: String(r.status || 'active'),
+        isolationMode: String(r.isolation_mode || 'shared_db'),
+        subscriptionEndsAt: '2028-12-31',
+        vapidPublicKey: '',
+        vapidPrivateKeyMasked: '••••••••',
+        logoSvgColor: '#0F766E',
+        settings,
+        createdAt: String(r.created_at || r.updated_at || new Date().toISOString()),
+      };
+    });
+
+    const pushRulesRow = appStateRows.find((r) => r.state_key === 'push_rules');
+    const idemRow = appStateRows.find((r) => r.state_key === 'idempotency_keys');
+
+    const activeSessions: Record<string, MysqlActiveSessionRow> = {};
+    for (const s of sessionRows) {
+      activeSessions[String(s.user_id)] = {
+        sessionId: String(s.session_id),
+        deviceId: String(s.device_id || ''),
+        deviceLabel: String(s.device_label || ''),
+        loginAt: String(s.login_at || ''),
+      };
+    }
+
+    const reconstructed = {
+      tenants,
+      branches: branchRows.map((b) => ({
+        id: String(b.id),
+        tenantId: String(b.tenant_id),
+        name: String(b.name),
+        code: String(b.code),
+        phone: String(b.phone || ''),
+        address: String(b.address || ''),
+        printerIp: String(b.printer_ip || '192.168.1.200'),
+        defaultLabelTemplateId: b.default_label_template_id ? String(b.default_label_template_id) : undefined,
+        active: Boolean(b.active),
+      })),
+      warehouses: warehouseRows.map((w) => ({
+        id: String(w.id),
+        tenantId: String(w.tenant_id),
+        branchId: String(w.branch_id),
+        code: String(w.code),
+        name: String(w.name),
+        nameEn: w.name_en ? String(w.name_en) : undefined,
+        type: (String(w.type || 'main') as Warehouse['type']),
+        isDefault: Boolean(w.is_default),
+        address: w.address ? String(w.address) : undefined,
+        keeperName: w.keeper_name ? String(w.keeper_name) : undefined,
+        phone: w.phone ? String(w.phone) : undefined,
+        active: Boolean(w.active),
+        createdAt: String(w.created_at || new Date().toISOString()),
+      })),
+      users: userRows.map((u) => ({
+        id: String(u.id),
+        tenantId: String(u.tenant_id),
+        branchId: String(u.branch_id),
+        name: String(u.name),
+        email: String(u.email),
+        role: String(u.role),
+        pinCode: String(u.pin_code),
+        customPermissions: u.custom_permissions_json
+          ? safeParseJson(String(u.custom_permissions_json), undefined)
+          : undefined,
+        active: Boolean(u.active),
+      })),
+      categories: catRows.map((c) => ({
+        id: String(c.id),
+        tenantId: String(c.tenant_id),
+        parentId: c.parent_id ? String(c.parent_id) : null,
+        name: String(c.name),
+        sortOrder: Number(c.sort_order || 0),
+      })),
+      units: unitRows.map((u) => ({
+        id: String(u.id),
+        tenantId: String(u.tenant_id),
+        name: String(u.name),
+        shortName: String(u.short_name),
+      })),
+      products: prodRows.map((pr) => ({
+        id: String(pr.id),
+        tenantId: String(pr.tenant_id),
+        categoryId: String(pr.category_id),
+        name: String(pr.name),
+        nameEn: pr.name_en ? String(pr.name_en) : undefined,
+        imageUrl: pr.image_url ? String(pr.image_url) : undefined,
+        branchIds: safeParseJson<string[]>(String(pr.branch_ids_json || '[]'), []),
+        warehouseIds: pr.warehouse_ids_json
+          ? safeParseJson<string[]>(String(pr.warehouse_ids_json), [])
+          : undefined,
+        variants: safeParseJson<Product['variants']>(String(pr.variants_json || '[]'), []),
+        active: Boolean(pr.active),
+      })),
+      paymentMethods: pmRows.map((pm) => ({
+        id: String(pm.id),
+        tenantId: String(pm.tenant_id),
+        name: String(pm.name),
+        type: String(pm.type),
+        active: Boolean(pm.active),
+        sortOrder: Number(pm.sort_order || 0),
+      })),
+      salesReps: repRows.map((sr) => ({
+        id: String(sr.id),
+        tenantId: String(sr.tenant_id),
+        branchId: String(sr.branch_id),
+        code: String(sr.code || ''),
+        name: String(sr.name),
+        nameEn: sr.name_en ? String(sr.name_en) : undefined,
+        phone: String(sr.phone || ''),
+        commissionRate: Number(sr.commission_rate || 0),
+        commissionSchemeId: sr.commission_scheme_id ? String(sr.commission_scheme_id) : undefined,
+        active: Boolean(sr.active),
+        createdAt: String(sr.created_at),
+      })),
+      customers: custRows.map((c) => ({
+        id: String(c.id),
+        tenantId: String(c.tenant_id),
+        name: String(c.name),
+        phone: String(c.phone || ''),
+        accountNumber: c.account_number ? String(c.account_number) : undefined,
+        address: c.address ? String(c.address) : undefined,
+        salesRepId: c.sales_rep_id ? String(c.sales_rep_id) : undefined,
+        salesRepName: c.sales_rep_name ? String(c.sales_rep_name) : undefined,
+        loyaltyPoints: Number(c.loyalty_points || 0),
+        totalSpent: Number(c.total_spent || 0),
+        createdAt: String(c.created_at),
+      })),
+      suppliers: supRows.map((s) => ({
+        id: String(s.id),
+        tenantId: String(s.tenant_id),
+        name: String(s.name),
+        phone: String(s.phone || ''),
+        taxNumber: String(s.tax_number || ''),
+        openingBalance: Number(s.opening_balance || 0),
+      })),
+      shifts: shiftRows.map((s) => ({
+        id: String(s.id),
+        tenantId: String(s.tenant_id),
+        branchId: String(s.branch_id),
+        userId: String(s.user_id),
+        userName: String(s.user_name || ''),
+        status: String(s.status),
+        openingCash: Number(s.opening_cash || 0),
+        closingCash: s.closing_cash !== null && s.closing_cash !== undefined ? Number(s.closing_cash) : null,
+        expectedCash: Number(s.expected_cash || 0),
+        totalSales: Number(s.total_sales || 0),
+        totalReturns: Number(s.total_returns || 0),
+        totalExpenses: Number(s.total_expenses || 0),
+        invoiceCount: Number(s.invoice_count || 0),
+        openedAt: String(s.opened_at),
+        closedAt: s.closed_at ? String(s.closed_at) : null,
+        createdOffline: Boolean(s.created_offline),
+        events: safeParseJson(String(s.events_json || '[]'), []),
+      })),
+      invoices: invRows.map((i) => ({
+        id: String(i.id),
+        uuid: String(i.uuid || i.id),
+        tenantId: String(i.tenant_id),
+        branchId: String(i.branch_id),
+        warehouseId: i.warehouse_id ? String(i.warehouse_id) : undefined,
+        warehouseName: i.warehouse_name ? String(i.warehouse_name) : undefined,
+        shiftId: String(i.shift_id),
+        userId: String(i.user_id),
+        userName: String(i.user_name || ''),
+        customerId: i.customer_id ? String(i.customer_id) : undefined,
+        customerName: i.customer_name ? String(i.customer_name) : undefined,
+        salesRepId: i.sales_rep_id ? String(i.sales_rep_id) : undefined,
+        salesRepName: i.sales_rep_name ? String(i.sales_rep_name) : undefined,
+        parentInvoiceId: i.parent_invoice_id ? String(i.parent_invoice_id) : undefined,
+        invoiceNumber: String(i.invoice_number),
+        offlineInvoiceNumber: i.offline_invoice_number ? String(i.offline_invoice_number) : undefined,
+        type: String(i.type),
+        invoiceCategory: i.invoice_category ? String(i.invoice_category) : undefined,
+        printFormat: i.print_format ? String(i.print_format) : undefined,
+        collectionStatus: i.collection_status ? String(i.collection_status) : undefined,
+        collectedAmount:
+          i.collected_amount !== null && i.collected_amount !== undefined ? Number(i.collected_amount) : undefined,
+        collectedAt: i.collected_at ? String(i.collected_at) : undefined,
+        collectionVoucherId: i.collection_voucher_id ? String(i.collection_voucher_id) : undefined,
+        dueDate: i.due_date ? String(i.due_date) : undefined,
+        invoiceNotes: i.invoice_notes ? String(i.invoice_notes) : undefined,
+        invoiceNotesEn: i.invoice_notes_en ? String(i.invoice_notes_en) : undefined,
+        status: String(i.status || 'completed'),
+        subtotal: Number(i.subtotal || 0),
+        discount: Number(i.discount || 0),
+        tax: Number(i.tax || 0),
+        netTotal: Number(i.net_total || 0),
+        items: safeParseJson(String(i.items_json || '[]'), []),
+        payments: safeParseJson(String(i.payments_json || '[]'), []),
+        createdOffline: Boolean(i.created_offline),
+        syncStatus: String(i.sync_status || 'synced'),
+        deviceId: String(i.device_id || ''),
+        createdAt: String(i.created_at),
+      })),
+      purchases: purRows.map((pu) => ({
+        id: String(pu.id),
+        tenantId: String(pu.tenant_id),
+        branchId: String(pu.branch_id),
+        warehouseId: pu.warehouse_id ? String(pu.warehouse_id) : undefined,
+        warehouseName: pu.warehouse_name ? String(pu.warehouse_name) : undefined,
+        supplierId: String(pu.supplier_id),
+        supplierName: String(pu.supplier_name),
+        referenceNo: String(pu.reference_no),
+        type: String(pu.type),
+        totalAmount: Number(pu.total_amount || 0),
+        paidAmount: Number(pu.paid_amount || 0),
+        items: safeParseJson(String(pu.items_json || '[]'), []),
+        userId: String(pu.user_id),
+        userName: String(pu.user_name),
+        createdAt: String(pu.created_at),
+      })),
+      warehouseInvoices: whRows.map((w) => ({
+        id: String(w.id),
+        tenantId: String(w.tenant_id),
+        branchId: String(w.branch_id),
+        warehouseId: w.warehouse_id ? String(w.warehouse_id) : undefined,
+        warehouseName: w.warehouse_name ? String(w.warehouse_name) : undefined,
+        targetBranchId: w.target_branch_id ? String(w.target_branch_id) : undefined,
+        targetWarehouseId: w.target_warehouse_id ? String(w.target_warehouse_id) : undefined,
+        targetWarehouseName: w.target_warehouse_name ? String(w.target_warehouse_name) : undefined,
+        referenceNo: String(w.reference_no),
+        type: String(w.type),
+        notes: String(w.notes || ''),
+        totalCostImpact: Number(w.total_cost_impact || 0),
+        items: safeParseJson(String(w.items_json || '[]'), []),
+        userId: String(w.user_id),
+        userName: String(w.user_name),
+        createdAt: String(w.created_at),
+      })),
+      expenses: expRows.map((e) => ({
+        id: String(e.id),
+        tenantId: String(e.tenant_id),
+        branchId: String(e.branch_id),
+        shiftId: String(e.shift_id),
+        userId: String(e.user_id),
+        userName: String(e.user_name),
+        category: String(e.category),
+        description: String(e.description),
+        amount: Number(e.amount || 0),
+        createdAt: String(e.created_at),
+      })),
+      accountingVouchers: voucherRows.map((v) => ({
+        id: String(v.id),
+        tenantId: String(v.tenant_id),
+        branchId: String(v.branch_id),
+        voucherNumber: String(v.voucher_number),
+        type: String(v.type),
+        channel: String(v.channel),
+        fromAccountId: v.from_account_id ? String(v.from_account_id) : undefined,
+        toAccountId: v.to_account_id ? String(v.to_account_id) : undefined,
+        fromAccount: String(v.from_account),
+        toAccount: String(v.to_account),
+        category: String(v.category),
+        partyType: v.party_type ? String(v.party_type) : undefined,
+        partyId: v.party_id ? String(v.party_id) : undefined,
+        partyName: v.party_name ? String(v.party_name) : undefined,
+        salesRepId: v.sales_rep_id ? String(v.sales_rep_id) : undefined,
+        salesRepName: v.sales_rep_name ? String(v.sales_rep_name) : undefined,
+        amount: Number(v.amount || 0),
+        referenceNo: v.reference_no ? String(v.reference_no) : undefined,
+        linkedInvoiceId: v.linked_invoice_id ? String(v.linked_invoice_id) : undefined,
+        notes: String(v.notes || ''),
+        userId: String(v.user_id),
+        userName: String(v.user_name),
+        createdAt: String(v.created_at),
+      })),
+      labelTemplates: tplRows.map((t) => ({
+        id: String(t.id),
+        tenantId: String(t.tenant_id),
+        name: String(t.name),
+        widthMm: Number(t.width_mm),
+        heightMm: Number(t.height_mm),
+        columns: Number(t.columns_count || 1),
+        rows: Number(t.rows_count || 1),
+        gapXMm: Number(t.gap_x_mm || 2),
+        gapYMm: Number(t.gap_y_mm || 2),
+        dpi: Number(t.dpi || 203),
+        isDefault: Boolean(t.is_default),
+        branchId: String(t.branch_id || 'all'),
+        categoryId: String(t.category_id || 'all'),
+        elements: safeParseJson(String(t.elements_json || '[]'), []),
+      })),
+      printJobs: jobRows.map((j) => ({
+        id: String(j.id),
+        tenantId: String(j.tenant_id),
+        branchId: String(j.branch_id),
+        userName: String(j.user_name),
+        templateName: String(j.template_name),
+        language: String(j.language),
+        transport: String(j.transport),
+        totalLabels: Number(j.total_labels || 1),
+        summary: String(j.summary),
+        createdAt: String(j.created_at),
+      })),
+      notifications: notifRows.map((n) => ({
+        id: String(n.id),
+        tenantId: String(n.tenant_id),
+        branchId: String(n.branch_id),
+        type: String(n.type),
+        title: String(n.title),
+        body: String(n.body),
+        deepLinkView: String(n.deep_link_view),
+        read: Boolean(n.is_read),
+        createdAt: String(n.created_at),
+      })),
+      pushSubscriptions: pushSubRows.map((ps) => ({
+        id: String(ps.id),
+        tenantId: String(ps.tenant_id),
+        userId: String(ps.user_id),
+        userName: String(ps.user_name),
+        branchId: String(ps.branch_id),
+        deviceName: String(ps.device_name),
+        endpointMasked: String(ps.endpoint_masked),
+        active: Boolean(ps.active),
+        createdAt: String(ps.created_at),
+      })),
+      apiKeys: apiKeyRows.map((k) => ({
+        id: String(k.id),
+        tenantId: String(k.tenant_id),
+        name: String(k.name),
+        prefix: String(k.prefix),
+        tokenPreview: String(k.token_preview),
+        scopes: safeParseJson(String(k.scopes_json || '[]'), []),
+        lastUsedAt: k.last_used_at ? String(k.last_used_at) : null,
+        revoked: Boolean(k.revoked),
+        createdAt: String(k.created_at),
+      })),
+      webhooks: webhookRows.map((w) => ({
+        id: String(w.id),
+        tenantId: String(w.tenant_id),
+        url: String(w.url),
+        events: safeParseJson(String(w.events_json || '[]'), []),
+        secretMasked: String(w.secret_masked),
+        active: Boolean(w.active),
+        lastStatus: w.last_status !== null && w.last_status !== undefined ? Number(w.last_status) : null,
+      })),
+      auditLogs: auditRows.map((a) => ({
+        id: String(a.id),
+        tenantId: String(a.tenant_id),
+        userId: String(a.user_id),
+        userName: String(a.user_name),
+        action: String(a.action),
+        entity: String(a.entity),
+        details: String(a.details),
+        createdAt: String(a.created_at),
+      })),
+      conflicts: conflictRows.map((c) => ({
+        id: String(c.id),
+        tenantId: String(c.tenant_id),
+        uuid: String(c.uuid),
+        entityType: String(c.entity_type),
+        reason: String(c.reason),
+        localSummary: String(c.local_summary),
+        serverResolution: String(c.server_resolution),
+        resolved: Boolean(c.resolved),
+        createdAt: String(c.created_at),
+      })),
+      pushRules: pushRulesRow ? safeParseJson(String(pushRulesRow.payload), []) : [],
+      processedIdempotencyKeys: idemRow ? safeParseJson(String(idemRow.payload), {}) : {},
+      activeSessions,
+    };
+
+    return JSON.stringify(reconstructed);
+  } catch {
+    return null;
+  }
+}
+
+export async function loadStateFromMysql(cfg: MysqlConnectionConfig): Promise<{
+  storePayload: string | null;
+  installLockPayload: string | null;
+}> {
+  const p = sanitizePrefix(cfg.prefix);
+  const pool = await getMysqlPool(cfg);
+  const schemaKey = `${cfg.host}:${cfg.port}/${cfg.database}`;
+  await ensureMysqlSchema(pool, p, schemaKey);
+
+  const [rows] = await pool.query(
+    `SELECT state_key, payload FROM \`${p}app_state\` WHERE state_key IN ('a33maly_store', 'install_lock')`
+  );
+  let storePayload: string | null = null;
+  let installLockPayload: string | null = null;
+  if (Array.isArray(rows)) {
+    for (const r of rows as Array<{ state_key: string; payload: string }>) {
+      if (r.state_key === 'a33maly_store') storePayload = r.payload;
+      if (r.state_key === 'install_lock') installLockPayload = r.payload;
+    }
+  }
+  if (!storePayload) {
+    storePayload = await reconstructStorePayloadFromTables(pool, p);
+  }
+  return { storePayload, installLockPayload };
+}
+
+export async function saveStateToMysql(
+  cfg: MysqlConnectionConfig,
+  storeJson: string,
+  snapshot: MysqlStoreSnapshot
+): Promise<void> {
+  const p = sanitizePrefix(cfg.prefix);
+  const pool = await getMysqlPool(cfg);
+  const schemaKey = `${cfg.host}:${cfg.port}/${cfg.database}`;
+  await ensureMysqlSchema(pool, p, schemaKey);
+  const nowIso = new Date().toISOString();
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    // 1. Key-value full snapshot & system flags
+    const appStateEntries: Array<[string, string]> = [
+      ['a33maly_store', storeJson],
+      ['push_rules', JSON.stringify(snapshot.pushRules || [])],
+      ['idempotency_keys', JSON.stringify(snapshot.processedIdempotencyKeys || {})],
+    ];
+    if (snapshot.installLockJson) {
+      appStateEntries.push(['install_lock', snapshot.installLockJson]);
+    }
+    await upsertChunks(
+      conn,
+      `${p}app_state`,
+      ['state_key', 'payload', 'updated_at'],
+      appStateEntries.map(([k, v]) => [k, v, nowIso]),
+      ['payload = VALUES(payload)', 'updated_at = VALUES(updated_at)']
+    );
+
+    // 2. Tenants
+    await upsertChunks(
+      conn,
+      `${p}tenants`,
+      ['id', 'name', 'slug', 'domain', 'plan', 'status', 'isolation_mode', 'currency', 'decimals', 'tax_rate', 'logo_data_url', 'settings_json', 'created_at', 'updated_at'],
+      snapshot.tenants.map((t) => [
+        t.id,
+        t.name,
+        t.slug || '',
+        t.domain || '',
+        t.plan || 'enterprise',
+        t.status || 'active',
+        t.isolationMode || 'shared_db',
+        t.settings?.currency || 'د.ك',
+        t.settings?.decimals ?? 3,
+        t.settings?.taxRate ?? 0,
+        t.settings?.logoDataUrl || '',
+        JSON.stringify(t.settings || {}),
+        t.createdAt || nowIso,
+        nowIso,
+      ]),
+      [
+        'name = VALUES(name)',
+        'slug = VALUES(slug)',
+        'domain = VALUES(domain)',
+        'plan = VALUES(plan)',
+        'status = VALUES(status)',
+        'isolation_mode = VALUES(isolation_mode)',
+        'currency = VALUES(currency)',
+        'decimals = VALUES(decimals)',
+        'tax_rate = VALUES(tax_rate)',
+        'logo_data_url = VALUES(logo_data_url)',
+        'settings_json = VALUES(settings_json)',
+        'updated_at = VALUES(updated_at)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}tenants`, 'id', snapshot.tenants.map((t) => t.id));
+
+    // 3. Branches
+    await upsertChunks(
+      conn,
+      `${p}branches`,
+      ['id', 'tenant_id', 'name', 'code', 'phone', 'address', 'printer_ip', 'default_label_template_id', 'active'],
+      snapshot.branches.map((b) => [
+        b.id,
+        b.tenantId,
+        b.name,
+        b.code,
+        b.phone || '',
+        b.address || '',
+        b.printerIp || '',
+        b.defaultLabelTemplateId ?? null,
+        b.active ? 1 : 0,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'name = VALUES(name)',
+        'code = VALUES(code)',
+        'phone = VALUES(phone)',
+        'address = VALUES(address)',
+        'printer_ip = VALUES(printer_ip)',
+        'default_label_template_id = VALUES(default_label_template_id)',
+        'active = VALUES(active)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}branches`, 'id', snapshot.branches.map((b) => b.id));
+
+    // 3b. Warehouses
+    await upsertChunks(
+      conn,
+      `${p}warehouses`,
+      ['id', 'tenant_id', 'branch_id', 'code', 'name', 'name_en', 'type', 'is_default', 'address', 'keeper_name', 'phone', 'active', 'created_at'],
+      (snapshot.warehouses || []).map((w) => [
+        w.id,
+        w.tenantId,
+        w.branchId,
+        w.code,
+        w.name,
+        w.nameEn ?? null,
+        w.type || 'main',
+        w.isDefault ? 1 : 0,
+        w.address ?? null,
+        w.keeperName ?? null,
+        w.phone ?? null,
+        w.active ? 1 : 0,
+        w.createdAt || nowIso,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'code = VALUES(code)',
+        'name = VALUES(name)',
+        'name_en = VALUES(name_en)',
+        'type = VALUES(type)',
+        'is_default = VALUES(is_default)',
+        'address = VALUES(address)',
+        'keeper_name = VALUES(keeper_name)',
+        'phone = VALUES(phone)',
+        'active = VALUES(active)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}warehouses`, 'id', (snapshot.warehouses || []).map((w) => w.id));
+
+    // 4. Users
+    await upsertChunks(
+      conn,
+      `${p}users`,
+      ['id', 'tenant_id', 'branch_id', 'name', 'email', 'role', 'pin_code', 'password_sha256', 'custom_permissions_json', 'active'],
+      snapshot.users.map((u) => [
+        u.id,
+        u.tenantId,
+        u.branchId,
+        u.name,
+        u.email,
+        u.role,
+        u.pinCode,
+        u.role === 'super_admin' && snapshot.adminPasswordSha256 ? snapshot.adminPasswordSha256 : null,
+        u.customPermissions ? JSON.stringify(u.customPermissions) : null,
+        u.active ? 1 : 0,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'name = VALUES(name)',
+        'email = VALUES(email)',
+        'role = VALUES(role)',
+        'pin_code = VALUES(pin_code)',
+        'password_sha256 = COALESCE(VALUES(password_sha256), password_sha256)',
+        'custom_permissions_json = VALUES(custom_permissions_json)',
+        'active = VALUES(active)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}users`, 'id', snapshot.users.map((u) => u.id));
+
+    // 5. Categories
+    await upsertChunks(
+      conn,
+      `${p}categories`,
+      ['id', 'tenant_id', 'parent_id', 'name', 'sort_order'],
+      snapshot.categories.map((c) => [c.id, c.tenantId, c.parentId ?? null, c.name, c.sortOrder || 0]),
+      ['tenant_id = VALUES(tenant_id)', 'parent_id = VALUES(parent_id)', 'name = VALUES(name)', 'sort_order = VALUES(sort_order)']
+    );
+    await pruneMissingBySinglePk(conn, `${p}categories`, 'id', snapshot.categories.map((c) => c.id));
+
+    // 6. Units
+    await upsertChunks(
+      conn,
+      `${p}units`,
+      ['id', 'tenant_id', 'name', 'short_name'],
+      snapshot.units.map((u) => [u.id, u.tenantId, u.name, u.shortName]),
+      ['tenant_id = VALUES(tenant_id)', 'name = VALUES(name)', 'short_name = VALUES(short_name)']
+    );
+    await pruneMissingBySinglePk(conn, `${p}units`, 'id', snapshot.units.map((u) => u.id));
+
+    // 7. Products
+    await upsertChunks(
+      conn,
+      `${p}products`,
+      ['id', 'tenant_id', 'category_id', 'name', 'name_en', 'image_url', 'branch_ids_json', 'warehouse_ids_json', 'variants_json', 'active'],
+      snapshot.products.map((pr) => [
+        pr.id,
+        pr.tenantId,
+        pr.categoryId,
+        pr.name,
+        pr.nameEn ?? null,
+        pr.imageUrl ?? null,
+        JSON.stringify(pr.branchIds || []),
+        pr.warehouseIds ? JSON.stringify(pr.warehouseIds) : null,
+        JSON.stringify(pr.variants || []),
+        pr.active ? 1 : 0,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'category_id = VALUES(category_id)',
+        'name = VALUES(name)',
+        'name_en = VALUES(name_en)',
+        'image_url = VALUES(image_url)',
+        'branch_ids_json = VALUES(branch_ids_json)',
+        'warehouse_ids_json = VALUES(warehouse_ids_json)',
+        'variants_json = VALUES(variants_json)',
+        'active = VALUES(active)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}products`, 'id', snapshot.products.map((pr) => pr.id));
+
+    // 8. Payment Methods
+    await upsertChunks(
+      conn,
+      `${p}payment_methods`,
+      ['id', 'tenant_id', 'name', 'type', 'active', 'sort_order'],
+      snapshot.paymentMethods.map((pm) => [
+        pm.id,
+        pm.tenantId,
+        pm.name,
+        pm.type,
+        pm.active ? 1 : 0,
+        pm.sortOrder || 0,
+      ]),
+      ['tenant_id = VALUES(tenant_id)', 'name = VALUES(name)', 'type = VALUES(type)', 'active = VALUES(active)', 'sort_order = VALUES(sort_order)']
+    );
+    await pruneMissingBySinglePk(conn, `${p}payment_methods`, 'id', snapshot.paymentMethods.map((pm) => pm.id));
+
+    // 8b. Sales Reps
+    await upsertChunks(
+      conn,
+      `${p}sales_reps`,
+      ['id', 'tenant_id', 'branch_id', 'code', 'name', 'name_en', 'phone', 'commission_rate', 'commission_scheme_id', 'active', 'created_at'],
+      (snapshot.salesReps || []).map((sr) => [
+        sr.id,
+        sr.tenantId,
+        sr.branchId,
+        sr.code || '',
+        sr.name,
+        sr.nameEn ?? null,
+        sr.phone || '',
+        sr.commissionRate || 0,
+        sr.commissionSchemeId ?? null,
+        sr.active ? 1 : 0,
+        sr.createdAt || nowIso,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'code = VALUES(code)',
+        'name = VALUES(name)',
+        'name_en = VALUES(name_en)',
+        'phone = VALUES(phone)',
+        'commission_rate = VALUES(commission_rate)',
+        'commission_scheme_id = VALUES(commission_scheme_id)',
+        'active = VALUES(active)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}sales_reps`, 'id', (snapshot.salesReps || []).map((sr) => sr.id));
+
+    // 9. Customers
+    await upsertChunks(
+      conn,
+      `${p}customers`,
+      ['id', 'tenant_id', 'name', 'phone', 'account_number', 'address', 'sales_rep_id', 'sales_rep_name', 'loyalty_points', 'total_spent', 'created_at'],
+      snapshot.customers.map((c) => [
+        c.id,
+        c.tenantId,
+        c.name,
+        c.phone || '',
+        c.accountNumber ?? null,
+        c.address ?? null,
+        c.salesRepId ?? null,
+        c.salesRepName ?? null,
+        c.loyaltyPoints || 0,
+        c.totalSpent || 0,
+        c.createdAt || nowIso,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'name = VALUES(name)',
+        'phone = VALUES(phone)',
+        'account_number = VALUES(account_number)',
+        'address = VALUES(address)',
+        'sales_rep_id = VALUES(sales_rep_id)',
+        'sales_rep_name = VALUES(sales_rep_name)',
+        'loyalty_points = VALUES(loyalty_points)',
+        'total_spent = VALUES(total_spent)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}customers`, 'id', snapshot.customers.map((c) => c.id));
+
+    // 10. Suppliers
+    await upsertChunks(
+      conn,
+      `${p}suppliers`,
+      ['id', 'tenant_id', 'name', 'phone', 'tax_number', 'opening_balance'],
+      snapshot.suppliers.map((s) => [
+        s.id,
+        s.tenantId,
+        s.name,
+        s.phone || '',
+        s.taxNumber || '',
+        s.openingBalance || 0,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'name = VALUES(name)',
+        'phone = VALUES(phone)',
+        'tax_number = VALUES(tax_number)',
+        'opening_balance = VALUES(opening_balance)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}suppliers`, 'id', snapshot.suppliers.map((s) => s.id));
+
+    // 11. Shifts (ALL shifts, no cap)
+    await upsertChunks(
+      conn,
+      `${p}shifts`,
+      [
+        'id',
+        'tenant_id',
+        'branch_id',
+        'user_id',
+        'user_name',
+        'status',
+        'opening_cash',
+        'closing_cash',
+        'expected_cash',
+        'total_sales',
+        'total_returns',
+        'total_expenses',
+        'invoice_count',
+        'opened_at',
+        'closed_at',
+        'created_offline',
+        'events_json',
+      ],
+      snapshot.shifts.map((s) => [
+        s.id,
+        s.tenantId,
+        s.branchId,
+        s.userId,
+        s.userName || '',
+        s.status,
+        s.openingCash || 0,
+        s.closingCash ?? null,
+        s.expectedCash || 0,
+        s.totalSales || 0,
+        s.totalReturns || 0,
+        s.totalExpenses || 0,
+        s.invoiceCount || 0,
+        s.openedAt,
+        s.closedAt ?? null,
+        s.createdOffline ? 1 : 0,
+        JSON.stringify(s.events || []),
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'user_id = VALUES(user_id)',
+        'user_name = VALUES(user_name)',
+        'status = VALUES(status)',
+        'opening_cash = VALUES(opening_cash)',
+        'closing_cash = VALUES(closing_cash)',
+        'expected_cash = VALUES(expected_cash)',
+        'total_sales = VALUES(total_sales)',
+        'total_returns = VALUES(total_returns)',
+        'total_expenses = VALUES(total_expenses)',
+        'invoice_count = VALUES(invoice_count)',
+        'closed_at = VALUES(closed_at)',
+        'created_offline = VALUES(created_offline)',
+        'events_json = VALUES(events_json)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}shifts`, 'id', snapshot.shifts.map((s) => s.id));
+
+    // 12. Invoices (ALL invoices, no cap)
+    await upsertChunks(
+      conn,
+      `${p}invoices`,
+      [
+        'id',
+        'uuid',
+        'tenant_id',
+        'branch_id',
+        'warehouse_id',
+        'warehouse_name',
+        'shift_id',
+        'user_id',
+        'user_name',
+        'customer_id',
+        'customer_name',
+        'sales_rep_id',
+        'sales_rep_name',
+        'parent_invoice_id',
+        'invoice_number',
+        'offline_invoice_number',
+        'type',
+        'invoice_category',
+        'print_format',
+        'collection_status',
+        'collected_amount',
+        'collected_at',
+        'collection_voucher_id',
+        'due_date',
+        'invoice_notes',
+        'invoice_notes_en',
+        'status',
+        'subtotal',
+        'discount',
+        'tax',
+        'net_total',
+        'items_json',
+        'payments_json',
+        'created_offline',
+        'sync_status',
+        'device_id',
+        'created_at',
+      ],
+      snapshot.invoices.map((inv) => [
+        inv.id,
+        inv.uuid || inv.id,
+        inv.tenantId,
+        inv.branchId,
+        inv.warehouseId ?? null,
+        inv.warehouseName ?? null,
+        inv.shiftId,
+        inv.userId,
+        inv.userName || '',
+        inv.customerId ?? null,
+        inv.customerName ?? null,
+        inv.salesRepId ?? null,
+        inv.salesRepName ?? null,
+        inv.parentInvoiceId ?? null,
+        inv.invoiceNumber,
+        inv.offlineInvoiceNumber ?? null,
+        inv.type,
+        inv.invoiceCategory ?? null,
+        inv.printFormat ?? null,
+        inv.collectionStatus ?? null,
+        inv.collectedAmount ?? null,
+        inv.collectedAt ?? null,
+        inv.collectionVoucherId ?? null,
+        inv.dueDate ?? null,
+        inv.invoiceNotes ?? null,
+        inv.invoiceNotesEn ?? null,
+        inv.status || 'completed',
+        inv.subtotal || 0,
+        inv.discount || 0,
+        inv.tax || 0,
+        inv.netTotal || 0,
+        JSON.stringify(inv.items || []),
+        JSON.stringify(inv.payments || []),
+        inv.createdOffline ? 1 : 0,
+        inv.syncStatus || 'synced',
+        inv.deviceId || '',
+        inv.createdAt,
+      ]),
+      [
+        'uuid = VALUES(uuid)',
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'warehouse_id = VALUES(warehouse_id)',
+        'warehouse_name = VALUES(warehouse_name)',
+        'shift_id = VALUES(shift_id)',
+        'user_id = VALUES(user_id)',
+        'user_name = VALUES(user_name)',
+        'customer_id = VALUES(customer_id)',
+        'customer_name = VALUES(customer_name)',
+        'sales_rep_id = VALUES(sales_rep_id)',
+        'sales_rep_name = VALUES(sales_rep_name)',
+        'parent_invoice_id = VALUES(parent_invoice_id)',
+        'invoice_number = VALUES(invoice_number)',
+        'offline_invoice_number = VALUES(offline_invoice_number)',
+        'type = VALUES(type)',
+        'invoice_category = VALUES(invoice_category)',
+        'print_format = VALUES(print_format)',
+        'collection_status = VALUES(collection_status)',
+        'collected_amount = VALUES(collected_amount)',
+        'collected_at = VALUES(collected_at)',
+        'collection_voucher_id = VALUES(collection_voucher_id)',
+        'due_date = VALUES(due_date)',
+        'invoice_notes = VALUES(invoice_notes)',
+        'invoice_notes_en = VALUES(invoice_notes_en)',
+        'status = VALUES(status)',
+        'subtotal = VALUES(subtotal)',
+        'discount = VALUES(discount)',
+        'tax = VALUES(tax)',
+        'net_total = VALUES(net_total)',
+        'items_json = VALUES(items_json)',
+        'payments_json = VALUES(payments_json)',
+        'created_offline = VALUES(created_offline)',
+        'sync_status = VALUES(sync_status)',
+        'device_id = VALUES(device_id)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}invoices`, 'id', snapshot.invoices.map((inv) => inv.id));
+
+    // 13. Purchases
+    await upsertChunks(
+      conn,
+      `${p}purchases`,
+      [
+        'id',
+        'tenant_id',
+        'branch_id',
+        'warehouse_id',
+        'warehouse_name',
+        'supplier_id',
+        'supplier_name',
+        'reference_no',
+        'type',
+        'total_amount',
+        'paid_amount',
+        'items_json',
+        'user_id',
+        'user_name',
+        'created_at',
+      ],
+      snapshot.purchases.map((pu) => [
+        pu.id,
+        pu.tenantId,
+        pu.branchId,
+        pu.warehouseId ?? null,
+        pu.warehouseName ?? null,
+        pu.supplierId,
+        pu.supplierName,
+        pu.referenceNo,
+        pu.type,
+        pu.totalAmount || 0,
+        pu.paidAmount || 0,
+        JSON.stringify(pu.items || []),
+        pu.userId || '',
+        pu.userName || '',
+        pu.createdAt,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'warehouse_id = VALUES(warehouse_id)',
+        'warehouse_name = VALUES(warehouse_name)',
+        'supplier_id = VALUES(supplier_id)',
+        'supplier_name = VALUES(supplier_name)',
+        'reference_no = VALUES(reference_no)',
+        'type = VALUES(type)',
+        'total_amount = VALUES(total_amount)',
+        'paid_amount = VALUES(paid_amount)',
+        'items_json = VALUES(items_json)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}purchases`, 'id', snapshot.purchases.map((pu) => pu.id));
+
+    // 14. Warehouse Invoices (Opening Stock, Adjustments, Waste, Transfers)
+    await upsertChunks(
+      conn,
+      `${p}warehouse_invoices`,
+      [
+        'id',
+        'tenant_id',
+        'branch_id',
+        'warehouse_id',
+        'warehouse_name',
+        'target_branch_id',
+        'target_warehouse_id',
+        'target_warehouse_name',
+        'reference_no',
+        'type',
+        'notes',
+        'total_cost_impact',
+        'items_json',
+        'user_id',
+        'user_name',
+        'created_at',
+      ],
+      snapshot.warehouseInvoices.map((w) => [
+        w.id,
+        w.tenantId,
+        w.branchId,
+        w.warehouseId ?? null,
+        w.warehouseName ?? null,
+        w.targetBranchId ?? null,
+        w.targetWarehouseId ?? null,
+        w.targetWarehouseName ?? null,
+        w.referenceNo,
+        w.type,
+        w.notes || '',
+        w.totalCostImpact || 0,
+        JSON.stringify(w.items || []),
+        w.userId,
+        w.userName,
+        w.createdAt,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'warehouse_id = VALUES(warehouse_id)',
+        'warehouse_name = VALUES(warehouse_name)',
+        'target_branch_id = VALUES(target_branch_id)',
+        'target_warehouse_id = VALUES(target_warehouse_id)',
+        'target_warehouse_name = VALUES(target_warehouse_name)',
+        'reference_no = VALUES(reference_no)',
+        'type = VALUES(type)',
+        'notes = VALUES(notes)',
+        'total_cost_impact = VALUES(total_cost_impact)',
+        'items_json = VALUES(items_json)',
+      ]
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}warehouse_invoices`,
+      'id',
+      snapshot.warehouseInvoices.map((w) => w.id)
+    );
+
+    // 15. Shift Expenses
+    await upsertChunks(
+      conn,
+      `${p}expenses`,
+      ['id', 'tenant_id', 'branch_id', 'shift_id', 'user_id', 'user_name', 'category', 'description', 'amount', 'created_at'],
+      snapshot.expenses.map((e) => [
+        e.id,
+        e.tenantId,
+        e.branchId,
+        e.shiftId,
+        e.userId,
+        e.userName,
+        e.category,
+        e.description,
+        e.amount || 0,
+        e.createdAt,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'shift_id = VALUES(shift_id)',
+        'category = VALUES(category)',
+        'description = VALUES(description)',
+        'amount = VALUES(amount)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}expenses`, 'id', snapshot.expenses.map((e) => e.id));
+
+    // 16. Chart of Accounts
+    await conn.query(`DELETE FROM \`${p}chart_accounts\``);
+    await upsertChunks(
+      conn,
+      `${p}chart_accounts`,
+      [
+        'id',
+        'tenant_id',
+        'code',
+        'name',
+        'parent_id',
+        'level',
+        'type',
+        'normal_balance',
+        'sub_group',
+        'is_group',
+        'system_key',
+        'closing_section',
+        'is_system',
+        'active',
+      ],
+      snapshot.chartAccounts.map((a) => [
+        a.id,
+        a.tenantId,
+        a.code,
+        a.name,
+        a.parentId ?? null,
+        a.level,
+        a.type,
+        a.normalBalance,
+        a.subGroup ?? null,
+        a.isGroup ? 1 : 0,
+        a.systemKey ?? null,
+        a.closingSection ?? null,
+        a.isSystem ? 1 : 0,
+        a.active ? 1 : 0,
+      ]),
+      [
+        'code = VALUES(code)',
+        'name = VALUES(name)',
+        'parent_id = VALUES(parent_id)',
+        'level = VALUES(level)',
+        'type = VALUES(type)',
+        'normal_balance = VALUES(normal_balance)',
+        'sub_group = VALUES(sub_group)',
+        'is_group = VALUES(is_group)',
+        'system_key = VALUES(system_key)',
+        'closing_section = VALUES(closing_section)',
+        'is_system = VALUES(is_system)',
+        'active = VALUES(active)',
+      ]
+    );
+
+    // 17. Accounting Vouchers (Receipt, Payment, Journal)
+    await upsertChunks(
+      conn,
+      `${p}accounting_vouchers`,
+      [
+        'id',
+        'tenant_id',
+        'branch_id',
+        'voucher_number',
+        'type',
+        'channel',
+        'from_account_id',
+        'to_account_id',
+        'from_account',
+        'to_account',
+        'category',
+        'party_type',
+        'party_id',
+        'party_name',
+        'sales_rep_id',
+        'sales_rep_name',
+        'amount',
+        'reference_no',
+        'linked_invoice_id',
+        'notes',
+        'user_id',
+        'user_name',
+        'created_at',
+      ],
+      snapshot.accountingVouchers.map((v) => [
+        v.id,
+        v.tenantId,
+        v.branchId,
+        v.voucherNumber,
+        v.type,
+        v.channel,
+        v.fromAccountId ?? null,
+        v.toAccountId ?? null,
+        v.fromAccount,
+        v.toAccount,
+        v.category,
+        v.partyType ?? null,
+        v.partyId ?? null,
+        v.partyName ?? null,
+        v.salesRepId ?? null,
+        v.salesRepName ?? null,
+        v.amount || 0,
+        v.referenceNo ?? null,
+        v.linkedInvoiceId ?? null,
+        v.notes || '',
+        v.userId,
+        v.userName,
+        v.createdAt,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'voucher_number = VALUES(voucher_number)',
+        'type = VALUES(type)',
+        'channel = VALUES(channel)',
+        'from_account_id = VALUES(from_account_id)',
+        'to_account_id = VALUES(to_account_id)',
+        'from_account = VALUES(from_account)',
+        'to_account = VALUES(to_account)',
+        'category = VALUES(category)',
+        'party_type = VALUES(party_type)',
+        'party_id = VALUES(party_id)',
+        'party_name = VALUES(party_name)',
+        'sales_rep_id = VALUES(sales_rep_id)',
+        'sales_rep_name = VALUES(sales_rep_name)',
+        'amount = VALUES(amount)',
+        'reference_no = VALUES(reference_no)',
+        'linked_invoice_id = VALUES(linked_invoice_id)',
+        'notes = VALUES(notes)',
+        'created_at = VALUES(created_at)',
+      ]
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}accounting_vouchers`,
+      'id',
+      snapshot.accountingVouchers.map((v) => v.id)
+    );
+
+    // 18. Label Templates
+    await upsertChunks(
+      conn,
+      `${p}label_templates`,
+      [
+        'id',
+        'tenant_id',
+        'name',
+        'width_mm',
+        'height_mm',
+        'columns_count',
+        'rows_count',
+        'gap_x_mm',
+        'gap_y_mm',
+        'dpi',
+        'is_default',
+        'branch_id',
+        'category_id',
+        'elements_json',
+      ],
+      snapshot.labelTemplates.map((lt) => [
+        lt.id,
+        lt.tenantId,
+        lt.name,
+        lt.widthMm,
+        lt.heightMm,
+        lt.columns,
+        lt.rows,
+        lt.gapXMm,
+        lt.gapYMm,
+        lt.dpi,
+        lt.isDefault ? 1 : 0,
+        lt.branchId,
+        lt.categoryId,
+        JSON.stringify(lt.elements || []),
+      ]),
+      [
+        'name = VALUES(name)',
+        'width_mm = VALUES(width_mm)',
+        'height_mm = VALUES(height_mm)',
+        'columns_count = VALUES(columns_count)',
+        'rows_count = VALUES(rows_count)',
+        'gap_x_mm = VALUES(gap_x_mm)',
+        'gap_y_mm = VALUES(gap_y_mm)',
+        'dpi = VALUES(dpi)',
+        'is_default = VALUES(is_default)',
+        'branch_id = VALUES(branch_id)',
+        'category_id = VALUES(category_id)',
+        'elements_json = VALUES(elements_json)',
+      ]
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}label_templates`,
+      'id',
+      snapshot.labelTemplates.map((lt) => lt.id)
+    );
+
+    // 19. Print Jobs
+    await upsertChunks(
+      conn,
+      `${p}print_jobs`,
+      ['id', 'tenant_id', 'branch_id', 'user_name', 'template_name', 'language', 'transport', 'total_labels', 'summary', 'created_at'],
+      snapshot.printJobs.map((pj) => [
+        pj.id,
+        pj.tenantId,
+        pj.branchId,
+        pj.userName,
+        pj.templateName,
+        pj.language,
+        pj.transport,
+        pj.totalLabels,
+        pj.summary,
+        pj.createdAt,
+      ]),
+      ['total_labels = VALUES(total_labels)', 'summary = VALUES(summary)']
+    );
+    await pruneMissingBySinglePk(conn, `${p}print_jobs`, 'id', snapshot.printJobs.map((pj) => pj.id));
+
+    // 20. Notifications
+    await upsertChunks(
+      conn,
+      `${p}notifications`,
+      ['id', 'tenant_id', 'branch_id', 'type', 'title', 'body', 'deep_link_view', 'is_read', 'created_at'],
+      snapshot.notifications.map((n) => [
+        n.id,
+        n.tenantId,
+        n.branchId,
+        n.type,
+        n.title,
+        n.body,
+        n.deepLinkView,
+        n.read ? 1 : 0,
+        n.createdAt,
+      ]),
+      ['is_read = VALUES(is_read)']
+    );
+    await pruneMissingBySinglePk(conn, `${p}notifications`, 'id', snapshot.notifications.map((n) => n.id));
+
+    // 21. Push Subscriptions
+    await upsertChunks(
+      conn,
+      `${p}push_subscriptions`,
+      ['id', 'tenant_id', 'user_id', 'user_name', 'branch_id', 'device_name', 'endpoint_masked', 'active', 'created_at'],
+      snapshot.pushSubscriptions.map((ps) => [
+        ps.id,
+        ps.tenantId,
+        ps.userId,
+        ps.userName,
+        ps.branchId,
+        ps.deviceName,
+        ps.endpointMasked,
+        ps.active ? 1 : 0,
+        ps.createdAt,
+      ]),
+      ['active = VALUES(active)', 'device_name = VALUES(device_name)']
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}push_subscriptions`,
+      'id',
+      snapshot.pushSubscriptions.map((ps) => ps.id)
+    );
+
+    // 22. API Keys
+    await upsertChunks(
+      conn,
+      `${p}api_keys`,
+      ['id', 'tenant_id', 'name', 'prefix', 'token_preview', 'scopes_json', 'last_used_at', 'revoked', 'created_at'],
+      snapshot.apiKeys.map((k) => [
+        k.id,
+        k.tenantId,
+        k.name,
+        k.prefix,
+        k.tokenPreview,
+        JSON.stringify(k.scopes || []),
+        k.lastUsedAt ?? null,
+        k.revoked ? 1 : 0,
+        k.createdAt,
+      ]),
+      ['name = VALUES(name)', 'scopes_json = VALUES(scopes_json)', 'last_used_at = VALUES(last_used_at)', 'revoked = VALUES(revoked)']
+    );
+    await pruneMissingBySinglePk(conn, `${p}api_keys`, 'id', snapshot.apiKeys.map((k) => k.id));
+
+    // 23. Webhooks
+    await upsertChunks(
+      conn,
+      `${p}webhooks`,
+      ['id', 'tenant_id', 'url', 'events_json', 'secret_masked', 'active', 'last_status'],
+      snapshot.webhooks.map((w) => [
+        w.id,
+        w.tenantId,
+        w.url,
+        JSON.stringify(w.events || []),
+        w.secretMasked,
+        w.active ? 1 : 0,
+        w.lastStatus ?? null,
+      ]),
+      ['url = VALUES(url)', 'events_json = VALUES(events_json)', 'active = VALUES(active)', 'last_status = VALUES(last_status)']
+    );
+    await pruneMissingBySinglePk(conn, `${p}webhooks`, 'id', snapshot.webhooks.map((w) => w.id));
+
+    // 24. Audit Logs
+    await upsertChunks(
+      conn,
+      `${p}audit_logs`,
+      ['id', 'tenant_id', 'user_id', 'user_name', 'action', 'entity', 'details', 'created_at'],
+      snapshot.auditLogs.map((a) => [
+        a.id,
+        a.tenantId,
+        a.userId,
+        a.userName,
+        a.action,
+        a.entity,
+        a.details,
+        a.createdAt,
+      ]),
+      ['details = VALUES(details)']
+    );
+    await pruneMissingBySinglePk(conn, `${p}audit_logs`, 'id', snapshot.auditLogs.map((a) => a.id));
+
+    // 25. Conflicts
+    await upsertChunks(
+      conn,
+      `${p}conflicts`,
+      ['id', 'tenant_id', 'uuid', 'entity_type', 'reason', 'local_summary', 'server_resolution', 'resolved', 'created_at'],
+      snapshot.conflicts.map((c) => [
+        c.id,
+        c.tenantId,
+        c.uuid,
+        c.entityType,
+        c.reason,
+        c.localSummary,
+        c.serverResolution,
+        c.resolved ? 1 : 0,
+        c.createdAt,
+      ]),
+      ['resolved = VALUES(resolved)']
+    );
+    await pruneMissingBySinglePk(conn, `${p}conflicts`, 'id', snapshot.conflicts.map((c) => c.id));
+
+    // 26. Active Sessions
+    const sessionEntries = Object.entries(snapshot.activeSessions || {});
+    await upsertChunks(
+      conn,
+      `${p}active_sessions`,
+      ['user_id', 'session_id', 'device_id', 'device_label', 'login_at'],
+      sessionEntries.map(([uid, s]) => [uid, s.sessionId, s.deviceId || '', s.deviceLabel || '', s.loginAt]),
+      ['session_id = VALUES(session_id)', 'device_id = VALUES(device_id)', 'device_label = VALUES(device_label)', 'login_at = VALUES(login_at)']
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}active_sessions`,
+      'user_id',
+      sessionEntries.map(([uid]) => uid)
+    );
+
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    throw err;
+  } finally {
+    conn.release();
+  }
+}

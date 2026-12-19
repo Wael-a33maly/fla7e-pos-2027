@@ -50,7 +50,10 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({ onToggleMobileMenu }
   const [showNotifs, setShowNotifs] = useState(false);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  const unreadCount = notifications.filter((n) => !n.read).length;
+  const scopedNotifications = notifications.filter(
+    (n) => isSuperAdmin || !n.branchId || n.branchId === 'all' || n.branchId === currentBranch.id
+  );
+  const unreadCount = scopedNotifications.filter((n) => !n.read).length;
 
   return (
     <>
@@ -76,6 +79,16 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({ onToggleMobileMenu }
             >
               <Menu className="w-5 h-5" />
             </button>
+          )}
+
+          {currentTenant.settings.logoDataUrl && (
+            <div className="w-9 h-9 rounded-lg bg-white border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
+              <img
+                src={currentTenant.settings.logoDataUrl}
+                alt={currentTenant.name}
+                className="w-full h-full object-contain"
+              />
+            </div>
           )}
 
           <div className="min-w-0">
@@ -174,10 +187,10 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({ onToggleMobileMenu }
                   </div>
                 </div>
                 <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
-                  {notifications.length === 0 ? (
+                  {scopedNotifications.length === 0 ? (
                     <div className="p-6 text-center text-xs text-slate-500">لا توجد إشعارات حالياً.</div>
                   ) : (
-                    notifications.slice(0, 12).map((n) => (
+                    scopedNotifications.slice(0, 12).map((n) => (
                       <button
                         key={n.id}
                         onClick={() => {

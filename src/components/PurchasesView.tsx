@@ -21,6 +21,7 @@ import { exportCsv, usePos } from '../context/PosContext';
 import { Product, ProductVariant, PurchaseInvoice } from '../types/pos';
 import { formatDateEn, formatDateTimeEn, formatTimeEn } from '../utils/formatters';
 import { BarcodeSvg } from './BarcodeSvg';
+import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 
 type DraftItem = PurchaseInvoice['items'][number] & {
   barcode?: string;
@@ -36,10 +37,13 @@ interface SearchableVariantOption {
 const generateRefNo = (type: 'purchase' | 'purchase_return') =>
   `${type === 'purchase' ? 'PO' : 'PR'}-${Math.floor(10000 + Math.random() * 90000)}`;
 
+import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
+
 export const PurchasesView: React.FC = () => {
   const {
     currentTenant,
     branches,
+    warehouses,
     currentBranch,
     currentUser,
     isSuperAdmin,
@@ -98,6 +102,9 @@ export const PurchasesView: React.FC = () => {
   const [purType, setPurType] = useState<'purchase' | 'purchase_return'>('purchase');
   const [purReferenceNo, setPurReferenceNo] = useState(() => generateRefNo('purchase'));
   const [purBranchId, setPurBranchId] = useState(currentBranch.id);
+  const [purWarehouseId, setPurWarehouseId] = useState<string>(
+    () => resolveDefaultWarehouseForBranch(warehouses, currentBranch.id)?.id || ''
+  );
   const [purSupplierId, setPurSupplierId] = useState(suppliers[0]?.id || '');
   const [draftItems, setDraftItems] = useState<DraftItem[]>([]);
   const [purPaid, setPurPaid] = useState('0');
@@ -109,19 +116,37 @@ export const PurchasesView: React.FC = () => {
 
   const effectiveBranchId = !isSuperAdmin ? currentBranch.id : purBranchId;
 
+  const branchWarehouses = useMemo(
+    () => warehouses.filter((w) => w.branchId === effectiveBranchId && w.active),
+    [effectiveBranchId, warehouses]
+  );
+
+  useEffect(() => {
+    if (!branchWarehouses.some((w) => w.id === purWarehouseId)) {
+      const def = resolveDefaultWarehouseForBranch(warehouses, effectiveBranchId);
+      setPurWarehouseId(def?.id || branchWarehouses[0]?.id || '');
+    }
+  }, [branchWarehouses, effectiveBranchId, purWarehouseId, warehouses]);
+
+  const effectiveWarehouseId =
+    branchWarehouses.some((w) => w.id === purWarehouseId)
+      ? purWarehouseId
+      : resolveDefaultWarehouseForBranch(warehouses, effectiveBranchId)?.id || '';
+
   const allVariantOptions = useMemo<SearchableVariantOption[]>(() => {
     const list: SearchableVariantOption[] = [];
     products.forEach((product) => {
+      if (!product.branchIds.includes(effectiveBranchId)) return;
       product.variants.forEach((variant) => {
         list.push({
           product,
           variant,
-          stockInBranch: variant.stockByBranch[effectiveBranchId] ?? 0,
+          stockInBranch: getVariantWarehouseStock(variant, effectiveWarehouseId, effectiveBranchId, warehouses),
         });
       });
     });
     return list;
-  }, [effectiveBranchId, products]);
+  }, [effectiveBranchId, effectiveWarehouseId, products, warehouses]);
 
   const matchingVariantOptions = useMemo(() => {
     const q = itemQuery.trim().toLowerCase();
@@ -280,7 +305,10 @@ export const PurchasesView: React.FC = () => {
     setReturnSourceRef(null);
     setPurType(p.type);
     setPurReferenceNo(p.referenceNo);
-    setPurBranchId(p.branchId);
+    setPurBranchId(!isSuperAdmin ? currentBranch.id : p.branchId);
+    setPurWarehouseId(
+      p.warehouseId || resolveDefaultWarehouseForBranch(warehouses, !isSuperAdmin ? currentBranch.id : p.branchId)?.id || ''
+    );
     setPurSupplierId(p.supplierId);
     setDraftItems(
       p.items.map((it) => {
@@ -307,7 +335,10 @@ export const PurchasesView: React.FC = () => {
     setReturnSourceRef(p.referenceNo);
     setPurType('purchase_return');
     setPurReferenceNo(generateRefNo('purchase_return'));
-    setPurBranchId(p.branchId);
+    setPurBranchId(!isSuperAdmin ? currentBranch.id : p.branchId);
+    setPurWarehouseId(
+      p.warehouseId || resolveDefaultWarehouseForBranch(warehouses, !isSuperAdmin ? currentBranch.id : p.branchId)?.id || ''
+    );
     setPurSupplierId(p.supplierId);
     setDraftItems(
       p.items.map((it) => {
@@ -356,10 +387,14 @@ export const PurchasesView: React.FC = () => {
     const paidNum = Math.max(0, Math.min(draftTotal, parseFloat(purPaid) || 0));
     const finalRef = purReferenceNo.trim() || generateRefNo(purType);
 
+    const selectedWh = warehouses.find((w) => w.id === effectiveWarehouseId);
+
     if (editingPurchase) {
       updatePurchase({
         ...editingPurchase,
         branchId: effectiveBranchId,
+        warehouseId: selectedWh?.id || effectiveWarehouseId || undefined,
+        warehouseName: selectedWh?.name || undefined,
         supplierId: sup.id,
         supplierName: sup.name,
         referenceNo: finalRef,
@@ -376,6 +411,8 @@ export const PurchasesView: React.FC = () => {
 
     addPurchase({
       branchId: effectiveBranchId,
+      warehouseId: selectedWh?.id || effectiveWarehouseId || undefined,
+      warehouseName: selectedWh?.name || undefined,
       supplierId: sup.id,
       supplierName: sup.name,
       referenceNo: finalRef,
@@ -485,15 +522,26 @@ export const PurchasesView: React.FC = () => {
       {/* Report Print Header (only when printing history report, not modal preview) */}
       {!previewPurchase && (
         <div className="hidden print:block border-b border-slate-300 pb-3 mb-4 text-xs">
-          <div className="text-lg font-bold">{currentTenant.name} — سجل فواتير ومرتجعات المشتريات</div>
-          <div className="text-slate-600 mt-1 flex flex-wrap gap-4">
-            <span>تاريخ الطباعة: {formatDateTimeEn(new Date())}</span>
-            <span>عدد الفواتير: {filteredPurchases.length}</span>
-            {(dateFrom || dateTo) && (
-              <span>
-                الفترة: {dateFrom || 'البداية'} إلى {dateTo || 'الآن'}
-              </span>
+          <div className="flex items-center gap-3">
+            {currentTenant.settings.logoDataUrl && (
+              <img
+                src={currentTenant.settings.logoDataUrl}
+                alt={currentTenant.name}
+                className="w-12 h-12 object-contain shrink-0"
+              />
             )}
+            <div>
+              <div className="text-lg font-bold">{currentTenant.name} — سجل فواتير ومرتجعات المشتريات</div>
+              <div className="text-slate-600 mt-1 flex flex-wrap gap-4">
+                <span>تاريخ الطباعة: {formatDateTimeEn(new Date())}</span>
+                <span>عدد الفواتير: {filteredPurchases.length}</span>
+                {(dateFrom || dateTo) && (
+                  <span>
+                    الفترة: {dateFrom || 'البداية'} إلى {dateTo || 'الآن'}
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -535,7 +583,7 @@ export const PurchasesView: React.FC = () => {
           )}
 
           {/* Invoice Header Metadata */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
             <div>
               <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">نوع الحركة</label>
               <select
@@ -576,6 +624,21 @@ export const PurchasesView: React.FC = () => {
                 {(isSuperAdmin ? branches : branches.filter((b) => b.id === currentBranch.id)).map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">المخزن المستلم</label>
+              <select
+                value={effectiveWarehouseId}
+                onChange={(e) => setPurWarehouseId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+              >
+                {branchWarehouses.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
                   </option>
                 ))}
               </select>
@@ -1095,6 +1158,11 @@ export const PurchasesView: React.FC = () => {
                           <td className="py-2.5 px-3 font-semibold">{p.supplierName}</td>
                           <td className="py-2.5 px-3">
                             <div>{branches.find((b) => b.id === p.branchId)?.name}</div>
+                            {(p.warehouseName || p.warehouseId) && (
+                              <div className="text-[11px] text-teal-700 dark:text-teal-400">
+                                {p.warehouseName || warehouses.find((w) => w.id === p.warehouseId)?.name}
+                              </div>
+                            )}
                             <div className="text-[11px] text-slate-400">{p.userName}</div>
                           </td>
                           <td className="py-2.5 px-3 text-[11px] text-slate-600 dark:text-slate-300 max-w-[200px]">
@@ -1287,12 +1355,10 @@ export const PurchasesView: React.FC = () => {
               </button>
             </div>
             <div className="p-4 sm:p-5 bg-white text-slate-900 text-xs space-y-4 overflow-y-auto">
-              <div className="text-center border-b border-dashed border-slate-300 pb-3">
-                <div className="text-base font-bold">{currentTenant.name}</div>
-                <div className="text-slate-600">
-                  {previewPurchase.type === 'purchase' ? 'سند استلام ومشتريات' : 'سند مرتجع مشتريات'}
-                </div>
-              </div>
+              <CompanyDocumentHeader
+                tenant={currentTenant}
+                subtitle={previewPurchase.type === 'purchase' ? 'سند استلام ومشتريات' : 'سند مرتجع مشتريات'}
+              />
               <div className="grid grid-cols-2 gap-2 text-[11px]">
                 <div>
                   المرجع: <strong className="font-mono-tabular">{previewPurchase.referenceNo}</strong>
@@ -1307,6 +1373,14 @@ export const PurchasesView: React.FC = () => {
                   الفرع: <strong>{branches.find((b) => b.id === previewPurchase.branchId)?.name}</strong>
                 </div>
                 <div>المسؤول: {previewPurchase.userName}</div>
+                <div className="text-left">
+                  المخزن:{' '}
+                  <strong>
+                    {previewPurchase.warehouseName ||
+                      warehouses.find((w) => w.id === previewPurchase.warehouseId)?.name ||
+                      'المخزن الافتراضي'}
+                  </strong>
+                </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full border-y border-slate-200 text-right">

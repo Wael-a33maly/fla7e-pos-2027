@@ -3,6 +3,8 @@ import { Lock, Printer, X } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { Shift } from '../types/pos';
 import { formatDateTimeEn, formatTimeEn } from '../utils/formatters';
+import { classifyPaymentMethodType } from '../utils/accountingEngine';
+import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 
 interface ZReportModalProps {
   shift: Shift;
@@ -26,7 +28,9 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
   const branch = branches.find((b) => b.id === shift.branchId);
 
   const zStats = useMemo(() => {
-    const shiftInvoices = invoices.filter((i) => i.shiftId === shift.id && i.status === 'completed');
+    const shiftInvoices = invoices.filter(
+      (i) => i.shiftId === shift.id && i.branchId === shift.branchId && i.status === 'completed'
+    );
     const saleInvoices = shiftInvoices.filter((i) => i.type === 'sale');
     const returnInvoices = shiftInvoices.filter((i) => i.type === 'return');
 
@@ -53,10 +57,16 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
       }
     }
 
-    const shiftExpenses = expenses.filter((e) => e.shiftId === shift.id);
+    const shiftExpenses = expenses.filter((e) => e.shiftId === shift.id && e.branchId === shift.branchId);
     const shiftExpensesTotal = shiftExpenses.reduce((s, e) => s + e.amount, 0);
     const cashSales = Array.from(pmMap.entries())
-      .filter(([pmId]) => paymentMethods.find((m) => m.id === pmId)?.type === 'cash')
+      .filter(([pmId, v]) => classifyPaymentMethodType(pmId, v.name, paymentMethods) === 'cash')
+      .reduce((s, [, v]) => s + v.sales - v.returns, 0);
+    const creditSales = Array.from(pmMap.entries())
+      .filter(([pmId, v]) => classifyPaymentMethodType(pmId, v.name, paymentMethods) === 'credit')
+      .reduce((s, [, v]) => s + v.sales - v.returns, 0);
+    const underCollectionSales = Array.from(pmMap.entries())
+      .filter(([pmId, v]) => classifyPaymentMethodType(pmId, v.name, paymentMethods) === 'under_collection')
       .reduce((s, [, v]) => s + v.sales - v.returns, 0);
 
     return {
@@ -70,11 +80,13 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
       netAfterReturns,
       avgTicket,
       cashSales,
+      creditSales,
+      underCollectionSales,
       shiftExpenses,
       shiftExpensesTotal,
       paymentBreakdown: Array.from(pmMap.values()).filter((v) => v.count > 0 || v.sales > 0),
     };
-  }, [expenses, invoices, paymentMethods, shift.id]);
+  }, [expenses, invoices, paymentMethods, shift.branchId, shift.id]);
 
   const parsedClosingCash = parseFloat(closingCashInput) || 0;
   const variance =
@@ -117,6 +129,15 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
         </div>
 
         <div className="p-5 overflow-y-auto space-y-5 text-xs">
+          <div className="bg-white rounded-xl border border-slate-200 p-3 text-slate-900">
+            <CompanyDocumentHeader
+              tenant={currentTenant}
+              compact
+              branchLine={branch?.name}
+              subtitle="تقرير Z-Report للوردية"
+            />
+          </div>
+
           {/* Z-Report Header Card */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
             <div>
@@ -187,9 +208,21 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
                 <span className="tabular-nums font-semibold">{formatMoney(shift.openingCash)}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-500">صافي المبيعات النقدية</span>
+                <span className="text-slate-500">صافي المبيعات النقدية (بالدرج)</span>
                 <span className="tabular-nums text-emerald-700 dark:text-emerald-400">+{formatMoney(zStats.cashSales)}</span>
               </div>
+              {zStats.underCollectionSales !== 0 && (
+                <div className="flex justify-between">
+                  <span className="text-slate-500">نقدية تحت التحصيل (خارج الدرج)</span>
+                  <span className="tabular-nums text-sky-700 dark:text-sky-400">{formatMoney(zStats.underCollectionSales)}</span>
+                </div>
+              )}
+              {zStats.creditSales !== 0 && (
+                <div className="flex justify-between">
+                  <span className="text-slate-500">مبيعات آجلة — ذمم (خارج الدرج)</span>
+                  <span className="tabular-nums text-amber-700 dark:text-amber-400">{formatMoney(zStats.creditSales)}</span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-slate-500">مصروفات الوردية ({zStats.shiftExpenses.length})</span>
                 <span className="tabular-nums text-rose-600">-{formatMoney(shift.totalExpenses)}</span>

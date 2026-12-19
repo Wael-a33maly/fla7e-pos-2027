@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { registerSW } from 'virtual:pwa-register';
 import { AccountingReportView } from './components/AccountingReportView';
 import { AccountingView } from './components/AccountingView';
 import { ApiWebhooksView } from './components/ApiWebhooksView';
 import { CatalogAdminView } from './components/CatalogAdminView';
 import { DashboardView } from './components/DashboardView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExpensesView } from './components/ExpensesView';
 import { InventoryReportView } from './components/InventoryReportView';
 import { InvoicesShiftsView } from './components/InvoicesShiftsView';
@@ -13,10 +14,13 @@ import { LaravelBlueprintView } from './components/LaravelBlueprintView';
 import { LoginModal } from './components/LoginModal';
 import { NotificationsPushView } from './components/NotificationsPushView';
 import { PosTerminalView } from './components/PosTerminalView';
+import { PrintTemplatesView } from './components/PrintTemplatesView';
 import { PurchasesView } from './components/PurchasesView';
 import { ReportsView } from './components/ReportsView';
 import { SalesProductVariantReportView } from './components/SalesProductVariantReportView';
+import { SalesRepsView } from './components/SalesRepsView';
 import { SettingsView } from './components/SettingsView';
+import { SetupWizardView } from './components/SetupWizardView';
 import { SidebarNav } from './components/SidebarNav';
 import { SuppliersView } from './components/SuppliersView';
 import { TopStatusBar } from './components/TopStatusBar';
@@ -31,11 +35,99 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 }
 
 const WorkspaceShell: React.FC = () => {
-  const { activeTab, toasts, dismissToast, isLoggedIn } = usePos();
+  const { activeTab, toasts, dismissToast, isLoggedIn, currentTenant } = usePos();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [serverInstalled, setServerInstalled] = useState<boolean | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => localStorage.getItem('mizan_sidebar_collapsed') === '1'
   );
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/v1/install/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (active && json && typeof json.installed === 'boolean') {
+          setServerInstalled(json.installed);
+        }
+      })
+      .catch(() => {
+        // Offline or unreachable — keep normal workspace access
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const companyTitle = currentTenant.name?.trim() || 'A33maly';
+    const fullTitle = `${companyTitle} | A33maly`;
+    document.title = fullTitle;
+
+    const ogTitle = document.querySelector('meta[property="og:title"]');
+    if (ogTitle) ogTitle.setAttribute('content', fullTitle);
+
+    const appleTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+    if (appleTitle) appleTitle.setAttribute('content', companyTitle);
+
+    const logoDataUrl = currentTenant.settings.logoDataUrl || '';
+
+    let favicon = document.querySelector('link[rel="icon"]') as HTMLLinkElement | null;
+    if (!favicon) {
+      favicon = document.createElement('link');
+      favicon.rel = 'icon';
+      document.head.appendChild(favicon);
+    }
+    if (logoDataUrl) {
+      favicon.type = 'image/png';
+      favicon.href = logoDataUrl;
+    } else {
+      favicon.type = 'image/svg+xml';
+      favicon.href = '/icon.svg';
+    }
+
+    let appleIcon = document.querySelector('link[rel="apple-touch-icon"]') as HTMLLinkElement | null;
+    if (!appleIcon) {
+      appleIcon = document.createElement('link');
+      appleIcon.rel = 'apple-touch-icon';
+      document.head.appendChild(appleIcon);
+    }
+    appleIcon.href = logoDataUrl || '/apple-touch-icon.png';
+
+    const logoVersion = logoDataUrl
+      ? `${logoDataUrl.length}_${logoDataUrl.slice(-16).replace(/[^a-zA-Z0-9]/g, '')}`
+      : 'default';
+    let manifestLink = document.querySelector('link[rel="manifest"]') as HTMLLinkElement | null;
+    if (!manifestLink) {
+      manifestLink = document.createElement('link');
+      manifestLink.rel = 'manifest';
+      document.head.appendChild(manifestLink);
+    }
+    manifestLink.href = `/api/v1/manifest.webmanifest?tenantId=${encodeURIComponent(currentTenant.id)}&v=${encodeURIComponent(logoVersion)}`;
+  }, [currentTenant.id, currentTenant.name, currentTenant.settings.logoDataUrl]);
+
+  // Dynamic @page rule syncing user-selected paper size (A4 / Letter) and print margins in mm
+  useEffect(() => {
+    const paperSize = currentTenant.settings.paperSize === 'letter' ? 'letter' : 'A4';
+    const m = currentTenant.settings.printMargins;
+    const clampMargin = (val: number | undefined, fallback: number) => {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(40, Math.max(0, Math.round(n)));
+    };
+    const top = clampMargin(m?.top, 10);
+    const right = clampMargin(m?.right, 10);
+    const bottom = clampMargin(m?.bottom, 10);
+    const left = clampMargin(m?.left, 10);
+
+    let styleEl = document.getElementById('a33maly-dynamic-page-style') as HTMLStyleElement | null;
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = 'a33maly-dynamic-page-style';
+      document.head.appendChild(styleEl);
+    }
+    styleEl.textContent = `@media print { @page { size: ${paperSize} portrait; margin: ${top}mm ${right}mm ${bottom}mm ${left}mm; } }`;
+  }, [currentTenant.settings.paperSize, currentTenant.settings.printMargins]);
 
   const toggleSidebarCollapsed = () => {
     setSidebarCollapsed((prev) => {
@@ -65,6 +157,8 @@ const WorkspaceShell: React.FC = () => {
         return <ReportsView />;
       case 'sales_report':
         return <SalesProductVariantReportView />;
+      case 'sales_reps':
+        return <SalesRepsView />;
       case 'inventory_report':
         return <InventoryReportView />;
       case 'warehouse':
@@ -85,6 +179,8 @@ const WorkspaceShell: React.FC = () => {
         return <UsersPermissionsView />;
       case 'settings':
         return <SettingsView />;
+      case 'print_templates':
+        return <PrintTemplatesView />;
       case 'blueprint':
         return <LaravelBlueprintView />;
       default:
@@ -93,6 +189,18 @@ const WorkspaceShell: React.FC = () => {
   };
 
   const isPosScreen = activeTab === 'pos';
+
+  if (serverInstalled === false) {
+    return (
+      <SetupWizardView
+        isInitialBoot
+        onCompleted={() => {
+          setServerInstalled(true);
+          window.location.reload();
+        }}
+      />
+    );
+  }
 
   return (
     <div className="h-screen h-dvh w-screen flex overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -142,8 +250,12 @@ const WorkspaceShell: React.FC = () => {
 
 export default function App() {
   return (
-    <PosProvider>
-      <WorkspaceShell />
-    </PosProvider>
+    <ErrorBoundary>
+      <PosProvider>
+        <ErrorBoundary>
+          <WorkspaceShell />
+        </ErrorBoundary>
+      </PosProvider>
+    </ErrorBoundary>
   );
 }

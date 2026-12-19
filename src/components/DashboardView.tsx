@@ -1,21 +1,28 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertTriangle,
+  BarElement,
+  CategoryScale,
+  Chart as ChartJS,
+  Legend,
+  LinearScale,
+  Tooltip,
+} from 'chart.js';
+import { Bar } from 'react-chartjs-2';
+import {
   ArrowLeft,
+  BarChart3,
   Bell,
-  Building2,
-  Calendar,
   CheckCircle2,
   Clock,
+  CreditCard,
   DollarSign,
-  Download,
   Eye,
+  Layers,
   Lock,
-  Receipt,
+  Package,
   RefreshCw,
   ShoppingCart,
   Store,
-  TrendingDown,
   TrendingUp,
   User,
   Wallet,
@@ -24,21 +31,50 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { exportCsv, usePos } from '../context/PosContext';
+import { usePos } from '../context/PosContext';
 import { Branch, Shift } from '../types/pos';
 import { formatDateEn, formatTimeEn } from '../utils/formatters';
+
+ChartJS.register(CategoryScale, LinearScale, BarElement, Tooltip, Legend);
+
+type ChartTimeframe = 'daily' | 'weekly' | 'monthly' | 'yearly';
+type ProductChartTimeframe = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'all';
+type ProductChartMetric = 'revenue' | 'qty';
+
+const BRANCH_BAR_PALETTE = [
+  { bg: 'rgba(13, 148, 136, 0.78)', border: 'rgb(13, 148, 136)', chip: 'bg-teal-50/90 text-teal-800 border-teal-200 dark:bg-teal-950/40 dark:text-teal-300 dark:border-teal-800/60' },
+  { bg: 'rgba(79, 70, 229, 0.78)', border: 'rgb(79, 70, 229)', chip: 'bg-indigo-50/90 text-indigo-800 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-800/60' },
+  { bg: 'rgba(16, 185, 129, 0.78)', border: 'rgb(16, 185, 129)', chip: 'bg-emerald-50/90 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/60' },
+  { bg: 'rgba(245, 158, 11, 0.78)', border: 'rgb(245, 158, 11)', chip: 'bg-amber-50/90 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60' },
+  { bg: 'rgba(244, 63, 94, 0.78)', border: 'rgb(244, 63, 94)', chip: 'bg-rose-50/90 text-rose-800 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/60' },
+  { bg: 'rgba(14, 165, 233, 0.78)', border: 'rgb(14, 165, 233)', chip: 'bg-sky-50/90 text-sky-800 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800/60' },
+];
+
+const SHIFT_CARD_GLOWS = [
+  'bg-gradient-to-br from-teal-50/90 via-white to-emerald-50/50 dark:from-teal-950/35 dark:via-slate-900 dark:to-emerald-950/20 border-teal-200/80 dark:border-teal-800/60 shadow-sm shadow-teal-500/10 hover:shadow-lg hover:shadow-teal-500/20 hover:border-teal-400',
+  'bg-gradient-to-br from-indigo-50/90 via-white to-sky-50/50 dark:from-indigo-950/35 dark:via-slate-900 dark:to-sky-950/20 border-indigo-200/80 dark:border-indigo-800/60 shadow-sm shadow-indigo-500/10 hover:shadow-lg hover:shadow-indigo-500/20 hover:border-indigo-400',
+  'bg-gradient-to-br from-amber-50/85 via-white to-orange-50/45 dark:from-amber-950/30 dark:via-slate-900 dark:to-orange-950/20 border-amber-200/80 dark:border-amber-800/60 shadow-sm shadow-amber-500/10 hover:shadow-lg hover:shadow-amber-500/20 hover:border-amber-400',
+];
+
+const BRANCH_CARD_GLOWS = [
+  'bg-gradient-to-br from-emerald-50/85 via-white to-teal-50/45 dark:from-emerald-950/35 dark:via-slate-900 dark:to-teal-950/20 border-emerald-200/80 dark:border-emerald-800/60 shadow-sm shadow-emerald-500/10 hover:shadow-lg hover:shadow-emerald-500/20 hover:border-emerald-400',
+  'bg-gradient-to-br from-sky-50/85 via-white to-indigo-50/45 dark:from-sky-950/35 dark:via-slate-900 dark:to-indigo-950/20 border-sky-200/80 dark:border-sky-800/60 shadow-sm shadow-sky-500/10 hover:shadow-lg hover:shadow-sky-500/20 hover:border-sky-400',
+  'bg-gradient-to-br from-violet-50/85 via-white to-purple-50/45 dark:from-violet-950/35 dark:via-slate-900 dark:to-purple-950/20 border-violet-200/80 dark:border-violet-800/60 shadow-sm shadow-violet-500/10 hover:shadow-lg hover:shadow-violet-500/20 hover:border-violet-400',
+];
 
 export const DashboardView: React.FC = () => {
   const {
     currentTenant,
+    currentUser,
     branches,
     currentBranch,
+    categories,
     products,
     shifts,
     invoices,
     expenses,
     warehouseInvoices,
-    currentUser,
+    paymentMethods,
     isSuperAdmin,
     isBranchManager,
     canAccessShift,
@@ -46,7 +82,6 @@ export const DashboardView: React.FC = () => {
     can,
     formatMoney,
     setActiveTab,
-    switchBranch,
     isOnline,
     syncQueueItems,
     syncNow,
@@ -56,11 +91,12 @@ export const DashboardView: React.FC = () => {
     pushPermission,
     requestPushPermission,
     conflicts,
-    resolveConflict,
   } = usePos();
 
-  const [periodFilter, setPeriodFilter] = useState<'today' | 'week' | 'month'>('today');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'closed'>('all');
+  const [chartTimeframe, setChartTimeframe] = useState<ChartTimeframe>('daily');
+  const [topSalesTimeframe, setTopSalesTimeframe] = useState<ProductChartTimeframe>('daily');
+  const [topSalesMetric, setTopSalesMetric] = useState<ProductChartMetric>('revenue');
+  const [topSalesBranchId, setTopSalesBranchId] = useState<string>('all');
   const [selectedShiftForModal, setSelectedShiftForModal] = useState<Shift | null>(null);
   const [selectedBranchForModal, setSelectedBranchForModal] = useState<Branch | null>(null);
 
@@ -70,8 +106,7 @@ export const DashboardView: React.FC = () => {
     return branches.filter((b) => b.id === currentBranch.id);
   }, [branches, currentBranch.id, isSuperAdmin]);
 
-  // Complete user-level isolation:
-  // Super Admin -> all shifts/records; Branch Manager -> branch shifts/records; Regular User -> ONLY their own
+  // Complete user-level & branch-level isolation
   const scopedShifts = useMemo(() => shifts.filter(canAccessShift), [canAccessShift, shifts]);
   const scopedInvoices = useMemo(() => invoices.filter(canAccessRecord), [canAccessRecord, invoices]);
   const scopedExpenses = useMemo(() => expenses.filter(canAccessRecord), [canAccessRecord, expenses]);
@@ -79,20 +114,27 @@ export const DashboardView: React.FC = () => {
     () => warehouseInvoices.filter((w) => canAccessRecord({ userId: w.userId, branchId: w.branchId })),
     [canAccessRecord, warehouseInvoices]
   );
+  const scopedNotifications = useMemo(
+    () => notifications.filter((n) => isSuperAdmin || !n.branchId || n.branchId === 'all' || n.branchId === currentBranch.id),
+    [currentBranch.id, isSuperAdmin, notifications]
+  );
 
-  const openShifts = scopedShifts.filter((s) => s.status === 'open');
-  const unreadNotifs = notifications.filter((n) => !n.read).length;
+  const openShifts = useMemo(() => scopedShifts.filter((s) => s.status === 'open'), [scopedShifts]);
+  const unreadNotifs = scopedNotifications.filter((n) => !n.read).length;
+
+  const todayStartMs = useMemo(() => {
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    return startOfDay.getTime();
+  }, []);
 
   // Real-time Today metrics
   const todayInvoices = useMemo(() => {
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
-    const startMs = startOfDay.getTime();
     return scopedInvoices.filter((i) => {
-      const matchDate = new Date(i.createdAt).getTime() >= startMs;
+      const matchDate = new Date(i.createdAt).getTime() >= todayStartMs;
       return matchDate && i.status === 'completed';
     });
-  }, [scopedInvoices]);
+  }, [scopedInvoices, todayStartMs]);
 
   const todayGrossSales = useMemo(
     () => todayInvoices.filter((i) => i.type === 'sale').reduce((sum, i) => sum + i.netTotal, 0),
@@ -108,14 +150,15 @@ export const DashboardView: React.FC = () => {
   );
   const todayNetSales = todayGrossSales - todayReturns;
 
-  const todayExpenses = useMemo(() => {
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
-    const startMs = startOfDay.getTime();
-    return scopedExpenses
-      .filter((e) => new Date(e.createdAt).getTime() >= startMs)
-      .reduce((sum, e) => sum + e.amount, 0);
-  }, [scopedExpenses]);
+  const todayScopedExpenses = useMemo(
+    () => scopedExpenses.filter((e) => new Date(e.createdAt).getTime() >= todayStartMs),
+    [scopedExpenses, todayStartMs]
+  );
+
+  const todayExpenses = useMemo(
+    () => todayScopedExpenses.reduce((sum, e) => sum + e.amount, 0),
+    [todayScopedExpenses]
+  );
 
   // Real-time Warehouse metrics across scoped branches & movements
   const warehouseMetrics = useMemo(() => {
@@ -158,273 +201,437 @@ export const DashboardView: React.FC = () => {
     return openShifts.reduce((sum, s) => sum + s.expectedCash, 0);
   }, [openShifts]);
 
-  const filteredSummaryShifts = useMemo(() => {
-    const now = Date.now();
-    const maxAgeMs =
-      periodFilter === 'today'
-        ? 24 * 3600 * 1000
-        : periodFilter === 'week'
-        ? 7 * 24 * 3600 * 1000
-        : 30 * 24 * 3600 * 1000;
-    return scopedShifts.filter((s) => {
-      const age = now - new Date(s.openedAt).getTime();
-      const matchPeriod = age <= maxAgeMs;
-      const matchStatus = statusFilter === 'all' || s.status === statusFilter;
-      return matchPeriod && matchStatus;
-    });
-  }, [periodFilter, scopedShifts, statusFilter]);
-
-  const handleExportShifts = () => {
-    exportCsv(
-      `shifts-summary-${currentTenant.slug}.csv`,
-      ['المعرف', 'الفرع', 'الكاشير', 'الحالة', 'الرصيد الافتتاحي', 'المبيعات', 'المصروفات', 'الصافي المتوقع', 'عدد الفواتير'],
-      filteredSummaryShifts.map((s) => [
-        s.id,
-        branches.find((b) => b.id === s.branchId)?.name || s.branchId,
-        s.userName,
-        s.status === 'open' ? 'مفتوحة' : 'مغلقة',
-        s.openingCash,
-        s.totalSales,
-        s.totalExpenses,
-        s.expectedCash,
-        s.invoiceCount,
-      ])
+  // Payment method breakdown helper per shift (only methods with a balance)
+  const getShiftPaymentBreakdown = (shift: Shift) => {
+    const pmMap = new Map<string, { id: string; name: string; net: number; count: number }>();
+    for (const pm of paymentMethods.filter((m) => m.active)) {
+      pmMap.set(pm.id, { id: pm.id, name: pm.name, net: 0, count: 0 });
+    }
+    const shiftInvoices = scopedInvoices.filter(
+      (i) => i.shiftId === shift.id && i.branchId === shift.branchId && i.status === 'completed'
     );
+    for (const inv of shiftInvoices) {
+      for (const p of inv.payments) {
+        const entry = pmMap.get(p.paymentMethodId) || {
+          id: p.paymentMethodId,
+          name: p.methodName,
+          net: 0,
+          count: 0,
+        };
+        entry.net += inv.type === 'return' ? -p.amount : p.amount;
+        entry.count += 1;
+        pmMap.set(p.paymentMethodId, entry);
+      }
+    }
+    return Array.from(pmMap.values()).filter((pm) => Math.abs(pm.net) > 0.0001);
   };
 
+  // Aggregated payment method breakdown at branch level (only methods with a balance)
+  const getBranchPaymentBreakdown = (branchInvoices: typeof scopedInvoices) => {
+    const pmMap = new Map<string, { id: string; name: string; net: number; count: number }>();
+    for (const pm of paymentMethods.filter((m) => m.active)) {
+      pmMap.set(pm.id, { id: pm.id, name: pm.name, net: 0, count: 0 });
+    }
+    for (const inv of branchInvoices) {
+      for (const p of inv.payments) {
+        const entry = pmMap.get(p.paymentMethodId) || {
+          id: p.paymentMethodId,
+          name: p.methodName,
+          net: 0,
+          count: 0,
+        };
+        entry.net += inv.type === 'return' ? -p.amount : p.amount;
+        entry.count += 1;
+        pmMap.set(p.paymentMethodId, entry);
+      }
+    }
+    return Array.from(pmMap.values()).filter((pm) => Math.abs(pm.net) > 0.0001);
+  };
+
+  // Branch Sales Comparison Bar Chart Data (Daily / Weekly / Monthly / Yearly)
+  const branchComparisonChart = useMemo(() => {
+    const completed = scopedInvoices.filter((i) => i.status === 'completed');
+    const now = new Date();
+    const dec = currentTenant.settings.decimals;
+
+    interface TimeBucket {
+      label: string;
+      startMs: number;
+      endMs: number;
+    }
+
+    const buckets: TimeBucket[] = [];
+
+    if (chartTimeframe === 'daily') {
+      // Last 7 days
+      for (let d = 6; d >= 0; d -= 1) {
+        const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - d);
+        const startMs = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0, 0).getTime();
+        const endMs = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 23, 59, 59, 999).getTime();
+        const label = day.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit' });
+        buckets.push({ label, startMs, endMs });
+      }
+    } else if (chartTimeframe === 'weekly') {
+      // Last 4 weeks (7-day rolling windows ending today)
+      for (let w = 3; w >= 0; w -= 1) {
+        const endDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() - w * 7);
+        const startDay = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() - 6);
+        const startMs = new Date(startDay.getFullYear(), startDay.getMonth(), startDay.getDate(), 0, 0, 0, 0).getTime();
+        const endMs = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate(), 23, 59, 59, 999).getTime();
+        const sLbl = startDay.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit' });
+        const eLbl = endDay.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit' });
+        buckets.push({ label: `${sLbl} - ${eLbl}`, startMs, endMs });
+      }
+    } else if (chartTimeframe === 'monthly') {
+      // Last 6 months
+      for (let m = 5; m >= 0; m -= 1) {
+        const monthStart = new Date(now.getFullYear(), now.getMonth() - m, 1, 0, 0, 0, 0);
+        const monthEnd = new Date(monthStart.getFullYear(), monthStart.getMonth() + 1, 0, 23, 59, 59, 999);
+        const label = `${monthStart.getFullYear()}-${String(monthStart.getMonth() + 1).padStart(2, '0')}`;
+        buckets.push({ label, startMs: monthStart.getTime(), endMs: monthEnd.getTime() });
+      }
+    } else {
+      // Last 3 years
+      for (let y = 2; y >= 0; y -= 1) {
+        const year = now.getFullYear() - y;
+        const startMs = new Date(year, 0, 1, 0, 0, 0, 0).getTime();
+        const endMs = new Date(year, 11, 31, 23, 59, 59, 999).getTime();
+        buckets.push({ label: String(year), startMs, endMs });
+      }
+    }
+
+    const branchTotals = scopedBranches.map((branch, idx) => {
+      const palette = BRANCH_BAR_PALETTE[idx % BRANCH_BAR_PALETTE.length];
+      const data = buckets.map((bkt) => {
+        const sum = completed
+          .filter((inv) => {
+            if (inv.branchId !== branch.id) return false;
+            const ts = new Date(inv.createdAt).getTime();
+            return ts >= bkt.startMs && ts <= bkt.endMs;
+          })
+          .reduce((acc, inv) => acc + (inv.type === 'return' ? -inv.netTotal : inv.netTotal), 0);
+        return Number(sum.toFixed(dec));
+      });
+      const periodTotal = data.reduce((acc, v) => acc + v, 0);
+      return {
+        branch,
+        palette,
+        data,
+        periodTotal: Number(periodTotal.toFixed(dec)),
+      };
+    });
+
+    return {
+      labels: buckets.map((b) => b.label),
+      datasets: branchTotals.map((bt) => ({
+        label: bt.branch.name,
+        data: bt.data,
+        backgroundColor: bt.palette.bg,
+        borderColor: bt.palette.border,
+        borderWidth: 1.5,
+        borderRadius: 6,
+        maxBarThickness: 38,
+      })),
+      branchTotals,
+    };
+  }, [chartTimeframe, currentTenant.settings.decimals, scopedBranches, scopedInvoices]);
+
+  // Top Sold Products & Categories Chart Data (Timeframe + Metric + Branch filters)
+  const topProductsAndCategories = useMemo(() => {
+    const now = new Date();
+    const dec = currentTenant.settings.decimals;
+    let startMs = 0;
+    if (topSalesTimeframe === 'daily') {
+      startMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+    } else if (topSalesTimeframe === 'weekly') {
+      const startDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6, 0, 0, 0, 0);
+      startMs = startDay.getTime();
+    } else if (topSalesTimeframe === 'monthly') {
+      const startDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29, 0, 0, 0, 0);
+      startMs = startDay.getTime();
+    } else if (topSalesTimeframe === 'yearly') {
+      startMs = new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0).getTime();
+    }
+
+    const filtered = scopedInvoices.filter((inv) => {
+      if (inv.status !== 'completed') return false;
+      if (topSalesBranchId !== 'all' && inv.branchId !== topSalesBranchId) return false;
+      if (topSalesTimeframe !== 'all') {
+        const ts = new Date(inv.createdAt).getTime();
+        if (ts < startMs) return false;
+      }
+      return true;
+    });
+
+    const productLookup = new Map(products.map((p) => [p.id, p]));
+    const categoryLookup = new Map(categories.map((c) => [c.id, c]));
+
+    const prodMap = new Map<string, { id: string; name: string; qty: number; revenue: number }>();
+    const catMap = new Map<string, { id: string; name: string; qty: number; revenue: number }>();
+
+    for (const inv of filtered) {
+      const sign = inv.type === 'return' ? -1 : 1;
+      const discountFactor = inv.subtotal > 0 ? Math.max(0, (inv.subtotal - inv.discount) / inv.subtotal) : 1;
+      for (const item of inv.items) {
+        const signedQty = sign * item.qty;
+        const signedRev = sign * item.lineTotal * discountFactor;
+
+        const matchedProd = productLookup.get(item.productId);
+        const prodName = matchedProd?.name || item.productName;
+        const existingProd = prodMap.get(item.productId) || {
+          id: item.productId,
+          name: prodName,
+          qty: 0,
+          revenue: 0,
+        };
+        existingProd.qty += signedQty;
+        existingProd.revenue += signedRev;
+        prodMap.set(item.productId, existingProd);
+
+        const catId = matchedProd?.categoryId || 'uncategorized';
+        const matchedCat = categoryLookup.get(catId);
+        const catName = matchedCat?.name || 'غير مصنف';
+        const existingCat = catMap.get(catId) || {
+          id: catId,
+          name: catName,
+          qty: 0,
+          revenue: 0,
+        };
+        existingCat.qty += signedQty;
+        existingCat.revenue += signedRev;
+        catMap.set(catId, existingCat);
+      }
+    }
+
+    const sortByMetric = (a: { qty: number; revenue: number }, b: { qty: number; revenue: number }) =>
+      topSalesMetric === 'revenue' ? b.revenue - a.revenue : b.qty - a.qty;
+
+    const topProducts = Array.from(prodMap.values())
+      .filter((p) => p.revenue > 0 || p.qty > 0)
+      .map((p) => ({
+        ...p,
+        qty: Number(p.qty.toFixed(3)),
+        revenue: Number(p.revenue.toFixed(dec)),
+      }))
+      .sort(sortByMetric)
+      .slice(0, 8);
+
+    const topCategories = Array.from(catMap.values())
+      .filter((c) => c.revenue > 0 || c.qty > 0)
+      .map((c) => ({
+        ...c,
+        qty: Number(c.qty.toFixed(3)),
+        revenue: Number(c.revenue.toFixed(dec)),
+      }))
+      .sort(sortByMetric)
+      .slice(0, 8);
+
+    return {
+      topProducts,
+      topCategories,
+      invoiceCount: filtered.length,
+    };
+  }, [categories, currentTenant.settings.decimals, products, scopedInvoices, topSalesBranchId, topSalesMetric, topSalesTimeframe]);
+
+  const activeScopeSubscriptions = pushSubscriptions.filter(
+    (s) => isSuperAdmin || s.branchId === currentBranch.id
+  );
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">لوحة التحكم التشغيلية</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+          <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100">لوحة التحكم التشغيلية</h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             متابعة حية للورديات المفتوحة وأداء الفروع وحالة المزامنة دون اتصال
           </p>
         </div>
         {can('pos.sell') && (
           <button
             onClick={() => setActiveTab('pos')}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-teal-700 text-white text-sm font-semibold hover:bg-teal-800 transition-colors"
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 shadow-sm shadow-teal-600/20 transition-all"
           >
-            <ShoppingCart className="w-4 h-4" />
+            <ShoppingCart className="w-3.5 h-3.5" />
             <span>فتح شاشة البيع</span>
           </button>
         )}
       </div>
 
-      {/* Real-Time Financial & Operational Performance Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        {/* Net Sales Card - Emerald */}
-        <div className="bg-gradient-to-br from-emerald-50 to-white dark:from-emerald-950/30 dark:to-slate-900 border border-emerald-200 dark:border-emerald-800/60 rounded-xl p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-emerald-800 dark:text-emerald-300 font-semibold">
-            <span>مبيعات اليوم الصافية</span>
-            <div className="p-2 rounded-lg bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300">
-              <TrendingUp className="w-4 h-4" />
-            </div>
+      {/* Ultra-Compact KPI Cards with Soft Pastel Tints & Glow */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+        {/* Net Sales */}
+        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-emerald-50/90 via-white to-teal-50/40 dark:from-emerald-950/35 dark:via-slate-900 dark:to-teal-950/20 border-emerald-200/80 dark:border-emerald-800/60 shadow-sm shadow-emerald-500/10 hover:shadow-md hover:shadow-emerald-500/20 transition-all duration-200">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+            <span className="truncate">صافي اليوم</span>
+            <TrendingUp className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+          <div className="mt-1 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
             {formatMoney(todayNetSales)}
           </div>
-          <div className="mt-2 pt-2 border-t border-emerald-100 dark:border-emerald-900/40 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2">
-            <span>البيع: <strong className="text-slate-800 dark:text-slate-200 tabular-nums">{formatMoney(todayGrossSales)}</strong></span>
-            <span>الخصم: <strong className="text-amber-600 tabular-nums">{formatMoney(todayDiscounts)}</strong></span>
-            <span>المرتجع: <strong className="text-rose-600 tabular-nums">-{formatMoney(todayReturns)}</strong></span>
+          <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+            خصم {formatMoney(todayDiscounts)} · مرتجع -{formatMoney(todayReturns)}
           </div>
         </div>
 
-        {/* Open Shifts Card - Indigo */}
-        <div className="bg-gradient-to-br from-indigo-50 to-white dark:from-indigo-950/30 dark:to-slate-900 border border-indigo-200 dark:border-indigo-800/60 rounded-xl p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-indigo-800 dark:text-indigo-300 font-semibold">
-            <span>الورديات النشطة حالياً</span>
-            <div className="p-2 rounded-lg bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300">
-              <Clock className="w-4 h-4" />
-            </div>
+        {/* Active Open Shifts */}
+        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-indigo-50/90 via-white to-blue-50/40 dark:from-indigo-950/35 dark:via-slate-900 dark:to-blue-950/20 border-indigo-200/80 dark:border-indigo-800/60 shadow-sm shadow-indigo-500/10 hover:shadow-md hover:shadow-indigo-500/20 transition-all duration-200">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-800 dark:text-indigo-300">
+            <span className="truncate">الورديات النشطة</span>
+            <Clock className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-            {openShifts.length} وردية مفتوحة
+          <div className="mt-1 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+            {openShifts.length} وردية
           </div>
-          <div className="mt-2 pt-2 border-t border-indigo-100 dark:border-indigo-900/40 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between">
-            <span>
-              نطاق العرض:{' '}
-              <strong className="text-slate-800 dark:text-slate-200">
-                {isSuperAdmin ? 'كل الفروع (سوبر أدمن)' : isBranchManager ? 'فرعك (المدير)' : 'وردياتك الخاصة فقط'}
-              </strong>
-            </span>
-            <span className="text-indigo-700 dark:text-indigo-400 font-semibold">مباشر الآن</span>
+          <div className="mt-0.5 text-[10px] text-indigo-700/80 dark:text-indigo-300 truncate">
+            {isSuperAdmin ? 'كل الفروع' : isBranchManager ? 'فرعك' : 'وردياتك فقط'}
           </div>
         </div>
 
-        {/* Expenses Card - Rose */}
-        <div className="bg-gradient-to-br from-rose-50 to-white dark:from-rose-950/30 dark:to-slate-900 border border-rose-200 dark:border-rose-800/60 rounded-xl p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-rose-800 dark:text-rose-300 font-semibold">
-            <span>مصروفات اليوم</span>
-            <div className="p-2 rounded-lg bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300">
-              <Wallet className="w-4 h-4" />
-            </div>
+        {/* Today Expenses */}
+        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-rose-50/90 via-white to-pink-50/40 dark:from-rose-950/35 dark:via-slate-900 dark:to-pink-950/20 border-rose-200/80 dark:border-rose-800/60 shadow-sm shadow-rose-500/10 hover:shadow-md hover:shadow-rose-500/20 transition-all duration-200">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-rose-800 dark:text-rose-300">
+            <span className="truncate">مصروفات اليوم</span>
+            <Wallet className="w-3.5 h-3.5 text-rose-600 shrink-0" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-rose-700 dark:text-rose-400 tabular-nums">
+          <div className="mt-1 text-sm font-bold text-rose-700 dark:text-rose-400 tabular-nums truncate">
             {formatMoney(todayExpenses)}
           </div>
-          <div className="mt-2 pt-2 border-t border-rose-100 dark:border-rose-900/40 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between">
-            <span>فواتير اليوم: <strong className="tabular-nums">{todayInvoices.length}</strong></span>
-            <span>نسبة المصروف: <strong className="tabular-nums">{todayGrossSales > 0 ? ((todayExpenses / todayGrossSales) * 100).toFixed(1) : 0}%</strong></span>
+          <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+            {todayInvoices.length} فاتورة · {todayGrossSales > 0 ? ((todayExpenses / todayGrossSales) * 100).toFixed(1) : 0}%
           </div>
         </div>
 
-        {/* Drawer Expected Cash Card - Teal */}
-        <div className="bg-gradient-to-br from-teal-50 to-white dark:from-teal-950/30 dark:to-slate-900 border border-teal-200 dark:border-teal-800/60 rounded-xl p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-teal-800 dark:text-teal-300 font-semibold">
-            <span>النقدية المتوقعة بالصناديق</span>
-            <div className="p-2 rounded-lg bg-teal-100 dark:bg-teal-900/50 text-teal-700 dark:text-teal-300">
-              <DollarSign className="w-4 h-4" />
-            </div>
+        {/* Drawer Cash */}
+        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-teal-50/90 via-white to-cyan-50/40 dark:from-teal-950/35 dark:via-slate-900 dark:to-cyan-950/20 border-teal-200/80 dark:border-teal-800/60 shadow-sm shadow-teal-500/10 hover:shadow-md hover:shadow-teal-500/20 transition-all duration-200">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-teal-800 dark:text-teal-300">
+            <span className="truncate">نقدية الصناديق</span>
+            <DollarSign className="w-3.5 h-3.5 text-teal-600 shrink-0" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-teal-700 dark:text-teal-400 tabular-nums">
+          <div className="mt-1 text-sm font-bold text-teal-700 dark:text-teal-300 tabular-nums truncate">
             {formatMoney(totalDrawerExpected)}
           </div>
-          <div className="mt-2 pt-2 border-t border-teal-100 dark:border-teal-900/40 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between">
-            <span>حالة المزامنة: {isOnline ? 'متصل' : 'أوفلاين'}</span>
-            <span className="tabular-nums">معلّق: {syncQueueItems.length}</span>
+          <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+            البيع: {formatMoney(todayGrossSales)}
+          </div>
+        </div>
+
+        {/* Warehouse Stock Value */}
+        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-amber-50/85 via-white to-yellow-50/40 dark:from-amber-950/30 dark:via-slate-900 dark:to-yellow-950/20 border-amber-200/80 dark:border-amber-800/60 shadow-sm shadow-amber-500/10 hover:shadow-md hover:shadow-amber-500/20 transition-all duration-200">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+            <span className="truncate">قيمة المخزون</span>
+            <Warehouse className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+          </div>
+          <div className="mt-1 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
+            {formatMoney(warehouseMetrics.stockCostValue)}
+          </div>
+          <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400 tabular-nums flex items-center justify-between gap-1">
+            <span>{warehouseMetrics.totalUnits} وحدة</span>
+            <span className="text-amber-700 dark:text-amber-400 font-semibold">نواقص: {warehouseMetrics.lowStockCount}</span>
+          </div>
+        </div>
+
+        {/* Sync & Connection Status */}
+        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-sky-50/85 via-white to-cyan-50/40 dark:from-sky-950/35 dark:via-slate-900 dark:to-cyan-950/20 border-sky-200/80 dark:border-sky-800/60 shadow-sm shadow-sky-500/10 hover:shadow-md hover:shadow-sky-500/20 transition-all duration-200">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-sky-800 dark:text-sky-300">
+            <span className="truncate">{isOnline ? 'متصل' : 'أوفلاين'}</span>
+            {isOnline ? <Wifi className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />}
+          </div>
+          <div className="mt-1 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums flex items-center justify-between">
+            <span>معلّق: {syncQueueItems.length}</span>
+            {syncQueueItems.length > 0 && (
+              <button
+                onClick={syncNow}
+                disabled={isSyncing}
+                className="text-[10px] font-semibold text-teal-700 dark:text-teal-300 hover:underline flex items-center gap-0.5"
+              >
+                <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
+                <span>مزامنة</span>
+              </button>
+            )}
+          </div>
+          <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400 flex items-center justify-between truncate">
+            <span>تنبيهات: {unreadNotifs}</span>
+            <span>تعارض: {conflicts.filter((c) => !c.resolved).length}</span>
           </div>
         </div>
       </div>
 
-      {/* Real-Time Independent Warehouse & Financial Impact Summary */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>قيمة المخزون الحالي (بالتكلفة)</span>
-            <Warehouse className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-          </div>
-          <div className="mt-2 text-lg font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-            {formatMoney(warehouseMetrics.stockCostValue)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 tabular-nums flex items-center justify-between">
-            <span>الوحدات: {warehouseMetrics.totalUnits}</span>
-            <span className="text-amber-600 font-semibold">تنبيهات: {warehouseMetrics.lowStockCount}</span>
-          </div>
-        </div>
-
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">أرصدة فواتير أول المدة</div>
-          <div className="mt-2 text-lg font-bold text-teal-700 dark:text-teal-400 tabular-nums">
+      {/* Second Ultra-Compact Operational Strip: Warehouse Impacts & Push/Notifications */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+        <div className="rounded-lg px-2.5 py-2 border bg-gradient-to-r from-teal-50/75 to-white dark:from-teal-950/30 dark:to-slate-900 border-teal-200/70 dark:border-teal-800/50 shadow-sm shadow-teal-500/5 hover:shadow-md hover:shadow-teal-500/15 transition-all flex items-center justify-between gap-2">
+          <span className="text-[11px] text-slate-600 dark:text-slate-300 truncate">أول المدة</span>
+          <strong className="text-xs font-bold text-teal-700 dark:text-teal-300 tabular-nums shrink-0">
             {formatMoney(warehouseMetrics.openingValue)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">الأرصدة الافتتاحية المعتمدة بالمخزن</div>
+          </strong>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">صافي تسويات الجرد</div>
-          <div
-            className={`mt-2 text-lg font-bold tabular-nums ${
-              warehouseMetrics.adjustmentNet < 0 ? 'text-rose-600' : 'text-sky-700 dark:text-sky-400'
+        <div className="rounded-lg px-2.5 py-2 border bg-gradient-to-r from-sky-50/75 to-white dark:from-sky-950/30 dark:to-slate-900 border-sky-200/70 dark:border-sky-800/50 shadow-sm shadow-sky-500/5 hover:shadow-md hover:shadow-sky-500/15 transition-all flex items-center justify-between gap-2">
+          <span className="text-[11px] text-slate-600 dark:text-slate-300 truncate">تسويات الجرد</span>
+          <strong
+            className={`text-xs font-bold tabular-nums shrink-0 ${
+              warehouseMetrics.adjustmentNet < 0 ? 'text-rose-600' : 'text-sky-700 dark:text-sky-300'
             }`}
           >
             {formatMoney(warehouseMetrics.adjustmentNet)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">فروقات الجرد الفعلي (+/-)</div>
+          </strong>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">إجمالي خسائر التوالف</div>
-          <div className="mt-2 text-lg font-bold text-rose-600 tabular-nums">
-            {formatMoney(warehouseMetrics.wasteLoss)}
-          </div>
-          <div className="mt-1 flex items-center justify-between text-xs text-slate-500">
-            <span>مخصومة من المخزون</span>
+        <div className="rounded-lg px-2.5 py-2 border bg-gradient-to-r from-rose-50/75 to-white dark:from-rose-950/30 dark:to-slate-900 border-rose-200/70 dark:border-rose-800/50 shadow-sm shadow-rose-500/5 hover:shadow-md hover:shadow-rose-500/15 transition-all flex items-center justify-between gap-2">
+          <span className="text-[11px] text-slate-600 dark:text-slate-300 truncate">خسائر التوالف</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <strong className="text-xs font-bold text-rose-600 tabular-nums">
+              {formatMoney(warehouseMetrics.wasteLoss)}
+            </strong>
             {can('warehouse.view') && (
               <button
                 type="button"
                 onClick={() => setActiveTab('warehouse_report')}
-                className="text-teal-700 dark:text-teal-400 font-semibold hover:underline"
+                className="text-[10px] text-teal-700 dark:text-teal-400 font-semibold hover:underline"
               >
-                تقرير المخازن
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* System Status & Sync / Push Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>حالة الاتصال والخادم</span>
-            {isOnline ? <Wifi className="w-4 h-4 text-emerald-600" /> : <WifiOff className="w-4 h-4 text-amber-600" />}
-          </div>
-          <div className="mt-2 text-lg font-bold text-slate-900 dark:text-slate-100">
-            {isOnline ? 'متصل بالخادم' : 'وضع العمل دون اتصال'}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {isOnline ? 'المزامنة الفورية مفعّلة' : 'يتم الحفظ محلياً في IndexedDB'}
-          </div>
-        </div>
-
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>طابور المزامنة المعلّق</span>
-            <RefreshCw className={`w-4 h-4 text-slate-400 ${isSyncing ? 'animate-spin' : ''}`} />
-          </div>
-          <div className="mt-2 text-lg font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-            {syncQueueItems.length} عملية معلّقة
-          </div>
-          <div className="mt-1 flex items-center justify-between">
-            <span className="text-xs text-slate-500 dark:text-slate-400">
-              {conflicts.filter((c) => !c.resolved).length > 0
-                ? `${conflicts.filter((c) => !c.resolved).length} تعارض يتطلب المراجعة`
-                : 'لا توجد تعارضات'}
-            </span>
-            {syncQueueItems.length > 0 && (
-              <button onClick={syncNow} className="text-xs font-semibold text-teal-700 dark:text-teal-400 hover:underline">
-                مزامنة الآن
+                تقرير
               </button>
             )}
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>الإشعارات غير المقروءة</span>
-            <Bell className="w-4 h-4 text-slate-400" />
-          </div>
-          <div className="mt-2 text-lg font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-            {unreadNotifs} تنبيه نشط
-          </div>
-          <div className="mt-1">
+        <button
+          type="button"
+          onClick={() => setActiveTab('notifications')}
+          className="rounded-lg px-2.5 py-2 border bg-gradient-to-r from-purple-50/75 to-white dark:from-purple-950/30 dark:to-slate-900 border-purple-200/70 dark:border-purple-800/50 shadow-sm shadow-purple-500/5 hover:shadow-md hover:shadow-purple-500/15 transition-all flex items-center justify-between gap-2 text-right"
+        >
+          <span className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1 truncate">
+            <Bell className="w-3 h-3 text-purple-600 shrink-0" />
+            <span>الإشعارات</span>
+          </span>
+          <strong className="text-xs font-bold text-purple-700 dark:text-purple-300 tabular-nums shrink-0">
+            {unreadNotifs} نشط
+          </strong>
+        </button>
+
+        <div className="col-span-2 sm:col-span-1 rounded-lg px-2.5 py-2 border bg-gradient-to-r from-emerald-50/75 to-white dark:from-emerald-950/30 dark:to-slate-900 border-emerald-200/70 dark:border-emerald-800/50 shadow-sm shadow-emerald-500/5 hover:shadow-md hover:shadow-emerald-500/15 transition-all flex items-center justify-between gap-2">
+          <span className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1 truncate">
+            <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+            <span>Push ({activeScopeSubscriptions.length})</span>
+          </span>
+          {pushPermission !== 'granted' ? (
             <button
-              onClick={() => setActiveTab('notifications')}
-              className="text-xs font-semibold text-teal-700 dark:text-teal-400 hover:underline"
+              onClick={requestPushPermission}
+              className="text-[10px] font-semibold text-teal-700 dark:text-teal-400 hover:underline shrink-0"
             >
-              عرض مركز الإشعارات
+              تفعيل
             </button>
-          </div>
-        </div>
-
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>اشتراكات Push (VAPID)</span>
-            <CheckCircle2 className="w-4 h-4 text-teal-600" />
-          </div>
-          <div className="mt-2 text-lg font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-            {pushSubscriptions.length} جهاز مشترك
-          </div>
-          <div className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>إذن المتصفح: {pushPermission === 'granted' ? 'مفعّل' : 'غير مفعّل'}</span>
-            {pushPermission !== 'granted' && (
-              <button onClick={requestPushPermission} className="font-semibold text-teal-700 dark:text-teal-400 hover:underline">
-                تفعيل
-              </button>
-            )}
-          </div>
+          ) : (
+            <strong className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 shrink-0">مفعّل</strong>
+          )}
         </div>
       </div>
 
-      {/* Live Open Shift Cards */}
-      <section className="space-y-3">
+      {/* Live Open Shift Cards (More Compact + Payment Method Details + Soft Glow) */}
+      <section className="space-y-2.5">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">الورديات المفتوحة الآن</h2>
-            <span className="text-xs text-slate-500 dark:text-slate-400">(اضغط على أي وردية لعرض تفاصيلها بالكامل)</span>
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">الورديات المفتوحة الآن</h2>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">(اضغط لعرض التفاصيل)</span>
           </div>
           <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             {openShifts.length} وردية نشطة
@@ -432,90 +639,119 @@ export const DashboardView: React.FC = () => {
         </div>
 
         {openShifts.length === 0 ? (
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-center">
-            <p className="text-sm text-slate-600 dark:text-slate-400">لا توجد ورديات مفتوحة حالياً ضمن نطاق صلاحيتك.</p>
-            {can('shift.open') && (
+          <div className="bg-gradient-to-br from-slate-50/80 to-white dark:from-slate-900 dark:to-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-5 text-center shadow-sm">
+            <p className="text-xs text-slate-600 dark:text-slate-400">لا توجد ورديات مفتوحة حالياً ضمن نطاق صلاحيتك.</p>
+            {!isSuperAdmin && can('shift.open') && (
               <button
                 onClick={() => setActiveTab('pos')}
-                className="mt-3 px-4 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800"
+                className="mt-2.5 px-3.5 py-1.5 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800"
               >
                 فتح وردية من شاشة البيع
               </button>
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {openShifts.map((shift) => {
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {openShifts.map((shift, idx) => {
               const branch = branches.find((b) => b.id === shift.branchId);
+              const pmBreakdown = getShiftPaymentBreakdown(shift);
+              const cardTheme = SHIFT_CARD_GLOWS[idx % SHIFT_CARD_GLOWS.length];
               return (
                 <div
                   key={shift.id}
                   onClick={() => setSelectedShiftForModal(shift)}
-                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-teal-500 dark:hover:border-teal-500 rounded-xl p-5 flex flex-col justify-between gap-4 cursor-pointer transition-all hover:shadow-md group"
+                  className={`border rounded-xl p-3.5 flex flex-col justify-between gap-2.5 cursor-pointer transition-all duration-300 hover:-translate-y-0.5 group ${cardTheme}`}
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h3 className="font-bold text-slate-900 dark:text-slate-100 group-hover:text-teal-700 dark:group-hover:text-teal-400 transition-colors">
+                      <div className="min-w-0">
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 group-hover:text-teal-700 dark:group-hover:text-teal-400 transition-colors truncate">
                           {branch?.name || shift.branchId}
                         </h3>
-                        <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5">
-                          <span>الكاشير: {shift.userName}</span>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5 truncate">
+                          <span className="font-medium text-slate-700 dark:text-slate-300">{shift.userName}</span>
                           <span aria-hidden="true">·</span>
-                          <span className="tabular-nums">
-                            بدأت {formatTimeEn(shift.openedAt)}
-                          </span>
+                          <span className="tabular-nums">{formatTimeEn(shift.openedAt)}</span>
                         </div>
                       </div>
-                      <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5" />
+                      <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1 shrink-0 bg-emerald-100/70 dark:bg-emerald-950/50 px-2 py-0.5 rounded-md">
+                        <Clock className="w-3 h-3" />
                         مفتوحة
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-3 gap-2 mt-4 pt-4 border-t border-slate-100 dark:border-slate-800">
+                    <div className="grid grid-cols-3 gap-2 mt-2.5 pt-2.5 border-t border-slate-200/60 dark:border-slate-800/80">
                       <div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">الصندوق المتوقع</div>
-                        <div className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">الصندوق المتوقع</div>
+                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
                           {formatMoney(shift.expectedCash)}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">مبيعات الوردية</div>
-                        <div className="text-sm font-bold text-teal-700 dark:text-teal-400 tabular-nums mt-0.5">
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">مبيعات الوردية</div>
+                        <div className="text-xs font-bold text-teal-700 dark:text-teal-400 tabular-nums mt-0.5">
                           {formatMoney(shift.totalSales)}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">عدد الفواتير</div>
-                        <div className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
-                          {shift.invoiceCount}
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">الفواتير / المصروف</div>
+                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
+                          {shift.invoiceCount} <span className="text-rose-600 text-[10px]">({formatMoney(shift.totalExpenses)})</span>
                         </div>
                       </div>
                     </div>
+
+                    {/* Open Shift Payment Methods Breakdown (non-zero balances only) */}
+                    <div className="mt-2.5 pt-2 border-t border-slate-200/60 dark:border-slate-800/80">
+                      <div className="flex items-center gap-1 text-[10px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                        <CreditCard className="w-3 h-3 text-teal-600" />
+                        <span>تفاصيل طرق الدفع للوردية</span>
+                      </div>
+                      {pmBreakdown.length === 0 ? (
+                        <div className="text-[10px] text-slate-400 py-1">
+                          لا توجد أرصدة لطرق الدفع بعد.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                          {pmBreakdown.map((pm) => (
+                            <div
+                              key={pm.id}
+                              className="px-2 py-1 rounded-md bg-white/80 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800 text-[10px]"
+                            >
+                              <div className="text-slate-500 dark:text-slate-400 truncate flex items-center justify-between gap-1">
+                                <span className="truncate">{pm.name}</span>
+                                <span className="tabular-nums text-[9px] text-slate-400">({pm.count})</span>
+                              </div>
+                              <div className="font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5 truncate">
+                                {formatMoney(pm.net)}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center gap-2 pt-2 border-t border-slate-200/60 dark:border-slate-800/80">
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         setSelectedShiftForModal(shift);
                       }}
-                      className="flex-1 py-1.5 px-3 rounded-lg bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 text-xs font-semibold hover:bg-teal-100 flex items-center justify-center gap-1.5"
+                      className="flex-1 py-1.5 px-2.5 rounded-lg bg-teal-600/10 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300 text-[11px] font-semibold hover:bg-teal-600/20 flex items-center justify-center gap-1 transition-colors"
                     >
                       <Eye className="w-3.5 h-3.5" />
                       <span>عرض تفاصيل الوردية</span>
                     </button>
-                    {can('pos.sell') && (
+                    {!isSuperAdmin && can('pos.sell') && (
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (isSuperAdmin) switchBranch(shift.branchId);
                           setActiveTab('pos');
                         }}
-                        className="py-1.5 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 flex items-center gap-1"
+                        className="py-1.5 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white/80 dark:bg-slate-950/50 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 flex items-center gap-1 transition-colors"
                       >
                         <span>شاشة البيع</span>
                         <ArrowLeft className="w-3 h-3" />
@@ -529,7 +765,7 @@ export const DashboardView: React.FC = () => {
         )}
       </section>
 
-      {/* Branch Detail Cards */}
+      {/* Branch Detail Cards (Preserved Full Size + Soft Pastel Glow) */}
       <section className="space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -544,17 +780,16 @@ export const DashboardView: React.FC = () => {
           )}
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {scopedBranches.map((branch) => {
-            const branchInvoices = scopedInvoices.filter((i) => i.branchId === branch.id && i.status === 'completed');
+          {scopedBranches.map((branch, idx) => {
+            const branchInvoices = todayInvoices.filter((i) => i.branchId === branch.id);
             const branchSales = branchInvoices.reduce(
               (acc, i) => acc + (i.type === 'return' ? -i.netTotal : i.netTotal),
               0
             );
-            const branchExpenses = scopedExpenses
+            const branchExpenses = todayScopedExpenses
               .filter((e) => e.branchId === branch.id)
               .reduce((acc, e) => acc + e.amount, 0);
             const branchOpenShifts = scopedShifts.filter((s) => s.branchId === branch.id && s.status === 'open');
-            const branchClosedShifts = scopedShifts.filter((s) => s.branchId === branch.id && s.status === 'closed');
             const expectedNetCash = branchOpenShifts.reduce((acc, s) => acc + s.expectedCash, 0);
             const branchWarehouseValue = products.reduce(
               (acc, p) =>
@@ -564,16 +799,18 @@ export const DashboardView: React.FC = () => {
               0
             );
             const hasOpen = branchOpenShifts.length > 0;
+            const branchTheme = BRANCH_CARD_GLOWS[idx % BRANCH_CARD_GLOWS.length];
+            const branchPmBreakdown = getBranchPaymentBreakdown(branchInvoices);
 
             return (
               <div
                 key={branch.id}
                 onClick={() => setSelectedBranchForModal(branch)}
-                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-teal-500 dark:hover:border-teal-500 rounded-xl p-5 cursor-pointer transition-all hover:shadow-md group"
+                className={`border rounded-xl p-5 cursor-pointer transition-all duration-300 hover:-translate-y-0.5 group ${branchTheme}`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <div className="p-2 rounded-lg bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300">
+                    <div className="p-2 rounded-lg bg-white/80 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 border border-teal-200/60 dark:border-teal-800/50 shadow-sm">
                       <Store className="w-4 h-4" />
                     </div>
                     <div>
@@ -586,8 +823,10 @@ export const DashboardView: React.FC = () => {
                     </div>
                   </div>
                   <span
-                    className={`text-xs font-semibold flex items-center gap-1 ${
-                      hasOpen ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
+                    className={`text-xs font-semibold flex items-center gap-1 px-2 py-0.5 rounded-md ${
+                      hasOpen
+                        ? 'text-emerald-700 bg-emerald-100/70 dark:bg-emerald-950/50 dark:text-emerald-400'
+                        : 'text-slate-500 bg-slate-100/80 dark:bg-slate-800 dark:text-slate-400'
                     }`}
                   >
                     <span className={`w-2 h-2 rounded-full ${hasOpen ? 'bg-emerald-600' : 'bg-slate-400'}`} />
@@ -595,7 +834,7 @@ export const DashboardView: React.FC = () => {
                   </span>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3 mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 text-xs">
+                <div className="grid grid-cols-2 gap-3 mt-4 pt-4 border-t border-slate-200/60 dark:border-slate-800/80 text-xs">
                   <div>
                     <div className="text-slate-500 dark:text-slate-400">مبيعات اليوم</div>
                     <div className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
@@ -622,28 +861,45 @@ export const DashboardView: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
+                {/* Aggregated Branch Payment Methods Breakdown (non-zero balances only) */}
+                <div className="mt-3 pt-3 border-t border-slate-200/60 dark:border-slate-800/80">
+                  <div className="flex items-center gap-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-2">
+                    <CreditCard className="w-3.5 h-3.5 text-teal-600" />
+                    <span>مجمع طرق الدفع بالفرع</span>
+                  </div>
+                  {branchPmBreakdown.length === 0 ? (
+                    <div className="text-[11px] text-slate-400 py-0.5">
+                      لا توجد أرصدة طرق دفع مسجلة.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                      {branchPmBreakdown.map((pm) => (
+                        <div
+                          key={pm.id}
+                          className="px-2 py-1.5 rounded-lg bg-white/80 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800 text-[11px]"
+                        >
+                          <div className="text-slate-500 dark:text-slate-400 truncate flex items-center justify-between gap-1">
+                            <span className="truncate">{pm.name}</span>
+                            <span className="tabular-nums text-[10px] text-slate-400">({pm.count})</span>
+                          </div>
+                          <div className="font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5 truncate">
+                            {formatMoney(pm.net)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-4 pt-3 border-t border-slate-200/60 dark:border-slate-800/80 flex items-center justify-between gap-2 text-xs">
                   <span className="text-slate-500 dark:text-slate-400 tabular-nums">
                     المخزن: <strong className="text-slate-800 dark:text-slate-200">{formatMoney(branchWarehouseValue)}</strong> · ورديات: <strong className="text-teal-700 dark:text-teal-400 font-bold">{branchOpenShifts.length}</strong>
                   </span>
                   <div className="flex items-center gap-2">
                     <span className="text-teal-700 dark:text-teal-400 font-semibold flex items-center gap-1 group-hover:underline">
                       <Eye className="w-3.5 h-3.5" />
-                      <span>عرض المبيعات</span>
+                      <span>عرض التفاصيل</span>
                     </span>
-                    {isSuperAdmin && can('pos.sell') && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          switchBranch(branch.id);
-                          setActiveTab('pos');
-                        }}
-                        className="px-2 py-1 rounded-md bg-teal-700 text-white text-[11px] font-semibold hover:bg-teal-800"
-                      >
-                        فتح POS
-                      </button>
-                    )}
                   </div>
                 </div>
               </div>
@@ -652,82 +908,378 @@ export const DashboardView: React.FC = () => {
         </div>
       </section>
 
-      {/* Shifts Summary Table */}
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">ملخص الورديات</h2>
+      {/* Branch Sales Comparison Bar Chart (Daily / Weekly / Monthly / Yearly) */}
+      <section className="bg-gradient-to-br from-slate-50/70 via-white to-teal-50/30 dark:from-slate-900 dark:via-slate-900 dark:to-teal-950/15 border border-slate-200/90 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-sm shadow-teal-500/5 hover:shadow-md hover:shadow-teal-500/15 transition-all">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div className="flex items-center gap-2">
+            <div className="p-2 rounded-lg bg-teal-100/80 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300">
+              <BarChart3 className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                مقارنة مبيعات الفروع ({chartTimeframe === 'daily' ? 'يومي' : chartTimeframe === 'weekly' ? 'أسبوعي' : chartTimeframe === 'monthly' ? 'شهري' : 'سنوي'})
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                مقارنة صافي المبيعات بين الفروع بنمط الأعمدة خلال الفترات الزمنية
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs">
+            {(
+              [
+                { id: 'daily', label: 'يومي' },
+                { id: 'weekly', label: 'أسبوعي' },
+                { id: 'monthly', label: 'شهري' },
+                { id: 'yearly', label: 'سنوي' },
+              ] as const
+            ).map((tf) => (
+              <button
+                key={tf.id}
+                type="button"
+                onClick={() => setChartTimeframe(tf.id)}
+                className={`px-3 py-1.5 rounded-md font-semibold transition-all ${
+                  chartTimeframe === tf.id
+                    ? 'bg-teal-700 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {tf.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Branch Totals Strip for Selected Timeframe */}
+        <div className="flex flex-wrap items-center gap-2 mb-4">
+          {branchComparisonChart.branchTotals.map(({ branch, palette, periodTotal }) => (
+            <div
+              key={branch.id}
+              className={`px-2.5 py-1 rounded-lg border text-[11px] flex items-center gap-2 ${palette.chip}`}
+            >
+              <span className="font-semibold">{branch.name}:</span>
+              <strong className="tabular-nums">{formatMoney(periodTotal)}</strong>
+            </div>
+          ))}
+        </div>
+
+        <div className="h-72 w-full">
+          <Bar
+            data={{
+              labels: branchComparisonChart.labels,
+              datasets: branchComparisonChart.datasets,
+            }}
+            options={{
+              responsive: true,
+              maintainAspectRatio: false,
+              plugins: {
+                legend: {
+                  position: 'top',
+                  labels: {
+                    font: { family: 'Cairo, sans-serif', size: 12 },
+                    boxWidth: 14,
+                  },
+                },
+                tooltip: {
+                  callbacks: {
+                    label: (ctx) => `${ctx.dataset.label}: ${formatMoney(Number(ctx.parsed.y ?? 0))}`,
+                  },
+                },
+              },
+              scales: {
+                x: {
+                  grid: { display: false },
+                  ticks: {
+                    font: { family: 'IBM Plex Mono, Cairo, sans-serif', size: 11 },
+                  },
+                },
+                y: {
+                  beginAtZero: true,
+                  ticks: {
+                    font: { family: 'IBM Plex Mono, sans-serif', size: 11 },
+                    callback: (value) => Number(value).toLocaleString('en-US'),
+                  },
+                },
+              },
+            }}
+          />
+        </div>
+      </section>
+
+      {/* Top Sold Products & Categories Comparison Charts with Time Filters */}
+      <section className="bg-gradient-to-br from-slate-50/70 via-white to-indigo-50/30 dark:from-slate-900 dark:via-slate-900 dark:to-indigo-950/15 border border-slate-200/90 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-sm shadow-indigo-500/5 hover:shadow-md hover:shadow-indigo-500/15 transition-all space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <div className="p-2 rounded-lg bg-indigo-100/80 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300">
+              <TrendingUp className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                مقارنة أفضل المنتجات والفئات المباعة
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                تحليل أعلى المنتجات والفئات مبيعاً حسب الفترة الزمنية ({topProductsAndCategories.invoiceCount} فاتورة مكتملة)
+              </p>
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
+            {isSuperAdmin && scopedBranches.length > 1 && (
+              <select
+                value={topSalesBranchId}
+                onChange={(e) => setTopSalesBranchId(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              >
+                <option value="all">كل الفروع</option>
+                {scopedBranches.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs">
-              {(['today', 'week', 'month'] as const).map((p) => (
+              {(
+                [
+                  { id: 'revenue', label: 'بالقيمة' },
+                  { id: 'qty', label: 'بالكمية' },
+                ] as const
+              ).map((m) => (
                 <button
-                  key={p}
-                  onClick={() => setPeriodFilter(p)}
-                  className={`px-2.5 py-1 rounded font-medium transition-colors ${
-                    periodFilter === p
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400'
+                  key={m.id}
+                  type="button"
+                  onClick={() => setTopSalesMetric(m.id)}
+                  className={`px-2.5 py-1 rounded-md font-semibold transition-all ${
+                    topSalesMetric === m.id
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
                 >
-                  {p === 'today' ? 'اليوم' : p === 'week' ? 'الأسبوع' : 'الشهر'}
+                  {m.label}
                 </button>
               ))}
             </div>
 
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
-              className="text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5"
-            >
-              <option value="all">جميع الحالات</option>
-              <option value="open">المفتوحة فقط</option>
-              <option value="closed">المغلقة فقط</option>
-            </select>
-
-            <button
-              onClick={handleExportShifts}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>تصدير CSV</span>
-            </button>
+            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs">
+              {(
+                [
+                  { id: 'daily', label: 'اليوم' },
+                  { id: 'weekly', label: 'أسبوعي' },
+                  { id: 'monthly', label: 'شهري' },
+                  { id: 'yearly', label: 'سنوي' },
+                  { id: 'all', label: 'الكل' },
+                ] as const
+              ).map((tf) => (
+                <button
+                  key={tf.id}
+                  type="button"
+                  onClick={() => setTopSalesTimeframe(tf.id)}
+                  className={`px-2.5 py-1 rounded-md font-semibold transition-all ${
+                    topSalesTimeframe === tf.id
+                      ? 'bg-teal-700 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {tf.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs text-right">
-            <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
-              <tr>
-                <th className="py-3 px-4 font-semibold">الفرع</th>
-                <th className="py-3 px-4 font-semibold">الكاشير</th>
-                <th className="py-3 px-4 font-semibold">الحالة</th>
-                <th className="py-3 px-4 font-semibold">الافتتاحي</th>
-                <th className="py-3 px-4 font-semibold">المبيعات</th>
-                <th className="py-3 px-4 font-semibold">المصروفات</th>
-                <th className="py-3 px-4 font-semibold">المتوقع</th>
-                <th className="py-3 px-4 font-semibold">الفواتير</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {filteredSummaryShifts.map((s) => (
-                <tr key={s.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                  <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">
-                    {branches.find((b) => b.id === s.branchId)?.name || s.branchId}
-                  </td>
-                  <td className="py-3 px-4 text-slate-700 dark:text-slate-300">{s.userName}</td>
-                  <td className="py-3 px-4">
-                    <span className={s.status === 'open' ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-slate-500'}>
-                      {s.status === 'open' ? 'مفتوحة' : 'مغلقة'}
-                    </span>
-                  </td>
-                  <td className="py-3 px-4 tabular-nums">{formatMoney(s.openingCash)}</td>
-                  <td className="py-3 px-4 tabular-nums font-semibold text-teal-700 dark:text-teal-400">{formatMoney(s.totalSales)}</td>
-                  <td className="py-3 px-4 tabular-nums text-rose-700 dark:text-rose-400">{formatMoney(s.totalExpenses)}</td>
-                  <td className="py-3 px-4 tabular-nums font-bold">{formatMoney(s.expectedCash)}</td>
-                  <td className="py-3 px-4 tabular-nums">{s.invoiceCount}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          {/* Top Products Chart */}
+          <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-950/40 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
+                <Package className="w-4 h-4 text-teal-600" />
+                <span>أفضل المنتجات المباعة (Top {topProductsAndCategories.topProducts.length})</span>
+              </div>
+              <span className="text-[11px] text-slate-400">
+                {topSalesMetric === 'revenue' ? 'صافي القيمة' : 'الكمية المباعة'}
+              </span>
+            </div>
+
+            {topProductsAndCategories.topProducts.length === 0 ? (
+              <div className="h-60 flex items-center justify-center text-xs text-slate-400">
+                لا توجد مبيعات منتجات مسجلة خلال هذه الفترة الزمنية.
+              </div>
+            ) : (
+              <>
+                <div className="h-60 w-full">
+                  <Bar
+                    data={{
+                      labels: topProductsAndCategories.topProducts.map((p) => p.name),
+                      datasets: [
+                        {
+                          label: topSalesMetric === 'revenue' ? 'قيمة المبيعات' : 'الكمية المباعة',
+                          data: topProductsAndCategories.topProducts.map((p) =>
+                            topSalesMetric === 'revenue' ? p.revenue : p.qty
+                          ),
+                          backgroundColor: topProductsAndCategories.topProducts.map(
+                            (_, idx) => BRANCH_BAR_PALETTE[idx % BRANCH_BAR_PALETTE.length].bg
+                          ),
+                          borderColor: topProductsAndCategories.topProducts.map(
+                            (_, idx) => BRANCH_BAR_PALETTE[idx % BRANCH_BAR_PALETTE.length].border
+                          ),
+                          borderWidth: 1.5,
+                          borderRadius: 6,
+                          maxBarThickness: 28,
+                        },
+                      ],
+                    }}
+                    options={{
+                      indexAxis: 'y',
+                      responsive: true,
+                      maintainAspectRatio: false,
+                      plugins: {
+                        legend: { display: false },
+                        tooltip: {
+                          callbacks: {
+                            label: (ctx) => {
+                              const item = topProductsAndCategories.topProducts[ctx.dataIndex];
+                              if (!item) return '';
+                              return `القيمة: ${formatMoney(item.revenue)} | الكمية: ${item.qty.toLocaleString('en-US')}`;
+                            },
+                          },
+                        },
+                      },
+                      scales: {
+                        x: {
+                          beginAtZero: true,
+                          ticks: {
+                            font: { family: 'IBM Plex Mono, sans-serif', size: 11 },
+                            callback: (value) => Number(value).toLocaleString('en-US'),
+                          },
+                        },
+                        y: {
+                          grid: { display: false },
+                          ticks: {
+                            font: { family: 'Cairo, sans-serif', size: 11 },
+                          },
+                        },
+                      },
+                    }}
+                  />
+                </div>
+                <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+                  {topProductsAndCategories.topProducts.slice(0, 4).map((p, idx) => (
+                    <div
+                      key={p.id}
+                      className={`px-2 py-1 rounded-md border text-[10px] flex items-center gap-1.5 ${
+                        BRANCH_BAR_PALETTE[idx % BRANCH_BAR_PALETTE.length].chip
+                      }`}
+                    >
+                      <span className="font-bold">#{idx + 1}</span>
+                      <span className="truncate max-w-[110px] font-semibold">{p.name}</span>
+                      <span className="tabular-nums font-bold">
+                        {topSalesMetric === 'revenue'
+                          ? formatMoney(p.revenue)
+                          : `${p.qty.toLocaleString('en-US')}`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Top Categories Chart */}
+          <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-950/40 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
+                <Layers className="w-4 h-4 text-indigo-600" />
+                <span>أفضل الفئات المباعة (Top {topProductsAndCategories.topCategories.length})</span>
+              </div>
+              <span className="text-[11px] text-slate-400">
+                {topSalesMetric === 'revenue' ? 'صافي القيمة' : 'الكمية المباعة'}
+              </span>
+            </div>
+
+            {topProductsAndCategories.topCategories.length === 0 ? (
+              <div className="h-60 flex items-center justify-center text-xs text-slate-400">
+                لا توجد مبيعات فئات مسجلة خلال هذه الفترة الزمنية.
+              </div>
+            ) : (
+              <>
+                <div className="h-60 w-full">
+                  <Bar
+                    data={{
+                      labels: topProductsAndCategories.topCategories.map((c) => c.name),
+                      datasets: [
+                        {
+                          label: topSalesMetric === 'revenue' ? 'قيمة المبيعات' : 'الكمية المباعة',
+                          data: topProductsAndCategories.topCategories.map((c) =>
+                            topSalesMetric === 'revenue' ? c.revenue : c.qty
+                          ),
+                          backgroundColor: topProductsAndCategories.topCategories.map(
+                            (_, idx) => BRANCH_BAR_PALETTE[(idx + 1) % BRANCH_BAR_PALETTE.length].bg
+                          ),
+                          borderColor: topProductsAndCategories.topCategories.map(
+                            (_, idx) => BRANCH_BAR_PALETTE[(idx + 1) % BRANCH_BAR_PALETTE.length].border
+                          ),
+                          borderWidth: 1.5,
+                          borderRadius: 6,
+                          maxBarThickness: 28,
+                        },
+                      ],
+                    }}
+                    options={{
+                      indexAxis: 'y',
+                      responsive: true,
+                      maintainAspectRatio: false,
+                      plugins: {
+                        legend: { display: false },
+                        tooltip: {
+                          callbacks: {
+                            label: (ctx) => {
+                              const item = topProductsAndCategories.topCategories[ctx.dataIndex];
+                              if (!item) return '';
+                              return `القيمة: ${formatMoney(item.revenue)} | الكمية: ${item.qty.toLocaleString('en-US')}`;
+                            },
+                          },
+                        },
+                      },
+                      scales: {
+                        x: {
+                          beginAtZero: true,
+                          ticks: {
+                            font: { family: 'IBM Plex Mono, sans-serif', size: 11 },
+                            callback: (value) => Number(value).toLocaleString('en-US'),
+                          },
+                        },
+                        y: {
+                          grid: { display: false },
+                          ticks: {
+                            font: { family: 'Cairo, sans-serif', size: 11 },
+                          },
+                        },
+                      },
+                    }}
+                  />
+                </div>
+                <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+                  {topProductsAndCategories.topCategories.slice(0, 4).map((c, idx) => (
+                    <div
+                      key={c.id}
+                      className={`px-2 py-1 rounded-md border text-[10px] flex items-center gap-1.5 ${
+                        BRANCH_BAR_PALETTE[(idx + 1) % BRANCH_BAR_PALETTE.length].chip
+                      }`}
+                    >
+                      <span className="font-bold">#{idx + 1}</span>
+                      <span className="truncate max-w-[110px] font-semibold">{c.name}</span>
+                      <span className="tabular-nums font-bold">
+                        {topSalesMetric === 'revenue'
+                          ? formatMoney(c.revenue)
+                          : `${c.qty.toLocaleString('en-US')}`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </section>
 
@@ -797,13 +1349,44 @@ export const DashboardView: React.FC = () => {
                 </div>
               </div>
 
+              {/* Payment Breakdown in Modal (non-zero balances only) */}
+              <div>
+                <h4 className="font-bold text-slate-900 dark:text-slate-100 mb-2">تفصيل طرق الدفع</h4>
+                {getShiftPaymentBreakdown(selectedShiftForModal).length === 0 ? (
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 text-slate-400 text-center">
+                    لا توجد أرصدة لطرق الدفع في هذه الوردية بعد.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {getShiftPaymentBreakdown(selectedShiftForModal).map((pm) => (
+                      <div
+                        key={pm.id}
+                        className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex items-center justify-between"
+                      >
+                        <div>
+                          <div className="font-semibold text-slate-800 dark:text-slate-200">{pm.name}</div>
+                          <div className="text-[10px] text-slate-400 tabular-nums">{pm.count} عملية</div>
+                        </div>
+                        <strong className="text-sm font-bold text-teal-700 dark:text-teal-400 tabular-nums">
+                          {formatMoney(pm.net)}
+                        </strong>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               {/* Invoices in this Shift */}
               <div>
                 <h4 className="font-bold text-slate-900 dark:text-slate-100 mb-2 flex items-center justify-between">
-                  <span>فواتير الوردية ({scopedInvoices.filter((i) => i.shiftId === selectedShiftForModal.id).length})</span>
+                  <span>
+                    فواتير الوردية (
+                    {scopedInvoices.filter((i) => i.shiftId === selectedShiftForModal.id && i.branchId === selectedShiftForModal.branchId).length}
+                    )
+                  </span>
                   <span className="text-[11px] text-slate-400 font-normal">الفواتير المكتملة والمرتجع</span>
                 </h4>
-                {scopedInvoices.filter((i) => i.shiftId === selectedShiftForModal.id).length === 0 ? (
+                {scopedInvoices.filter((i) => i.shiftId === selectedShiftForModal.id && i.branchId === selectedShiftForModal.branchId).length === 0 ? (
                   <div className="p-4 text-center text-slate-400 bg-slate-50 dark:bg-slate-950 rounded-xl">
                     لا توجد فواتير مسجلة في هذه الوردية بعد.
                   </div>
@@ -820,10 +1403,15 @@ export const DashboardView: React.FC = () => {
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                         {scopedInvoices
-                          .filter((i) => i.shiftId === selectedShiftForModal.id)
+                          .filter((i) => i.shiftId === selectedShiftForModal.id && i.branchId === selectedShiftForModal.branchId)
                           .map((inv) => (
                             <tr key={inv.id}>
-                              <td className="py-2 px-3 font-semibold">{inv.invoiceNumber}</td>
+                              <td className="py-2 px-3 font-semibold font-mono-tabular">
+                                <div>{inv.invoiceNumber}</div>
+                                {inv.offlineInvoiceNumber && inv.offlineInvoiceNumber !== inv.invoiceNumber && (
+                                  <div className="text-[10px] text-amber-600">أوفلاين: {inv.offlineInvoiceNumber}</div>
+                                )}
+                              </td>
                               <td className="py-2 px-3">
                                 <span className={inv.type === 'return' ? 'text-rose-600 font-semibold' : 'text-emerald-700 font-semibold'}>
                                   {inv.type === 'return' ? 'مرتجع' : 'بيع'}
@@ -878,17 +1466,16 @@ export const DashboardView: React.FC = () => {
               >
                 إغلاق
               </button>
-              {can('pos.sell') && (
+              {!isSuperAdmin && can('pos.sell') && (
                 <button
                   onClick={() => {
-                    if (isSuperAdmin) switchBranch(selectedShiftForModal.branchId);
                     setSelectedShiftForModal(null);
                     setActiveTab('pos');
                   }}
                   className="px-4 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 flex items-center gap-1.5"
                 >
                   <ShoppingCart className="w-4 h-4" />
-                  <span>انتقال لشاشة البيع بالوردية</span>
+                  <span>متابعة البيع في ورديتي</span>
                 </button>
               )}
             </div>
@@ -898,12 +1485,12 @@ export const DashboardView: React.FC = () => {
 
       {/* Branch Detail Modal */}
       {selectedBranchForModal && (() => {
-        const branchInvoices = scopedInvoices.filter((i) => i.branchId === selectedBranchForModal.id && i.status === 'completed');
+        const branchInvoices = todayInvoices.filter((i) => i.branchId === selectedBranchForModal.id);
         const branchSales = branchInvoices.reduce(
           (acc, i) => acc + (i.type === 'return' ? -i.netTotal : i.netTotal),
           0
         );
-        const branchExpenses = scopedExpenses
+        const branchExpenses = todayScopedExpenses
           .filter((e) => e.branchId === selectedBranchForModal.id)
           .reduce((acc, e) => acc + e.amount, 0);
         const branchOpenShifts = scopedShifts.filter((s) => s.branchId === selectedBranchForModal.id && s.status === 'open');
@@ -1052,7 +1639,12 @@ export const DashboardView: React.FC = () => {
                         <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                           {branchInvoices.slice(0, 10).map((inv) => (
                             <tr key={inv.id}>
-                              <td className="py-2 px-3 font-semibold">{inv.invoiceNumber}</td>
+                              <td className="py-2 px-3 font-semibold font-mono-tabular">
+                                <div>{inv.invoiceNumber}</div>
+                                {inv.offlineInvoiceNumber && inv.offlineInvoiceNumber !== inv.invoiceNumber && (
+                                  <div className="text-[10px] text-amber-600">أوفلاين: {inv.offlineInvoiceNumber}</div>
+                                )}
+                              </td>
                               <td className="py-2 px-3 text-slate-500">{inv.userName}</td>
                               <td className="py-2 px-3">
                                 <span className={inv.type === 'return' ? 'text-rose-600 font-semibold' : 'text-emerald-700 font-semibold'}>
@@ -1075,26 +1667,13 @@ export const DashboardView: React.FC = () => {
               </div>
 
               {/* Footer */}
-              <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/40">
+              <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end bg-slate-50 dark:bg-slate-950/40">
                 <button
                   onClick={() => setSelectedBranchForModal(null)}
                   className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
                 >
                   إغلاق
                 </button>
-                {isSuperAdmin && can('pos.sell') && (
-                  <button
-                    onClick={() => {
-                      switchBranch(selectedBranchForModal.id);
-                      setSelectedBranchForModal(null);
-                      setActiveTab('pos');
-                    }}
-                    className="px-4 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 flex items-center gap-1.5"
-                  >
-                    <ShoppingCart className="w-4 h-4" />
-                    <span>فتح شاشة البيع لهذا الفرع</span>
-                  </button>
-                )}
               </div>
             </div>
           </div>

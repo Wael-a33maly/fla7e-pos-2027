@@ -1,7 +1,11 @@
 import { offlineDb } from '../db/dexieDb';
-import { ConflictRecord, SyncQueueItem } from '../types/pos';
+import { ConflictRecord, Invoice, Shift, SyncQueueItem } from '../types/pos';
 
 export async function enqueueOfflineOperation(item: Omit<SyncQueueItem, 'id' | 'attempts' | 'status'>) {
+  const existingCount = await offlineDb.syncQueue.where('uuid').equals(item.uuid).count();
+  if (existingCount > 0) {
+    return;
+  }
   await offlineDb.syncQueue.add({
     ...item,
     status: 'pending',
@@ -19,13 +23,23 @@ export async function getPendingSyncItems(tenantId: string): Promise<SyncQueueIt
 
 export async function processSyncQueue(tenantId: string): Promise<{
   syncedCount: number;
+  duplicateCount: number;
   failedCount: number;
   conflicts: ConflictRecord[];
+  syncedInvoices: Invoice[];
+  updatedShifts: Shift[];
   errorMessage?: string;
 }> {
   const pending = await getPendingSyncItems(tenantId);
   if (pending.length === 0) {
-    return { syncedCount: 0, failedCount: 0, conflicts: [] };
+    return {
+      syncedCount: 0,
+      duplicateCount: 0,
+      failedCount: 0,
+      conflicts: [],
+      syncedInvoices: [],
+      updatedShifts: [],
+    };
   }
 
   for (const item of pending) {
@@ -58,6 +72,7 @@ export async function processSyncQueue(tenantId: string): Promise<{
 
     const data = await res.json();
     let syncedCount = 0;
+    let duplicateCount = 0;
     const resultMap = new Map<string, { status: string; message: string }>();
     for (const r of data.results || []) {
       resultMap.set(r.uuid, r);
@@ -70,15 +85,22 @@ export async function processSyncQueue(tenantId: string): Promise<{
           await offlineDb.syncQueue.update(item.id, { status: 'conflict', lastError: outcome.message });
         } else {
           await offlineDb.syncQueue.update(item.id, { status: 'synced', lastError: undefined });
-          syncedCount += 1;
+          if (outcome?.status === 'duplicate') {
+            duplicateCount += 1;
+          } else {
+            syncedCount += 1;
+          }
         }
       }
     }
 
     return {
       syncedCount,
+      duplicateCount,
       failedCount: 0,
       conflicts: data.conflicts || [],
+      syncedInvoices: data.syncedInvoices || [],
+      updatedShifts: data.updatedShifts || [],
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'فشل الاتصال بالخادم';
@@ -89,8 +111,11 @@ export async function processSyncQueue(tenantId: string): Promise<{
     }
     return {
       syncedCount: 0,
+      duplicateCount: 0,
       failedCount: pending.length,
       conflicts: [],
+      syncedInvoices: [],
+      updatedShifts: [],
       errorMessage: 'تعذر إتمام المزامنة مع الخادم. يمكنك إعادة المحاولة فور استقرار الاتصال.',
     };
   }

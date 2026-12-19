@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   Edit3,
   Eye,
+  FileSpreadsheet,
   FolderTree,
   Package,
   Plus,
@@ -11,12 +12,19 @@ import {
   Search,
   Store,
   Trash2,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { exportCsv, usePos } from '../context/PosContext';
 import { Branch, Category, Customer, Product, ProductVariant, Unit } from '../types/pos';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
+import {
+  WAREHOUSE_TYPE_META,
+  resolveDefaultWarehouseForBranch,
+  roundQty,
+} from '../utils/warehouseHelpers';
 import { BarcodeSvg } from './BarcodeSvg';
 
 type CatalogSubTab = 'products' | 'categories' | 'units' | 'branches' | 'customers';
@@ -25,16 +33,20 @@ export const CatalogAdminView: React.FC = () => {
   const {
     currentTenant,
     branches,
+    warehouses,
     currentBranch,
     isSuperAdmin,
+    can,
     canAccessShift,
     categories,
     units,
     products,
     customers,
+    salesReps,
     shifts,
     formatMoney,
     upsertProduct,
+    importProductsBulk,
     deleteProduct,
     deleteVariantSafely,
     upsertCategory,
@@ -50,12 +62,17 @@ export const CatalogAdminView: React.FC = () => {
     setActiveSubTab,
   } = usePos();
 
+  const canCatalog = can('catalog.manage');
+  const canCustomers = can('customers.manage');
+
   const scopedBranches = useMemo(
     () => (isSuperAdmin ? branches : branches.filter((b) => b.id === currentBranch.id)),
     [branches, currentBranch.id, isSuperAdmin]
   );
 
-  const [subTab, setSubTab] = useState<CatalogSubTab>('products');
+  const [subTab, setSubTab] = useState<CatalogSubTab>(() =>
+    !canCatalog && canCustomers ? 'customers' : 'products'
+  );
 
   useEffect(() => {
     if (
@@ -65,9 +82,17 @@ export const CatalogAdminView: React.FC = () => {
       activeSubTab === 'branches' ||
       activeSubTab === 'customers'
     ) {
+      if (activeSubTab === 'customers' && !canCustomers && canCatalog) {
+        setSubTab('products');
+        return;
+      }
+      if (activeSubTab !== 'customers' && !canCatalog && canCustomers) {
+        setSubTab('customers');
+        return;
+      }
       setSubTab(activeSubTab);
     }
-  }, [activeSubTab]);
+  }, [activeSubTab, canCatalog, canCustomers]);
 
   const switchSubTab = (next: CatalogSubTab) => {
     setSubTab(next);
@@ -91,6 +116,33 @@ export const CatalogAdminView: React.FC = () => {
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [showProductModal, setShowProductModal] = useState(false);
   const [previewProductId, setPreviewProductId] = useState<string | null>(null);
+
+  // Excel import modal state
+  interface ParsedExcelRow {
+    rowIndex: number;
+    productName: string;
+    productNameEn: string;
+    categoryName: string;
+    variantName: string;
+    unitName: string;
+    barcode: string;
+    sku: string;
+    cost: number;
+    price: number;
+    stock: number;
+    lowStockThreshold: number;
+    isWeighted: boolean;
+    active: boolean;
+    actionLabel: 'منتج جديد' | 'إضافة تباين' | 'تحديث تباين';
+  }
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [importFileName, setImportFileName] = useState('');
+  const [importRows, setImportRows] = useState<ParsedExcelRow[]>([]);
+  const [importError, setImportError] = useState('');
+  const [importBranchIds, setImportBranchIds] = useState<string[]>(() =>
+    isSuperAdmin ? branches.map((b) => b.id) : [currentBranch.id]
+  );
+  const excelInputRef = useRef<HTMLInputElement | null>(null);
 
   const activePreviewProduct = useMemo(
     () => (previewProductId ? products.find((p) => p.id === previewProductId) || null : null),
@@ -119,6 +171,9 @@ export const CatalogAdminView: React.FC = () => {
   const [editingCustomerId, setEditingCustomerId] = useState<string | null>(null);
   const [custName, setCustName] = useState('');
   const [custPhone, setCustPhone] = useState('');
+  const [custAccountNumber, setCustAccountNumber] = useState('');
+  const [custAddress, setCustAddress] = useState('');
+  const [custSalesRepId, setCustSalesRepId] = useState('');
   const [custPoints, setCustPoints] = useState('0');
 
   // Products Metrics & Filtering
@@ -130,6 +185,7 @@ export const CatalogAdminView: React.FC = () => {
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
+        (p.nameEn || '').toLowerCase().includes(q) ||
         p.variants.some(
           (v) =>
             v.barcode.toLowerCase().includes(q) ||
@@ -227,7 +283,13 @@ export const CatalogAdminView: React.FC = () => {
   const filteredCustomers = useMemo(() => {
     const q = custSearch.trim().toLowerCase();
     const list = customers.filter(
-      (c) => !q || c.name.toLowerCase().includes(q) || c.phone.toLowerCase().includes(q)
+      (c) =>
+        !q ||
+        c.name.toLowerCase().includes(q) ||
+        c.phone.toLowerCase().includes(q) ||
+        (c.accountNumber || '').toLowerCase().includes(q) ||
+        (c.address || '').toLowerCase().includes(q) ||
+        (c.salesRepName || '').toLowerCase().includes(q)
     );
     return [...list].sort((a, b) => {
       switch (custSort) {
@@ -254,12 +316,31 @@ export const CatalogAdminView: React.FC = () => {
 
   const openNewProductModal = () => {
     const uniqueBarcode = `629${Math.floor(1000000000 + Math.random() * 8999999999)}`;
+    const defaultBranchIds = scopedBranches.map((b) => b.id);
+    const defaultWhIds = defaultBranchIds
+      .map((bId) => resolveDefaultWarehouseForBranch(warehouses, bId)?.id)
+      .filter((id): id is string => Boolean(id));
+    const initStockByWh: Record<string, number> = {};
+    warehouses.forEach((w) => {
+      if (defaultBranchIds.includes(w.branchId)) {
+        initStockByWh[w.id] = defaultWhIds.includes(w.id) ? 20 : 0;
+      }
+    });
+    const initStockByBranch = defaultBranchIds.reduce((acc, bId) => {
+      const sum = warehouses
+        .filter((w) => w.branchId === bId)
+        .reduce((s, w) => s + (initStockByWh[w.id] || 0), 0);
+      return { ...acc, [bId]: sum || 20 };
+    }, {} as Record<string, number>);
+
     setEditingProduct({
       id: `prd_${Date.now().toString(36)}`,
       tenantId: currentTenant.id,
       categoryId: categories[0]?.id || '',
       name: '',
-      branchIds: scopedBranches.map((b) => b.id),
+      nameEn: '',
+      branchIds: defaultBranchIds,
+      warehouseIds: defaultWhIds,
       active: true,
       variants: [
         {
@@ -270,7 +351,8 @@ export const CatalogAdminView: React.FC = () => {
           unitId: units[0]?.id || '',
           cost: 1.0,
           price: 1.5,
-          stockByBranch: scopedBranches.reduce((acc, b) => ({ ...acc, [b.id]: 20 }), {}),
+          stockByBranch: initStockByBranch,
+          stockByWarehouse: initStockByWh,
           lowStockThreshold: currentTenant.settings.lowStockDefaultThreshold,
         },
       ],
@@ -281,6 +363,24 @@ export const CatalogAdminView: React.FC = () => {
   const addVariantToEditing = () => {
     if (!editingProduct) return;
     const uniqueBarcode = `629${Math.floor(1000000000 + Math.random() * 8999999999)}`;
+    const activeWhIds =
+      editingProduct.warehouseIds && editingProduct.warehouseIds.length > 0
+        ? editingProduct.warehouseIds
+        : editingProduct.branchIds
+            .map((bId) => resolveDefaultWarehouseForBranch(warehouses, bId)?.id)
+            .filter((id): id is string => Boolean(id));
+    const initStockByWh: Record<string, number> = {};
+    warehouses.forEach((w) => {
+      if (editingProduct.branchIds.includes(w.branchId)) {
+        initStockByWh[w.id] = activeWhIds.includes(w.id) ? 10 : 0;
+      }
+    });
+    const initStockByBranch = editingProduct.branchIds.reduce((acc, bId) => {
+      const sum = warehouses
+        .filter((w) => w.branchId === bId)
+        .reduce((s, w) => s + (initStockByWh[w.id] || 0), 0);
+      return { ...acc, [bId]: sum };
+    }, {} as Record<string, number>);
     const newVar: ProductVariant = {
       id: `var_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       sku: `SKU-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -289,7 +389,8 @@ export const CatalogAdminView: React.FC = () => {
       unitId: units[0]?.id || '',
       cost: 1.0,
       price: 1.5,
-      stockByBranch: branches.reduce((acc, b) => ({ ...acc, [b.id]: 10 }), {}),
+      stockByBranch: initStockByBranch,
+      stockByWarehouse: initStockByWh,
       lowStockThreshold: currentTenant.settings.lowStockDefaultThreshold,
     };
     setEditingProduct({ ...editingProduct, variants: [...editingProduct.variants, newVar] });
@@ -331,6 +432,368 @@ export const CatalogAdminView: React.FC = () => {
     );
   };
 
+  const handleDownloadExcelTemplate = () => {
+    const sampleCat1 = categories[0]?.name || 'مشروبات وعصائر';
+    const sampleCat2 = categories[1]?.name || sampleCat1;
+    const sampleUnit1 = units[0]?.name || 'حبة';
+    const sampleUnit2 = units.find((u) => u.name.includes('كيلو'))?.name || sampleUnit1;
+
+    const templateRows = [
+      {
+        'اسم المنتج': 'عصير تفاح طبيعي',
+        'الاسم الانجليزي': 'Natural Apple Juice',
+        'الفئة': sampleCat1,
+        'اسم التباين': 'عبوة 250 مل',
+        'الوحدة': sampleUnit1,
+        'الباركود': '6291002003001',
+        'SKU': 'APL-250',
+        'التكلفة': 0.25,
+        'سعر البيع': 0.45,
+        'الرصيد الافتتاحي': 40,
+        'حد التنبيه': 10,
+        'منتج ميزان (نعم/لا)': 'لا',
+        'الحالة (نشط/متوقف)': 'نشط',
+      },
+      {
+        'اسم المنتج': 'عصير تفاح طبيعي',
+        'الاسم الانجليزي': 'Natural Apple Juice',
+        'الفئة': sampleCat1,
+        'اسم التباين': 'عبوة 1 لتر',
+        'الوحدة': sampleUnit1,
+        'الباركود': '6291002003002',
+        'SKU': 'APL-1000',
+        'التكلفة': 0.75,
+        'سعر البيع': 1.25,
+        'الرصيد الافتتاحي': 24,
+        'حد التنبيه': 6,
+        'منتج ميزان (نعم/لا)': 'لا',
+        'الحالة (نشط/متوقف)': 'نشط',
+      },
+      {
+        'اسم المنتج': 'طماطم طازجة محلية',
+        'الاسم الانجليزي': 'Fresh Local Tomatoes',
+        'الفئة': sampleCat2,
+        'اسم التباين': 'بالكيلو',
+        'الوحدة': sampleUnit2,
+        'الباركود': '200105',
+        'SKU': 'TOM-KG',
+        'التكلفة': 0.35,
+        'سعر البيع': 0.65,
+        'الرصيد الافتتاحي': 30,
+        'حد التنبيه': 5,
+        'منتج ميزان (نعم/لا)': 'نعم',
+        'الحالة (نشط/متوقف)': 'نشط',
+      },
+    ];
+
+    const refRows = [
+      ...categories.map((c) => ({ 'النوع': 'فئة', 'الاسم المعتمد': c.name })),
+      ...units.map((u) => ({ 'النوع': 'وحدة قياس', 'الاسم المعتمد': u.name, 'الاختصار': u.shortName })),
+    ];
+
+    const wb = XLSX.utils.book_new();
+    const wsData = XLSX.utils.json_to_sheet(templateRows);
+    wsData['!cols'] = [
+      { wch: 24 },
+      { wch: 18 },
+      { wch: 18 },
+      { wch: 12 },
+      { wch: 16 },
+      { wch: 12 },
+      { wch: 10 },
+      { wch: 10 },
+      { wch: 14 },
+      { wch: 12 },
+      { wch: 16 },
+      { wch: 16 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsData, 'المنتجات_والتباينات');
+
+    const wsRef = XLSX.utils.json_to_sheet(refRows);
+    wsRef['!cols'] = [{ wch: 14 }, { wch: 24 }, { wch: 12 }];
+    XLSX.utils.book_append_sheet(wb, wsRef, 'مرجع_الفئات_والوحدات');
+
+    XLSX.writeFile(wb, `products-template-${currentTenant.slug}.xlsx`);
+    notifyToast('success', 'تم تنزيل نموذج الإكسيل بنجاح.');
+  };
+
+  const getCellValue = (row: Record<string, unknown>, keys: string[]): string => {
+    const entries = Object.entries(row);
+    for (const key of keys) {
+      const normalizedTarget = key.trim().toLowerCase();
+      const hit = entries.find(([k]) => k.trim().toLowerCase() === normalizedTarget);
+      if (hit && hit[1] !== undefined && hit[1] !== null && String(hit[1]).trim() !== '') {
+        return String(hit[1]).trim();
+      }
+    }
+    return '';
+  };
+
+  const handleExcelFileChange = async (file: File | null) => {
+    if (!file) return;
+    setImportError('');
+    setImportFileName(file.name);
+    try {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array' });
+      const firstSheetName = workbook.SheetNames[0];
+      if (!firstSheetName) {
+        setImportError('ملف الإكسيل لا يحتوي على أي أوراق عمل.');
+        setImportRows([]);
+        return;
+      }
+      const sheet = workbook.Sheets[firstSheetName];
+      const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+      if (rawRows.length === 0) {
+        setImportError('الملف فارغ أو لا يحتوي على صفوف بيانات صالحة.');
+        setImportRows([]);
+        return;
+      }
+
+      const parsed: ParsedExcelRow[] = [];
+      rawRows.forEach((raw, idx) => {
+        const productName = getCellValue(raw, ['اسم المنتج', 'المنتج', 'product', 'product name', 'name']);
+        if (!productName) return;
+
+        const productNameEn = getCellValue(raw, ['الاسم الانجليزي', 'الاسم بالإنجليزية', 'name en', 'english name', 'nameen']);
+        const categoryName = getCellValue(raw, ['الفئة', 'التصنيف', 'category']) || categories[0]?.name || 'عام';
+        const variantName = getCellValue(raw, ['اسم التباين', 'التباين', 'variant', 'variant name']) || 'حبة قياسية';
+        const unitName = getCellValue(raw, ['الوحدة', 'وحدة القياس', 'unit']) || units[0]?.name || 'حبة';
+        const barcodeRaw = getCellValue(raw, ['الباركود', 'barcode']);
+        const skuRaw = getCellValue(raw, ['sku', 'رمز الصنف', 'الكود']);
+        const costRaw = parseFloat(getCellValue(raw, ['التكلفة', 'سعر التكلفة', 'cost'])) || 0;
+        const priceRaw = parseFloat(getCellValue(raw, ['سعر البيع', 'السعر', 'price'])) || 0;
+        const stockRaw = parseFloat(getCellValue(raw, ['الرصيد الافتتاحي', 'الرصيد', 'الكمية', 'stock', 'qty'])) || 0;
+        const thresholdRaw =
+          parseFloat(getCellValue(raw, ['حد التنبيه', 'الحد الأدنى', 'threshold'])) ||
+          currentTenant.settings.lowStockDefaultThreshold;
+        const weightedVal = getCellValue(raw, ['منتج ميزان (نعم/لا)', 'منتج ميزان', 'ميزان', 'weighted']).toLowerCase();
+        const isWeighted = ['نعم', 'yes', 'true', '1'].includes(weightedVal);
+        const statusVal = getCellValue(raw, ['الحالة (نشط/متوقف)', 'الحالة', 'active', 'status']).toLowerCase();
+        const active = !['متوقف', 'inactive', 'no', 'false', '0', 'لا'].includes(statusVal);
+
+        const barcode = barcodeRaw || `629${Math.floor(1000000000 + Math.random() * 8999999999)}`;
+        const sku = skuRaw || `SKU-${Math.floor(1000 + Math.random() * 9000)}`;
+
+        const existingByProd = products.find(
+          (p) => p.name.trim().toLowerCase() === productName.toLowerCase()
+        );
+        const existingVar = products.some((p) =>
+          p.variants.some(
+            (v) =>
+              (barcodeRaw && v.barcode.toLowerCase() === barcodeRaw.toLowerCase()) ||
+              (skuRaw && v.sku.toLowerCase() === skuRaw.toLowerCase())
+          )
+        );
+
+        const actionLabel: ParsedExcelRow['actionLabel'] = existingVar
+          ? 'تحديث تباين'
+          : existingByProd
+          ? 'إضافة تباين'
+          : 'منتج جديد';
+
+        parsed.push({
+          rowIndex: idx + 2,
+          productName,
+          productNameEn,
+          categoryName,
+          variantName,
+          unitName,
+          barcode,
+          sku,
+          cost: Math.max(0, Number(costRaw.toFixed(currentTenant.settings.decimals))),
+          price: Math.max(0, Number(priceRaw.toFixed(currentTenant.settings.decimals))),
+          stock: Math.max(0, Number(stockRaw.toFixed(3))),
+          lowStockThreshold: Math.max(0, thresholdRaw),
+          isWeighted,
+          active,
+          actionLabel,
+        });
+      });
+
+      if (parsed.length === 0) {
+        setImportError('لم يتم العثور على أعمدة صالحة تحتوي على "اسم المنتج". يرجى استخدام النموذج المعتمد.');
+      }
+      setImportRows(parsed);
+    } catch {
+      setImportError('تعذر قراءة الملف. تأكد من أنه ملف Excel (.xlsx / .xls) أو CSV صالح.');
+      setImportRows([]);
+    }
+  };
+
+  const handleConfirmExcelImport = () => {
+    if (importRows.length === 0) return;
+    const targetBranches = isSuperAdmin
+      ? importBranchIds.length > 0
+        ? importBranchIds
+        : [currentBranch.id]
+      : [currentBranch.id];
+
+    const workingProducts: Product[] = structuredClone(products);
+    const createdCats: Category[] = [];
+    const createdUnits: Unit[] = [];
+
+    const resolveCategoryId = (name: string): string => {
+      const normalized = name.trim().toLowerCase();
+      const found =
+        categories.find((c) => c.name.trim().toLowerCase() === normalized) ||
+        createdCats.find((c) => c.name.trim().toLowerCase() === normalized);
+      if (found) return found.id;
+      const newCat: Category = {
+        id: `cat_${Date.now().toString(36)}_${createdCats.length + 1}`,
+        tenantId: currentTenant.id,
+        parentId: null,
+        name: name.trim(),
+        sortOrder: categories.length + createdCats.length + 1,
+      };
+      createdCats.push(newCat);
+      return newCat.id;
+    };
+
+    const resolveUnitId = (name: string): string => {
+      const normalized = name.trim().toLowerCase();
+      const found =
+        units.find(
+          (u) => u.name.trim().toLowerCase() === normalized || u.shortName.trim().toLowerCase() === normalized
+        ) ||
+        createdUnits.find((u) => u.name.trim().toLowerCase() === normalized);
+      if (found) return found.id;
+      const newUnit: Unit = {
+        id: `unit_${Date.now().toString(36)}_${createdUnits.length + 1}`,
+        tenantId: currentTenant.id,
+        name: name.trim(),
+        shortName: name.trim().slice(0, 8),
+      };
+      createdUnits.push(newUnit);
+      return newUnit.id;
+    };
+
+    let addedCount = 0;
+    let updatedCount = 0;
+
+    for (const row of importRows) {
+      const categoryId = resolveCategoryId(row.categoryName);
+      const unitId = resolveUnitId(row.unitName);
+
+      // 1) Try finding existing variant by barcode or sku
+      let matchedProd = workingProducts.find((p) =>
+        p.variants.some(
+          (v) =>
+            v.barcode.toLowerCase() === row.barcode.toLowerCase() ||
+            v.sku.toLowerCase() === row.sku.toLowerCase()
+        )
+      );
+
+      if (matchedProd) {
+        const targetWhIds = targetBranches
+          .map((bId) => resolveDefaultWarehouseForBranch(warehouses, bId)?.id)
+          .filter((id): id is string => Boolean(id));
+        matchedProd.branchIds = Array.from(new Set([...matchedProd.branchIds, ...targetBranches]));
+        matchedProd.warehouseIds = Array.from(new Set([...(matchedProd.warehouseIds || []), ...targetWhIds]));
+        matchedProd.categoryId = categoryId;
+        if (row.productNameEn) matchedProd.nameEn = row.productNameEn;
+        matchedProd.active = row.active;
+        matchedProd.variants = matchedProd.variants.map((v) => {
+          const isMatch =
+            v.barcode.toLowerCase() === row.barcode.toLowerCase() ||
+            v.sku.toLowerCase() === row.sku.toLowerCase();
+          if (!isMatch) return v;
+          const nextStockByWh = { ...(v.stockByWarehouse || {}) };
+          const nextStock = { ...v.stockByBranch };
+          targetBranches.forEach((bId) => {
+            const defWh = resolveDefaultWarehouseForBranch(warehouses, bId);
+            if (defWh) {
+              nextStockByWh[defWh.id] = row.stock;
+              const sum = warehouses
+                .filter((w) => w.branchId === bId)
+                .reduce((s, w) => s + Number(nextStockByWh[w.id] || 0), 0);
+              nextStock[bId] = roundQty(sum);
+            } else {
+              nextStock[bId] = row.stock;
+            }
+          });
+          return {
+            ...v,
+            name: row.variantName,
+            unitId,
+            cost: row.cost,
+            price: row.price,
+            lowStockThreshold: row.lowStockThreshold,
+            isWeighable: row.isWeighted,
+            stockByBranch: nextStock,
+            stockByWarehouse: nextStockByWh,
+          };
+        });
+        updatedCount += 1;
+        continue;
+      }
+
+      // 2) Try matching product by exact product name (to group multiple variants under one product)
+      matchedProd = workingProducts.find(
+        (p) => p.name.trim().toLowerCase() === row.productName.trim().toLowerCase()
+      );
+
+      const newStockMap: Record<string, number> = {};
+      const newStockWhMap: Record<string, number> = {};
+      const targetWhIds: string[] = [];
+      targetBranches.forEach((bId) => {
+        newStockMap[bId] = row.stock;
+        const defWh = resolveDefaultWarehouseForBranch(warehouses, bId);
+        if (defWh) {
+          newStockWhMap[defWh.id] = row.stock;
+          targetWhIds.push(defWh.id);
+        }
+      });
+
+      const newVariant: ProductVariant = {
+        id: `var_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        sku: row.sku,
+        barcode: row.barcode,
+        name: row.variantName,
+        unitId,
+        cost: row.cost,
+        price: row.price,
+        stockByBranch: newStockMap,
+        stockByWarehouse: newStockWhMap,
+        lowStockThreshold: row.lowStockThreshold,
+        isWeighable: row.isWeighted,
+      };
+
+      if (matchedProd) {
+        matchedProd.branchIds = Array.from(new Set([...matchedProd.branchIds, ...targetBranches]));
+        matchedProd.warehouseIds = Array.from(new Set([...(matchedProd.warehouseIds || []), ...targetWhIds]));
+        if (row.productNameEn && !matchedProd.nameEn) matchedProd.nameEn = row.productNameEn;
+        matchedProd.variants.push(newVariant);
+        addedCount += 1;
+      } else {
+        const newProduct: Product = {
+          id: `prd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          tenantId: currentTenant.id,
+          categoryId,
+          name: row.productName,
+          nameEn: row.productNameEn || undefined,
+          branchIds: [...targetBranches],
+          warehouseIds: Array.from(new Set(targetWhIds)),
+          active: row.active,
+          variants: [newVariant],
+        };
+        workingProducts.unshift(newProduct);
+        addedCount += 1;
+      }
+    }
+
+    importProductsBulk({
+      nextProducts: workingProducts,
+      newCategories: createdCats,
+      newUnits: createdUnits,
+      addedCount,
+      updatedCount,
+    });
+    setShowImportModal(false);
+    setImportRows([]);
+    setImportFileName('');
+  };
+
   const subTabDetails: Record<CatalogSubTab, { title: string; subtitle: string }> = {
     products: {
       title: 'المنتجات والتباينات',
@@ -354,10 +817,18 @@ export const CatalogAdminView: React.FC = () => {
     },
   };
 
+  if (!canCatalog && !canCustomers) {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500">
+        ليس لديك صلاحية إدارة الكتالوج أو العملاء.
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5">
       {/* Print Header */}
-      {!showProductModal && !activePreviewProduct && (
+      {!showProductModal && !activePreviewProduct && !showImportModal && (
         <div className="hidden print:block border-b border-slate-300 pb-3 mb-4 text-xs">
           <div className="text-lg font-bold">
             {currentTenant.name} — {subTabDetails[subTab].title}
@@ -447,6 +918,28 @@ export const CatalogAdminView: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
               <button
                 type="button"
+                onClick={handleDownloadExcelTemplate}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-100/80 whitespace-nowrap"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>نموذج إكسيل</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setImportRows([]);
+                  setImportFileName('');
+                  setImportError('');
+                  setImportBranchIds(isSuperAdmin ? branches.map((b) => b.id) : [currentBranch.id]);
+                  setShowImportModal(true);
+                }}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-teal-200 dark:border-teal-800/60 bg-teal-50/70 dark:bg-teal-950/30 text-teal-800 dark:text-teal-300 text-xs font-semibold hover:bg-teal-100/80 whitespace-nowrap"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>استيراد إكسيل</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => window.print()}
                 className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
               >
@@ -458,11 +951,12 @@ export const CatalogAdminView: React.FC = () => {
                 onClick={() =>
                   exportCsv(
                     `products-${currentTenant.slug}.csv`,
-                    ['المنتج', 'الفئة', 'التباين', 'الباركود', 'SKU', 'التكلفة', 'السعر', 'الربح'],
+                    ['المنتج', 'الاسم الانجليزي', 'الفئة', 'التباين', 'الباركود', 'SKU', 'التكلفة', 'السعر', 'الربح'],
                     filteredProducts.flatMap((p) => {
                       const catName = categories.find((c) => c.id === p.categoryId)?.name || '';
                       return p.variants.map((v) => [
                         p.name,
+                        p.nameEn || '',
                         catName,
                         v.name,
                         v.barcode,
@@ -499,7 +993,7 @@ export const CatalogAdminView: React.FC = () => {
                     <th className="py-3 px-4">المنتج</th>
                     <th className="py-3 px-4">الفئة</th>
                     <th className="py-3 px-4">التباينات</th>
-                    <th className="py-3 px-4">الفروع</th>
+                    <th className="py-3 px-4">الفروع والمخازن</th>
                     <th className="py-3 px-4">الحالة</th>
                     <th className="py-3 px-4 text-left no-print">الإجراءات</th>
                   </tr>
@@ -517,7 +1011,12 @@ export const CatalogAdminView: React.FC = () => {
                       return (
                         <tr key={product.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors">
                           <td className="py-3 px-4 font-bold text-slate-900 dark:text-slate-100">
-                            {product.name}
+                            <div>{product.name}</div>
+                            {product.nameEn && (
+                              <div dir="ltr" className="text-[11px] font-normal text-slate-400">
+                                {product.nameEn}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-slate-600 dark:text-slate-300 whitespace-nowrap">
                             {catName}
@@ -526,7 +1025,12 @@ export const CatalogAdminView: React.FC = () => {
                             {product.variants.length}
                           </td>
                           <td className="py-3 px-4 tabular-nums text-slate-500 whitespace-nowrap">
-                            {isSuperAdmin ? `${product.branchIds.length} فروع` : currentBranch.name}
+                            <div>
+                              {isSuperAdmin ? `${product.branchIds.length} فروع` : currentBranch.name}
+                            </div>
+                            <div className="text-[11px] text-teal-700 dark:text-teal-400">
+                              {(product.warehouseIds?.length ?? product.branchIds.length)} مخزن
+                            </div>
                           </td>
                           <td className="py-3 px-4 whitespace-nowrap">
                             <span
@@ -1143,11 +1647,16 @@ export const CatalogAdminView: React.FC = () => {
                 e.preventDefault();
                 if (!custName.trim()) return;
                 const existing = customers.find((c) => c.id === editingCustomerId);
+                const selectedRep = salesReps.find((r) => r.id === custSalesRepId);
                 const c: Customer = {
                   id: existing ? existing.id : `cus_${Date.now().toString(36)}`,
                   tenantId: currentTenant.id,
                   name: custName.trim(),
                   phone: custPhone.trim(),
+                  accountNumber: custAccountNumber.trim() || undefined,
+                  address: custAddress.trim() || undefined,
+                  salesRepId: custSalesRepId || undefined,
+                  salesRepName: selectedRep?.name || undefined,
                   loyaltyPoints: parseInt(custPoints, 10) || 0,
                   totalSpent: existing ? existing.totalSpent : 0,
                   createdAt: existing ? existing.createdAt : new Date().toISOString(),
@@ -1156,6 +1665,9 @@ export const CatalogAdminView: React.FC = () => {
                 setEditingCustomerId(null);
                 setCustName('');
                 setCustPhone('');
+                setCustAccountNumber('');
+                setCustAddress('');
+                setCustSalesRepId('');
                 setCustPoints('0');
               }}
               className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 h-fit text-xs no-print"
@@ -1164,31 +1676,79 @@ export const CatalogAdminView: React.FC = () => {
                 <Users className="w-4 h-4 text-teal-700" />
                 <span>{editingCustomerId ? 'تعديل بيانات العميل' : 'إضافة عميل جديد'}</span>
               </div>
-              <input
-                type="text"
-                placeholder="اسم العميل"
-                value={custName}
-                onChange={(e) => setCustName(e.target.value)}
-                required
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-              />
-              <input
-                type="text"
-                placeholder="رقم الهاتف"
-                value={custPhone}
-                onChange={(e) => setCustPhone(e.target.value)}
-                required
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
-              />
               <div>
-                <label className="block mb-1 text-slate-500">نقاط الولاء</label>
+                <label className="block mb-1 text-slate-500 font-semibold">اسم العميل *</label>
                 <input
-                  type="number"
-                  min="0"
-                  value={custPoints}
-                  onChange={(e) => setCustPoints(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                  type="text"
+                  placeholder="اسم العميل"
+                  value={custName}
+                  onChange={(e) => setCustName(e.target.value)}
+                  required
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
                 />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block mb-1 text-slate-500 font-semibold">رقم الهاتف *</label>
+                  <input
+                    type="text"
+                    placeholder="رقم الهاتف"
+                    value={custPhone}
+                    onChange={(e) => setCustPhone(e.target.value)}
+                    required
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 text-slate-500 font-semibold">رقم الحساب المحاسبي</label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    placeholder="120301-001"
+                    value={custAccountNumber}
+                    onChange={(e) => setCustAccountNumber(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block mb-1 text-slate-500 font-semibold">العنوان</label>
+                <input
+                  type="text"
+                  placeholder="المدينة - المنطقة - الشارع"
+                  value={custAddress}
+                  onChange={(e) => setCustAddress(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block mb-1 text-slate-500 font-semibold">المندوب المسؤول</label>
+                  <select
+                    value={custSalesRepId}
+                    onChange={(e) => setCustSalesRepId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                  >
+                    <option value="">بدون مندوب محدد</option>
+                    {salesReps
+                      .filter((r) => r.active)
+                      .map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} ({r.code})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block mb-1 text-slate-500">نقاط الولاء</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={custPoints}
+                    onChange={(e) => setCustPoints(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                  />
+                </div>
               </div>
               <div className="flex gap-2">
                 <button type="submit" className="flex-1 py-2 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800">
@@ -1201,6 +1761,9 @@ export const CatalogAdminView: React.FC = () => {
                       setEditingCustomerId(null);
                       setCustName('');
                       setCustPhone('');
+                      setCustAccountNumber('');
+                      setCustAddress('');
+                      setCustSalesRepId('');
                       setCustPoints('0');
                     }}
                     className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700"
@@ -1221,7 +1784,7 @@ export const CatalogAdminView: React.FC = () => {
                       type="text"
                       value={custSearch}
                       onChange={(e) => setCustSearch(e.target.value)}
-                      placeholder="بحث بالاسم أو الهاتف..."
+                      placeholder="بحث بالاسم أو الهاتف أو الحساب أو المندوب..."
                       className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
                     />
                   </div>
@@ -1240,10 +1803,13 @@ export const CatalogAdminView: React.FC = () => {
                     onClick={() =>
                       exportCsv(
                         `customers-${currentTenant.slug}.csv`,
-                        ['الاسم', 'الهاتف', 'نقاط الولاء', 'إجمالي المشتريات', 'تاريخ التسجيل'],
+                        ['الاسم', 'رقم الحساب', 'الهاتف', 'العنوان', 'المندوب', 'نقاط الولاء', 'إجمالي المشتريات', 'تاريخ التسجيل'],
                         filteredCustomers.map((c) => [
                           c.name,
+                          c.accountNumber || '',
                           c.phone,
+                          c.address || '',
+                          c.salesRepName || salesReps.find((r) => r.id === c.salesRepId)?.name || '',
                           c.loyaltyPoints,
                           c.totalSpent,
                           formatDateEn(c.createdAt),
@@ -1262,43 +1828,56 @@ export const CatalogAdminView: React.FC = () => {
                   <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500">
                     <tr>
                       <th className="py-2.5 px-4">الاسم</th>
+                      <th className="py-2.5 px-4">رقم الحساب</th>
                       <th className="py-2.5 px-4">الهاتف</th>
+                      <th className="py-2.5 px-4">المندوب</th>
                       <th className="py-2.5 px-4">نقاط الولاء</th>
                       <th className="py-2.5 px-4">إجمالي المشتريات</th>
-                      <th className="py-2.5 px-4">تاريخ التسجيل</th>
                       <th className="py-2.5 px-4 text-left no-print">إجراءات</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {filteredCustomers.map((c) => (
-                      <tr key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                        <td className="py-2.5 px-4 font-bold">{c.name}</td>
-                        <td className="py-2.5 px-4 font-mono-tabular">{c.phone}</td>
-                        <td className="py-2.5 px-4 tabular-nums font-semibold text-amber-600">{c.loyaltyPoints}</td>
-                        <td className="py-2.5 px-4 tabular-nums font-semibold text-teal-700 dark:text-teal-400">
-                          {formatMoney(c.totalSpent)}
-                        </td>
-                        <td className="py-2.5 px-4 tabular-nums text-slate-500">
-                          {formatDateEn(c.createdAt)}
-                        </td>
-                        <td className="py-2.5 px-4 text-left space-x-3 space-x-reverse no-print">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingCustomerId(c.id);
-                              setCustName(c.name);
-                              setCustPhone(c.phone);
-                              setCustPoints(String(c.loyaltyPoints));
-                            }}
-                            className="text-teal-700 dark:text-teal-400 font-semibold hover:underline inline-flex items-center gap-1"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                            <span>تعديل</span>
-                          </button>
-                          {renderDeleteButton(`cus_${c.id}`, () => deleteCustomer(c.id))}
-                        </td>
-                      </tr>
-                    ))}
+                    {filteredCustomers.map((c) => {
+                      const repName = c.salesRepName || salesReps.find((r) => r.id === c.salesRepId)?.name;
+                      return (
+                        <tr key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                          <td className="py-2.5 px-4">
+                            <div className="font-bold">{c.name}</div>
+                            {c.address && <div className="text-[10px] text-slate-400">{c.address}</div>}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono-tabular text-slate-600 dark:text-slate-300">
+                            {c.accountNumber || '—'}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono-tabular">{c.phone}</td>
+                          <td className="py-2.5 px-4 font-semibold text-teal-700 dark:text-teal-400">
+                            {repName || '—'}
+                          </td>
+                          <td className="py-2.5 px-4 tabular-nums font-semibold text-amber-600">{c.loyaltyPoints}</td>
+                          <td className="py-2.5 px-4 tabular-nums font-semibold text-teal-700 dark:text-teal-400">
+                            {formatMoney(c.totalSpent)}
+                          </td>
+                          <td className="py-2.5 px-4 text-left space-x-3 space-x-reverse no-print whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCustomerId(c.id);
+                                setCustName(c.name);
+                                setCustPhone(c.phone);
+                                setCustAccountNumber(c.accountNumber || '');
+                                setCustAddress(c.address || '');
+                                setCustSalesRepId(c.salesRepId || '');
+                                setCustPoints(String(c.loyaltyPoints));
+                              }}
+                              className="text-teal-700 dark:text-teal-400 font-semibold hover:underline inline-flex items-center gap-1"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                              <span>تعديل</span>
+                            </button>
+                            {renderDeleteButton(`cus_${c.id}`, () => deleteCustomer(c.id))}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1326,10 +1905,24 @@ export const CatalogAdminView: React.FC = () => {
                   </span>
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                  الفئة: {categories.find((c) => c.id === activePreviewProduct.categoryId)?.name || '—'} · الفرع:{' '}
+                  الفئة: {categories.find((c) => c.id === activePreviewProduct.categoryId)?.name || '—'} · الفروع:{' '}
                   {scopedBranches
                     .filter((b) => activePreviewProduct.branchIds.includes(b.id))
                     .map((b) => b.name)
+                    .join('، ') || '—'}
+                </div>
+                <div className="text-[11px] text-teal-700 dark:text-teal-400 mt-0.5 truncate">
+                  المخازن المحددة:{' '}
+                  {warehouses
+                    .filter(
+                      (w) =>
+                        scopedBranches.some((b) => b.id === w.branchId) &&
+                        (activePreviewProduct.warehouseIds?.includes(w.id) ||
+                          (!activePreviewProduct.warehouseIds?.length &&
+                            activePreviewProduct.branchIds.includes(w.branchId) &&
+                            w.isDefault))
+                    )
+                    .map((w) => w.name)
                     .join('، ') || '—'}
                 </div>
               </div>
@@ -1385,15 +1978,30 @@ export const CatalogAdminView: React.FC = () => {
                             <td className="py-2.5 px-3 tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
                               {formatMoney(margin)} ({marginPct.toFixed(0)}%)
                             </td>
-                            <td className="py-2.5 px-3 tabular-nums text-[11px] min-w-[180px]">
-                              <div className="flex flex-wrap gap-x-3 gap-y-1">
+                            <td className="py-2.5 px-3 tabular-nums text-[11px] min-w-[220px]">
+                              <div className="space-y-1">
                                 {activeBranches.map((b) => {
                                   const qty = v.stockByBranch[b.id] ?? 0;
                                   const isLow = qty <= v.lowStockThreshold;
+                                  const brWhs = warehouses.filter((w) => w.branchId === b.id);
                                   return (
-                                    <span key={b.id} className={isLow ? 'text-amber-600 font-bold' : 'text-slate-700 dark:text-slate-300'}>
-                                      {b.code}: {qty}
-                                    </span>
+                                    <div key={b.id} className="flex flex-col gap-0.5">
+                                      <span className={isLow ? 'text-amber-600 font-bold' : 'text-slate-800 dark:text-slate-200 font-semibold'}>
+                                        {b.code}: {qty}
+                                      </span>
+                                      {brWhs.length > 0 && (
+                                        <div className="flex flex-wrap gap-x-2 text-[10px] text-slate-500 dark:text-slate-400 pr-1.5">
+                                          {brWhs.map((w) => {
+                                            const wQty = v.stockByWarehouse?.[w.id] ?? (w.isDefault ? qty : 0);
+                                            return (
+                                              <span key={w.id}>
+                                                {w.code}: <span className="font-mono-tabular">{wQty}</span>
+                                              </span>
+                                            );
+                                          })}
+                                        </div>
+                                      )}
+                                    </div>
                                   );
                                 })}
                               </div>
@@ -1467,13 +2075,24 @@ export const CatalogAdminView: React.FC = () => {
             </div>
 
             <div className="p-5 overflow-y-auto space-y-4 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
-                  <label className="block font-semibold mb-1">اسم المنتج</label>
+                  <label className="block font-semibold mb-1">اسم المنتج (عربي)</label>
                   <input
                     type="text"
                     value={editingProduct.name}
                     onChange={(e) => setEditingProduct({ ...editingProduct, name: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">الاسم بالإنجليزية (Product EN)</label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={editingProduct.nameEn || ''}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, nameEn: e.target.value })}
+                    placeholder="Product English Name"
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
                   />
                 </div>
@@ -1503,29 +2122,96 @@ export const CatalogAdminView: React.FC = () => {
                 </div>
               </div>
 
-              <div>
-                <label className="block font-semibold mb-1.5">
-                  {isSuperAdmin ? 'الفروع التي يظهر فيها المنتج' : 'الفرع المخوّل'}
-                </label>
-                <div className="flex flex-wrap gap-3">
-                  {scopedBranches.map((b) => {
-                    const checked = editingProduct.branchIds.includes(b.id);
-                    return (
-                      <label key={b.id} className="flex items-center gap-1.5 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => {
-                            const nextIds = checked
-                              ? editingProduct.branchIds.filter((x) => x !== b.id)
-                              : [...editingProduct.branchIds, b.id];
-                            setEditingProduct({ ...editingProduct, branchIds: nextIds });
-                          }}
-                        />
-                        <span>{b.name}</span>
-                      </label>
-                    );
-                  })}
+              <div className="space-y-3 bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-xl p-3">
+                <div>
+                  <label className="block font-bold text-slate-800 dark:text-slate-200 mb-1.5">
+                    {isSuperAdmin ? 'الأفرع والمخازن المرتبطة بالمنتج' : 'الفرع والمخازن المخوّلة'}
+                  </label>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
+                    حدد الفرع والمخازن التي يتوفر ويُباع/يُخزن فيها هذا المنتج، ثم عدّل رصيد كل مخزن أسفل كل تباين.
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {scopedBranches.map((b) => {
+                      const branchChecked = editingProduct.branchIds.includes(b.id);
+                      const branchWhs = warehouses.filter((w) => w.branchId === b.id);
+                      const currentWhIds = editingProduct.warehouseIds || [];
+                      return (
+                        <div
+                          key={b.id}
+                          className={`rounded-lg border p-2.5 transition-colors ${
+                            branchChecked
+                              ? 'border-teal-300 dark:border-teal-800 bg-white dark:bg-slate-900'
+                              : 'border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-900/40 opacity-75'
+                          }`}
+                        >
+                          <label className="flex items-center gap-2 cursor-pointer font-bold text-slate-900 dark:text-slate-100">
+                            <input
+                              type="checkbox"
+                              checked={branchChecked}
+                              className="accent-teal-700"
+                              onChange={() => {
+                                const nextBranchIds = branchChecked
+                                  ? editingProduct.branchIds.filter((x) => x !== b.id)
+                                  : [...editingProduct.branchIds, b.id];
+                                const brWhIds = branchWhs.map((w) => w.id);
+                                const defWh = resolveDefaultWarehouseForBranch(warehouses, b.id);
+                                let nextWhIds = branchChecked
+                                  ? currentWhIds.filter((id) => !brWhIds.includes(id))
+                                  : Array.from(new Set([...currentWhIds, ...(defWh ? [defWh.id] : brWhIds)]));
+                                setEditingProduct({
+                                  ...editingProduct,
+                                  branchIds: nextBranchIds,
+                                  warehouseIds: nextWhIds,
+                                });
+                              }}
+                            />
+                            <span>{b.name}</span>
+                            <span className="text-[10px] font-mono-tabular text-slate-400">({b.code})</span>
+                          </label>
+                          {branchWhs.length > 0 && (
+                            <div className="mt-2 pr-5 space-y-1">
+                              {branchWhs.map((w) => {
+                                const whChecked = currentWhIds.includes(w.id);
+                                return (
+                                  <label
+                                    key={w.id}
+                                    className="flex items-center justify-between gap-2 text-[11px] cursor-pointer text-slate-700 dark:text-slate-300"
+                                  >
+                                    <span className="flex items-center gap-1.5">
+                                      <input
+                                        type="checkbox"
+                                        checked={whChecked}
+                                        className="accent-teal-700"
+                                        onChange={() => {
+                                          const nextWhIds = whChecked
+                                            ? currentWhIds.filter((id) => id !== w.id)
+                                            : [...currentWhIds, w.id];
+                                          const nextBranchIds =
+                                            !whChecked && !editingProduct.branchIds.includes(b.id)
+                                              ? [...editingProduct.branchIds, b.id]
+                                              : editingProduct.branchIds;
+                                          setEditingProduct({
+                                            ...editingProduct,
+                                            branchIds: nextBranchIds,
+                                            warehouseIds: nextWhIds,
+                                          });
+                                        }}
+                                      />
+                                      <span>{w.name}</span>
+                                    </span>
+                                    <span className="text-[10px] text-slate-400">
+                                      {WAREHOUSE_TYPE_META[w.type].shortLabel}
+                                      {w.isDefault ? ' · افتراضي' : ''}
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -1619,10 +2305,10 @@ export const CatalogAdminView: React.FC = () => {
                       />
                     </div>
 
-                    {/* Stock per branch + low stock threshold */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-                      <div>
-                        <label className="block text-[10px] text-slate-400 mb-0.5">حد تنبيه النفاد</label>
+                    {/* Stock per warehouse (grouped by branch) + low stock threshold */}
+                    <div className="space-y-2 pt-1">
+                      <div className="w-44">
+                        <label className="block text-[10px] text-slate-400 mb-0.5">حد تنبيه النفاد (لكل مخزن)</label>
                         <input
                           type="number"
                           min="0"
@@ -1635,31 +2321,72 @@ export const CatalogAdminView: React.FC = () => {
                           className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
                         />
                       </div>
-                      {scopedBranches
-                        .filter((b) => editingProduct.branchIds.includes(b.id))
-                        .map((b) => (
-                          <div key={b.id}>
-                            <label className="block text-[10px] text-slate-400 mb-0.5">مخزون {b.name}</label>
-                            <input
-                              type="number"
-                              step="any"
-                              min="0"
-                              value={v.stockByBranch[b.id] ?? 0}
-                              onChange={(e) => {
-                                const next = [...editingProduct.variants];
-                                next[idx] = {
-                                  ...v,
-                                  stockByBranch: {
-                                    ...v.stockByBranch,
-                                    [b.id]: parseFloat(e.target.value) || 0,
-                                  },
-                                };
-                                setEditingProduct({ ...editingProduct, variants: next });
-                              }}
-                              className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
-                            />
-                          </div>
-                        ))}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        {scopedBranches
+                          .filter((b) => editingProduct.branchIds.includes(b.id))
+                          .map((b) => {
+                            const brWhs = warehouses.filter((w) => w.branchId === b.id);
+                            const branchTotal = v.stockByBranch[b.id] ?? 0;
+                            return (
+                              <div
+                                key={b.id}
+                                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-2 space-y-1.5"
+                              >
+                                <div className="flex items-center justify-between text-[10px] font-bold text-slate-700 dark:text-slate-300">
+                                  <span>{b.name}</span>
+                                  <span className="font-mono-tabular text-teal-700 dark:text-teal-400">
+                                    إجمالي الفرع: {branchTotal}
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  {brWhs.map((w) => {
+                                    const currentWhVal =
+                                      v.stockByWarehouse?.[w.id] ?? (w.isDefault ? v.stockByBranch[b.id] ?? 0 : 0);
+                                    return (
+                                      <div key={w.id}>
+                                        <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5 truncate" title={w.name}>
+                                          {w.name}
+                                        </label>
+                                        <input
+                                          type="number"
+                                          step="any"
+                                          value={currentWhVal}
+                                          onChange={(e) => {
+                                            const val = parseFloat(e.target.value) || 0;
+                                            const nextWhMap: Record<string, number> = {
+                                              ...(v.stockByWarehouse || {}),
+                                            };
+                                            // Preserve sibling default warehouse value before modifying non-default
+                                            brWhs.forEach((bw) => {
+                                              if (nextWhMap[bw.id] === undefined) {
+                                                nextWhMap[bw.id] = bw.isDefault ? (v.stockByBranch[b.id] ?? 0) : 0;
+                                              }
+                                            });
+                                            nextWhMap[w.id] = val;
+                                            const branchSum = roundQty(
+                                              brWhs.reduce((s, bw) => s + Number(nextWhMap[bw.id] || 0), 0)
+                                            );
+                                            const next = [...editingProduct.variants];
+                                            next[idx] = {
+                                              ...v,
+                                              stockByWarehouse: nextWhMap,
+                                              stockByBranch: {
+                                                ...v.stockByBranch,
+                                                [b.id]: branchSum,
+                                              },
+                                            };
+                                            setEditingProduct({ ...editingProduct, variants: next });
+                                          }}
+                                          className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums text-[11px]"
+                                        />
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                      </div>
                     </div>
 
                     {/* Scale / PLU Configuration */}
@@ -1747,6 +2474,183 @@ export const CatalogAdminView: React.FC = () => {
                 className="px-5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800"
               >
                 حفظ المنتج
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Excel Import Modal */}
+      {showImportModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4 no-print backdrop-blur-sm">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/50">
+              <div className="flex items-center gap-2">
+                <FileSpreadsheet className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100">
+                  استيراد المنتجات والتباينات من إكسيل (Excel)
+                </h3>
+              </div>
+              <button type="button" onClick={() => setShowImportModal(false)}>
+                <X className="w-4 h-4 text-slate-500" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              <div className="p-3.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="font-bold text-emerald-900 dark:text-emerald-200">
+                    نموذج الاستيراد القياسي (.xlsx)
+                  </div>
+                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                    قم بتحميل النموذج، وتعبئة المنتجات والتباينات والباركودات والأسعار، ثم ارفع الملف للمعاينة والاستيراد المباشر.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDownloadExcelTemplate}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800 shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>تحميل نموذج الإكسيل</span>
+                </button>
+              </div>
+
+              {isSuperAdmin && (
+                <div className="space-y-1.5">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300">
+                    الفروع المستهدفة للاستيراد
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    {scopedBranches.map((b) => {
+                      const checked = importBranchIds.includes(b.id);
+                      return (
+                        <label
+                          key={b.id}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border cursor-pointer ${
+                            checked
+                              ? 'border-teal-600 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 font-semibold'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setImportBranchIds((prev) =>
+                                e.target.checked ? [...prev, b.id] : prev.filter((id) => id !== b.id)
+                              );
+                            }}
+                            className="accent-teal-700"
+                          />
+                          <span>{b.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-6 text-center bg-slate-50/50 dark:bg-slate-950/40 space-y-2">
+                <input
+                  ref={excelInputRef}
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  onChange={(e) => handleExcelFileChange(e.target.files?.[0] || null)}
+                  className="hidden"
+                />
+                <Upload className="w-7 h-7 text-teal-700 dark:text-teal-400 mx-auto" />
+                <div className="font-semibold text-slate-800 dark:text-slate-200">
+                  {importFileName ? `الملف المختار: ${importFileName}` : 'اختر ملف إكسيل (.xlsx / .xls / .csv) لرفعه ومعاينته'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => excelInputRef.current?.click()}
+                  className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-slate-700 text-white font-semibold hover:bg-slate-800"
+                >
+                  اختيار ملف من الجهاز
+                </button>
+              </div>
+
+              {importError && (
+                <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-semibold">
+                  {importError}
+                </div>
+              )}
+
+              {importRows.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between font-bold text-slate-800 dark:text-slate-200">
+                    <span>معاينة البيانات المستوردة ({importRows.length} صف)</span>
+                    <span className="text-[11px] font-normal text-slate-500">
+                      سيتم دمج التباينات التي تشترك في نفس اسم المنتج تلقائياً
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto max-h-64 rounded-xl border border-slate-200 dark:border-slate-800">
+                    <table className="w-full text-right text-[11px]">
+                      <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3">الإجراء</th>
+                          <th className="py-2 px-3">المنتج</th>
+                          <th className="py-2 px-3">الفئة</th>
+                          <th className="py-2 px-3">التباين</th>
+                          <th className="py-2 px-3">الباركود</th>
+                          <th className="py-2 px-3">SKU</th>
+                          <th className="py-2 px-3">التكلفة</th>
+                          <th className="py-2 px-3">السعر</th>
+                          <th className="py-2 px-3">الرصيد</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {importRows.map((r) => (
+                          <tr key={r.rowIndex}>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <span
+                                className={`font-semibold ${
+                                  r.actionLabel === 'تحديث تباين'
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : r.actionLabel === 'إضافة تباين'
+                                    ? 'text-indigo-700 dark:text-indigo-400'
+                                    : 'text-emerald-700 dark:text-emerald-400'
+                                }`}
+                              >
+                                {r.actionLabel}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 font-bold">{r.productName}</td>
+                            <td className="py-2 px-3 text-slate-500">{r.categoryName}</td>
+                            <td className="py-2 px-3">{r.variantName}</td>
+                            <td className="py-2 px-3 font-mono-tabular">{r.barcode}</td>
+                            <td className="py-2 px-3 font-mono-tabular">{r.sku}</td>
+                            <td className="py-2 px-3 tabular-nums">{formatMoney(r.cost)}</td>
+                            <td className="py-2 px-3 tabular-nums font-bold text-teal-700 dark:text-teal-400">
+                              {formatMoney(r.price)}
+                            </td>
+                            <td className="py-2 px-3 tabular-nums">{r.stock}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950/40">
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+              >
+                إغلاق
+              </button>
+              <button
+                type="button"
+                disabled={importRows.length === 0}
+                onClick={handleConfirmExcelImport}
+                className="px-5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 disabled:opacity-40"
+              >
+                تأكيد استيراد {importRows.length > 0 ? `(${importRows.length} صف)` : ''}
               </button>
             </div>
           </div>

@@ -3,13 +3,22 @@ import { Code2, Key, Play, Plus, ShieldOff, Webhook } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 
 export const ApiWebhooksView: React.FC = () => {
-  const { currentTenant, apiKeys, webhooks, createApiKey, revokeApiKey, addWebhook } = usePos();
+  const { currentTenant, apiKeys, webhooks, createApiKey, revokeApiKey, addWebhook, can } = usePos();
 
   const [keyName, setKeyName] = useState('');
   const [whUrl, setWhUrl] = useState('');
   const [testEndpoint, setTestEndpoint] = useState('/api/v1/products?per_page=5');
   const [testResponse, setTestResponse] = useState<string>('');
   const [isTesting, setIsTesting] = useState(false);
+
+  if (!can('api.manage')) {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center space-y-2">
+        <p className="text-base font-bold text-rose-600 dark:text-rose-400">ليست لديك صلاحية الوصول إلى واجهة API و Webhooks</p>
+        <p className="text-xs text-slate-500">تتطلب هذه الشاشة صلاحية إدارة التكامل البرمجي ومفاتيح API.</p>
+      </div>
+    );
+  }
 
   const runApiTest = async () => {
     setIsTesting(true);

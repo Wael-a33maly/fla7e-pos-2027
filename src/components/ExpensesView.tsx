@@ -3,12 +3,14 @@ import { Download, FolderPlus, Printer, Search, Tag, Trash2, X } from 'lucide-re
 import { exportCsv, usePos } from '../context/PosContext';
 import { Expense } from '../types/pos';
 import { BarcodeSvg } from './BarcodeSvg';
+import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { formatDateTimeEn } from '../utils/formatters';
 
 export const ExpensesView: React.FC = () => {
   const {
     currentTenant,
     branches,
+    currentBranch,
     currentUser,
     isSuperAdmin,
     canAccessShift,
@@ -32,10 +34,10 @@ export const ExpensesView: React.FC = () => {
       shifts.filter((s) => {
         if (s.status !== 'open') return false;
         if (!canAccessShift(s)) return false;
-        if (!isSuperAdmin && s.userId !== currentUser.id) return false;
+        if (!isSuperAdmin && (s.userId !== currentUser.id || s.branchId !== currentBranch.id)) return false;
         return true;
       }),
-    [canAccessShift, currentUser.id, isSuperAdmin, shifts]
+    [canAccessShift, currentBranch.id, currentUser.id, isSuperAdmin, shifts]
   );
 
   const [expShiftId, setExpShiftId] = useState(openShifts[0]?.id || '');
@@ -49,7 +51,8 @@ export const ExpensesView: React.FC = () => {
 
   // Filters & sorting
   const [search, setSearch] = useState('');
-  const [branchFilter, setBranchFilter] = useState(currentUser.branchId !== 'all' ? currentUser.branchId : 'all');
+  const [branchFilter, setBranchFilter] = useState(!isSuperAdmin ? currentBranch.id : 'all');
+  const effectiveBranchFilter = isSuperAdmin ? branchFilter : currentBranch.id;
   const [catFilter, setCatFilter] = useState('all');
   const [shiftStatusFilter, setShiftStatusFilter] = useState<'all' | 'open' | 'closed'>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'oldest' | 'amount_desc' | 'amount_asc'>('newest');
@@ -80,17 +83,19 @@ export const ExpensesView: React.FC = () => {
   const categoryUsage = useMemo(() => {
     const map = new Map<string, { count: number; total: number }>();
     for (const ex of expenses) {
+      if (!canAccessRecord(ex)) continue;
+      if (effectiveBranchFilter !== 'all' && ex.branchId !== effectiveBranchFilter) continue;
       const prev = map.get(ex.category) || { count: 0, total: 0 };
       map.set(ex.category, { count: prev.count + 1, total: prev.total + ex.amount });
     }
     return map;
-  }, [expenses]);
+  }, [canAccessRecord, effectiveBranchFilter, expenses]);
 
   const filteredExpenses = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = expenses.filter((ex) => {
       if (!canAccessRecord(ex)) return false;
-      if (branchFilter !== 'all' && ex.branchId !== branchFilter) return false;
+      if (effectiveBranchFilter !== 'all' && ex.branchId !== effectiveBranchFilter) return false;
       if (catFilter !== 'all' && ex.category !== catFilter) return false;
       const shiftStatus = shifts.find((s) => s.id === ex.shiftId)?.status || 'closed';
       if (shiftStatusFilter !== 'all' && shiftStatus !== shiftStatusFilter) return false;
@@ -115,7 +120,7 @@ export const ExpensesView: React.FC = () => {
           return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
       }
     });
-  }, [branchFilter, canAccessRecord, catFilter, expenses, search, shiftStatusFilter, shifts, sortBy]);
+  }, [canAccessRecord, catFilter, effectiveBranchFilter, expenses, search, shiftStatusFilter, shifts, sortBy]);
 
   const stats = useMemo(() => {
     const total = filteredExpenses.reduce((s, e) => s + e.amount, 0);
@@ -143,9 +148,20 @@ export const ExpensesView: React.FC = () => {
     <div className="space-y-5">
       {/* Print Header */}
       <div className="hidden print:block border-b border-slate-300 pb-3 mb-4 text-xs">
-        <div className="text-lg font-bold">{currentTenant.name} — تقرير مصروفات الورديات</div>
-        <div className="text-slate-600 mt-1">
-          تاريخ الطباعة: {formatDateTimeEn(new Date())} · عدد السندات: {filteredExpenses.length}
+        <div className="flex items-center gap-3">
+          {currentTenant.settings.logoDataUrl && (
+            <img
+              src={currentTenant.settings.logoDataUrl}
+              alt={currentTenant.name}
+              className="w-12 h-12 object-contain shrink-0"
+            />
+          )}
+          <div>
+            <div className="text-lg font-bold">{currentTenant.name} — تقرير مصروفات الورديات</div>
+            <div className="text-slate-600 mt-1">
+              تاريخ الطباعة: {formatDateTimeEn(new Date())} · عدد السندات: {filteredExpenses.length}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -572,10 +588,11 @@ export const ExpensesView: React.FC = () => {
               </button>
             </div>
             <div className="p-5 bg-white text-slate-900 text-xs space-y-3">
-              <div className="text-center border-b border-dashed border-slate-300 pb-3">
-                <div className="text-base font-bold">{currentTenant.name}</div>
-                <div className="text-slate-600">سند صرف من صندوق الوردية</div>
-              </div>
+              <CompanyDocumentHeader
+                tenant={currentTenant}
+                compact
+                subtitle="سند صرف من صندوق الوردية"
+              />
               <div className="space-y-1.5">
                 <div className="flex justify-between">
                   <span className="text-slate-500">رقم السند:</span>

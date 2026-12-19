@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
+  CheckCircle2,
   Clock,
   Download,
   Eye,
@@ -13,10 +14,17 @@ import {
   X,
 } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
-import { Invoice, Shift } from '../types/pos';
-import { BarcodeSvg } from './BarcodeSvg';
+import {
+  getInvoiceCategoryLabel,
+  isMandatoryA4Category,
+  resolveEffectivePrintFormat,
+  resolveInvoiceCategory,
+} from '../services/printTemplates';
+import { Invoice, InvoiceCategory, InvoicePrintFormat, Shift } from '../types/pos';
+import { InvoicePrintDocument } from './InvoicePrintDocument';
 import { ZReportModal } from './ZReportModal';
 import { formatDateEn, formatDateTimeEn, formatTimeEn } from '../utils/formatters';
+import { classifyPaymentMethodType } from '../utils/accountingEngine';
 
 type InvoicesShiftsTab = 'invoices' | 'shifts' | 'zreports';
 
@@ -29,6 +37,8 @@ export const InvoicesShiftsView: React.FC = () => {
     shifts,
     expenses,
     paymentMethods,
+    customers,
+    salesReps,
     currentUser,
     isSuperAdmin,
     isBranchManager,
@@ -37,6 +47,7 @@ export const InvoicesShiftsView: React.FC = () => {
     can,
     formatMoney,
     deleteOrVoidInvoice,
+    collectInvoice,
     closeShift,
     activeSubTab,
     setActiveSubTab,
@@ -63,6 +74,9 @@ export const InvoicesShiftsView: React.FC = () => {
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [invoiceTypeFilter, setInvoiceTypeFilter] = useState<'all' | 'sale' | 'return'>('all');
+  const [invoiceCategoryFilter, setInvoiceCategoryFilter] = useState<'all' | InvoiceCategory>('all');
+  const [collectionFilter, setCollectionFilter] = useState<'all' | 'collected' | 'uncollected'>('all');
+  const [salesRepFilter, setSalesRepFilter] = useState<string>('all');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<'all' | 'completed' | 'held' | 'voided'>('all');
   const [invoiceSort, setInvoiceSort] = useState<'newest' | 'oldest' | 'amount_desc' | 'amount_asc'>('newest');
   const [shiftStatusFilter, setShiftStatusFilter] = useState<'all' | 'open' | 'closed'>('all');
@@ -70,12 +84,29 @@ export const InvoicesShiftsView: React.FC = () => {
   // Modals & confirmations
   const [confirmVoidId, setConfirmVoidId] = useState<string | null>(null);
   const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
+  const [previewPrintFormat, setPreviewPrintFormat] = useState<InvoicePrintFormat>('thermal');
   const [inspectShift, setInspectShift] = useState<{ shift: Shift; mode: 'view' | 'close' } | null>(null);
+  const [collectingInvoice, setCollectingInvoice] = useState<Invoice | null>(null);
+  const [collectChannel, setCollectChannel] = useState<'cash' | 'bank'>('cash');
+  const [collectAmount, setCollectAmount] = useState('');
+  const [collectNotes, setCollectNotes] = useState('');
+  const [collectDate, setCollectDate] = useState(() => new Date().toISOString().slice(0, 10));
 
   // Selected shift for Z-Reports Tab
   const [selectedZShiftId, setSelectedZShiftId] = useState<string>('');
   const [zClosingCashInput, setZClosingCashInput] = useState('');
   const [zClosingBusy, setZClosingBusy] = useState(false);
+
+  useEffect(() => {
+    if (previewInvoice) {
+      const cat = resolveInvoiceCategory(previewInvoice);
+      setPreviewPrintFormat(
+        resolveEffectivePrintFormat(currentTenant.settings, cat, previewInvoice.printFormat)
+      );
+    }
+  }, [currentTenant.settings, previewInvoice]);
+
+  const effectiveBranchFilter = isSuperAdmin ? branchFilter : currentBranch.id;
 
   const scopedInvoices = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -84,9 +115,23 @@ export const InvoicesShiftsView: React.FC = () => {
 
     const list = invoices.filter((inv) => {
       if (!canAccessRecord(inv)) return false;
-      if (isSuperAdmin && branchFilter !== 'all' && inv.branchId !== branchFilter) return false;
+      if (effectiveBranchFilter !== 'all' && inv.branchId !== effectiveBranchFilter) return false;
       if (invoiceTypeFilter !== 'all' && inv.type !== invoiceTypeFilter) return false;
       if (invoiceStatusFilter !== 'all' && inv.status !== invoiceStatusFilter) return false;
+
+      const cat = resolveInvoiceCategory(inv);
+      if (invoiceCategoryFilter !== 'all' && cat !== invoiceCategoryFilter) return false;
+
+      if (salesRepFilter !== 'all') {
+        const cust = inv.customerId ? customers.find((c) => c.id === inv.customerId) : undefined;
+        const repId = inv.salesRepId || cust?.salesRepId || 'unassigned';
+        if (repId !== salesRepFilter) return false;
+      }
+
+      const collectedAmt = Number(inv.collectedAmount ?? (cat === 'cash' ? inv.netTotal : 0));
+      const isCollected = cat === 'cash' || inv.collectionStatus === 'collected' || collectedAmt >= inv.netTotal - 0.001;
+      if (collectionFilter === 'collected' && !isCollected) return false;
+      if (collectionFilter === 'uncollected' && isCollected) return false;
 
       const t = new Date(inv.createdAt).getTime();
       if (fromTime !== null && t < fromTime) return false;
@@ -95,7 +140,9 @@ export const InvoicesShiftsView: React.FC = () => {
       if (!q) return true;
       return (
         inv.invoiceNumber.toLowerCase().includes(q) ||
+        (inv.offlineInvoiceNumber || '').toLowerCase().includes(q) ||
         (inv.customerName || '').toLowerCase().includes(q) ||
+        (inv.salesRepName || '').toLowerCase().includes(q) ||
         inv.userName.toLowerCase().includes(q)
       );
     });
@@ -114,15 +161,18 @@ export const InvoicesShiftsView: React.FC = () => {
       }
     });
   }, [
-    branchFilter,
     canAccessRecord,
+    collectionFilter,
+    customers,
     dateFrom,
     dateTo,
+    effectiveBranchFilter,
+    invoiceCategoryFilter,
     invoiceSort,
     invoiceStatusFilter,
     invoiceTypeFilter,
     invoices,
-    isSuperAdmin,
+    salesRepFilter,
     search,
   ]);
 
@@ -148,7 +198,7 @@ export const InvoicesShiftsView: React.FC = () => {
     return [...shifts]
       .filter((s) => {
         if (!canAccessShift(s)) return false;
-        if (isSuperAdmin && branchFilter !== 'all' && s.branchId !== branchFilter) return false;
+        if (effectiveBranchFilter !== 'all' && s.branchId !== effectiveBranchFilter) return false;
         if (shiftStatusFilter !== 'all' && s.status !== shiftStatusFilter) return false;
 
         const t = new Date(s.openedAt).getTime();
@@ -164,7 +214,7 @@ export const InvoicesShiftsView: React.FC = () => {
         );
       })
       .sort((a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime());
-  }, [branchFilter, branches, canAccessShift, dateFrom, dateTo, isSuperAdmin, search, shiftStatusFilter, shifts]);
+  }, [branches, canAccessShift, dateFrom, dateTo, effectiveBranchFilter, search, shiftStatusFilter, shifts]);
 
   const shiftStats = useMemo(() => {
     const openCount = scopedShifts.filter((s) => s.status === 'open').length;
@@ -200,7 +250,9 @@ export const InvoicesShiftsView: React.FC = () => {
 
   const zReportData = useMemo(() => {
     if (!selectedZShift) return null;
-    const shiftInvoices = invoices.filter((i) => i.shiftId === selectedZShift.id && i.status === 'completed');
+    const shiftInvoices = invoices.filter(
+      (i) => i.shiftId === selectedZShift.id && i.branchId === selectedZShift.branchId && i.status === 'completed'
+    );
     const saleInvoices = shiftInvoices.filter((i) => i.type === 'sale');
     const returnInvoices = shiftInvoices.filter((i) => i.type === 'return');
 
@@ -226,9 +278,15 @@ export const InvoicesShiftsView: React.FC = () => {
       }
     }
 
-    const shiftExpenses = expenses.filter((e) => e.shiftId === selectedZShift.id);
+    const shiftExpenses = expenses.filter((e) => e.shiftId === selectedZShift.id && e.branchId === selectedZShift.branchId);
     const cashSales = Array.from(pmMap.entries())
-      .filter(([pmId]) => paymentMethods.find((m) => m.id === pmId)?.type === 'cash')
+      .filter(([pmId, v]) => classifyPaymentMethodType(pmId, v.name, paymentMethods) === 'cash')
+      .reduce((s, [, v]) => s + v.sales - v.returns, 0);
+    const creditSales = Array.from(pmMap.entries())
+      .filter(([pmId, v]) => classifyPaymentMethodType(pmId, v.name, paymentMethods) === 'credit')
+      .reduce((s, [, v]) => s + v.sales - v.returns, 0);
+    const underCollectionSales = Array.from(pmMap.entries())
+      .filter(([pmId, v]) => classifyPaymentMethodType(pmId, v.name, paymentMethods) === 'under_collection')
       .reduce((s, [, v]) => s + v.sales - v.returns, 0);
 
     return {
@@ -242,33 +300,53 @@ export const InvoicesShiftsView: React.FC = () => {
       netAfterReturns,
       avgTicket,
       cashSales,
+      creditSales,
+      underCollectionSales,
       shiftExpenses,
       paymentBreakdown: Array.from(pmMap.values()).filter((v) => v.count > 0 || v.sales > 0),
     };
   }, [expenses, invoices, paymentMethods, selectedZShift]);
 
-  const isAnyModalOpen = Boolean(previewInvoice || inspectShift);
+  const isAnyModalOpen = Boolean(previewInvoice || inspectShift || collectingInvoice);
 
   return (
     <div className="space-y-5">
       {/* Print Header when printing main view */}
       {!isAnyModalOpen && (
         <div className="hidden print:block border-b border-slate-300 pb-3 mb-4 text-xs">
-          <div className="text-lg font-bold">
-            {currentTenant.name} —{' '}
-            {tab === 'invoices'
-              ? 'سجل الفواتير والمرتجعات'
-              : tab === 'shifts'
-                ? 'سجل الورديات وجرد الصناديق'
-                : `تقرير Z-Report التفصيلي (${selectedZShift?.id || ''})`}
-          </div>
-          <div className="text-slate-600 mt-1 flex flex-wrap gap-4">
-            <span>تاريخ الطباعة: {formatDateTimeEn(new Date())}</span>
-            {(dateFrom || dateTo) && (
-              <span>
-                الفترة: {dateFrom || 'البداية'} إلى {dateTo || 'الآن'}
-              </span>
+          <div className="flex items-center gap-3">
+            {currentTenant.settings.logoDataUrl && (
+              <img
+                src={currentTenant.settings.logoDataUrl}
+                alt={currentTenant.name}
+                className="w-12 h-12 object-contain shrink-0"
+              />
             )}
+            <div>
+              <div className="text-lg font-bold">
+                {currentTenant.name} —{' '}
+                {tab === 'invoices'
+                  ? 'سجل الفواتير والمرتجعات'
+                  : tab === 'shifts'
+                    ? 'سجل الورديات وجرد الصناديق'
+                    : `تقرير Z-Report التفصيلي (${selectedZShift?.id || ''})`}
+              </div>
+              {(currentTenant.settings.companyTaxNumber || currentTenant.settings.companyPhone || currentTenant.settings.companyAddress) && (
+                <div className="text-[11px] text-slate-500 flex flex-wrap gap-3 mt-0.5">
+                  {currentTenant.settings.companyAddress && <span>{currentTenant.settings.companyAddress}</span>}
+                  {currentTenant.settings.companyPhone && <span>هاتف: {currentTenant.settings.companyPhone}</span>}
+                  {currentTenant.settings.companyTaxNumber && <span>الرقم الضريبي: {currentTenant.settings.companyTaxNumber}</span>}
+                </div>
+              )}
+              <div className="text-slate-600 mt-1 flex flex-wrap gap-4">
+                <span>تاريخ الطباعة: {formatDateTimeEn(new Date())}</span>
+                {(dateFrom || dateTo) && (
+                  <span>
+                    الفترة: {dateFrom || 'البداية'} إلى {dateTo || 'الآن'}
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -343,20 +421,39 @@ export const InvoicesShiftsView: React.FC = () => {
                     onClick={() =>
                       exportCsv(
                         `invoices-${currentTenant.slug}.csv`,
-                        ['رقم الفاتورة', 'النوع', 'الحالة', 'الفرع', 'الكاشير', 'العميل', 'الإجمالي قبل الخصم', 'قيمة الخصم', 'الصافي', 'المزامنة', 'التاريخ'],
-                        scopedInvoices.map((i) => [
-                          i.invoiceNumber,
-                          i.type === 'sale' ? 'بيع' : 'مرتجع',
-                          i.status,
-                          branches.find((b) => b.id === i.branchId)?.name || '',
-                          i.userName,
-                          i.customerName || 'نقدي',
-                          i.subtotal,
-                          i.discount,
-                          i.netTotal,
-                          i.syncStatus,
-                          formatDateTimeEn(i.createdAt),
-                        ])
+                        ['رقم الفاتورة', 'رقم الأوفلاين', 'النوع', 'تصنيف السداد', 'حالة التحصيل', 'المحصّل', 'الحالة', 'الفرع', 'الكاشير', 'العميل', 'المندوب', 'الإجمالي قبل الخصم', 'قيمة الخصم', 'الصافي', 'المزامنة', 'التاريخ'],
+                        scopedInvoices.map((i) => {
+                          const cat = resolveInvoiceCategory(i);
+                          const colAmt = Number(i.collectedAmount ?? (cat === 'cash' ? i.netTotal : 0));
+                          const cust = i.customerId ? customers.find((c) => c.id === i.customerId) : undefined;
+                          const repName =
+                            i.salesRepName ||
+                            salesReps.find((r) => r.id === (i.salesRepId || cust?.salesRepId))?.name ||
+                            cust?.salesRepName ||
+                            '';
+                          return [
+                            i.invoiceNumber,
+                            i.offlineInvoiceNumber || '',
+                            i.type === 'sale' ? 'بيع' : 'مرتجع',
+                            getInvoiceCategoryLabel(cat),
+                            cat === 'cash' || i.collectionStatus === 'collected'
+                              ? 'محصّلة'
+                              : i.collectionStatus === 'partial'
+                              ? 'تحصيل جزئي'
+                              : 'غير محصّلة',
+                            colAmt,
+                            i.status,
+                            branches.find((b) => b.id === i.branchId)?.name || '',
+                            i.userName,
+                            i.customerName || 'نقدي',
+                            repName,
+                            i.subtotal,
+                            i.discount,
+                            i.netTotal,
+                            i.syncStatus,
+                            formatDateTimeEn(i.createdAt),
+                          ];
+                        })
                       )
                     }
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800"
@@ -413,15 +510,34 @@ export const InvoicesShiftsView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
                 <select
                   value={invoiceTypeFilter}
                   onChange={(e) => setInvoiceTypeFilter(e.target.value as typeof invoiceTypeFilter)}
                   className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
                 >
-                  <option value="all">كل الأنواع</option>
+                  <option value="all">بيع ومرتجع</option>
                   <option value="sale">مبيعات فقط</option>
                   <option value="return">مرتجعات فقط</option>
+                </select>
+                <select
+                  value={invoiceCategoryFilter}
+                  onChange={(e) => setInvoiceCategoryFilter(e.target.value as typeof invoiceCategoryFilter)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
+                >
+                  <option value="all">كل أنظمة الفواتير</option>
+                  <option value="cash">فواتير نقدية</option>
+                  <option value="credit">فواتير آجلة</option>
+                  <option value="cash_under_collection">نقدية تحت التحصيل</option>
+                </select>
+                <select
+                  value={collectionFilter}
+                  onChange={(e) => setCollectionFilter(e.target.value as typeof collectionFilter)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
+                >
+                  <option value="all">كل حالات التحصيل</option>
+                  <option value="collected">محصّلة بالكامل</option>
+                  <option value="uncollected">قيد التحصيل / غير محصلة</option>
                 </select>
                 <select
                   value={invoiceStatusFilter}
@@ -448,6 +564,19 @@ export const InvoicesShiftsView: React.FC = () => {
                   </select>
                 )}
                 <select
+                  value={salesRepFilter}
+                  onChange={(e) => setSalesRepFilter(e.target.value)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
+                >
+                  <option value="all">كل المناديب</option>
+                  {salesReps.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                  <option value="unassigned">بدون مندوب</option>
+                </select>
+                <select
                   value={invoiceSort}
                   onChange={(e) => setInvoiceSort(e.target.value as typeof invoiceSort)}
                   className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
@@ -468,6 +597,7 @@ export const InvoicesShiftsView: React.FC = () => {
                     <th className="py-3 px-4">التاريخ</th>
                     <th className="py-3 px-4">الفرع / الكاشير</th>
                     <th className="py-3 px-4">العميل</th>
+                    <th className="py-3 px-4">النوع والتحصيل</th>
                     <th className="py-3 px-4">الحالة والمزامنة</th>
                     <th className="py-3 px-4">قيمة الخصم</th>
                     <th className="py-3 px-4">الصافي</th>
@@ -477,100 +607,169 @@ export const InvoicesShiftsView: React.FC = () => {
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {scopedInvoices.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-10 text-center text-slate-400">
+                      <td colSpan={9} className="py-10 text-center text-slate-400">
                         لا توجد فواتير مطابقة لمعايير التصفية.
                       </td>
                     </tr>
                   ) : (
-                    scopedInvoices.map((inv) => (
-                      <tr key={inv.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                        <td className="py-3 px-4 font-mono-tabular font-bold whitespace-nowrap">
-                          {inv.invoiceNumber}
-                          {inv.type === 'return' && <span className="text-rose-600 mr-1.5">(مرتجع)</span>}
-                        </td>
-                        <td className="py-3 px-4 tabular-nums text-slate-500 whitespace-nowrap">
-                          {formatDateTimeEn(inv.createdAt)}
-                        </td>
-                        <td className="py-3 px-4">
-                          <div>{branches.find((b) => b.id === inv.branchId)?.name}</div>
-                          <div className="text-[11px] text-slate-500">{inv.userName}</div>
-                        </td>
-                        <td className="py-3 px-4">{inv.customerName || 'عميل نقدي'}</td>
-                        <td className="py-3 px-4">
-                          <span
-                            className={
-                              inv.status === 'voided'
-                                ? 'text-rose-600 font-semibold'
-                                : 'text-emerald-700 dark:text-emerald-400 font-semibold'
-                            }
-                          >
-                            {inv.status === 'voided' ? 'ملغاة' : inv.status === 'held' ? 'معلّقة' : 'مكتملة'}
-                          </span>
-                          <span className="text-slate-400 mx-1">·</span>
-                          <span className={inv.syncStatus === 'pending' ? 'text-amber-600 font-semibold' : 'text-slate-500'}>
-                            {inv.syncStatus === 'pending'
-                              ? 'بانتظار المزامنة'
-                              : inv.syncStatus === 'conflict'
-                                ? 'تعارض'
-                                : 'متزامنة'}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 tabular-nums">
-                          {inv.discount > 0 ? (
-                            <span className="font-semibold text-amber-700 dark:text-amber-400">
-                              -{formatMoney(inv.discount)}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">{formatMoney(0)}</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 tabular-nums font-bold">{formatMoney(inv.netTotal)}</td>
-                        <td className="py-3 px-4 text-left whitespace-nowrap no-print">
-                          <div className="inline-flex items-center gap-2.5">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewInvoice(inv)}
-                              className="inline-flex items-center gap-1 text-teal-700 dark:text-teal-400 font-semibold hover:underline"
+                    scopedInvoices.map((inv) => {
+                      const cat = resolveInvoiceCategory(inv);
+                      const collectedAmt = Number(inv.collectedAmount ?? (cat === 'cash' ? inv.netTotal : 0));
+                      const remainingAmt = Math.max(0, Number((inv.netTotal - collectedAmt).toFixed(currentTenant.settings.decimals)));
+                      const canCollect =
+                        inv.status === 'completed' &&
+                        inv.type === 'sale' &&
+                        cat !== 'cash' &&
+                        remainingAmt > 0.001 &&
+                        can('accounting.receipt');
+
+                      return (
+                        <tr key={inv.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                          <td className="py-3 px-4 font-mono-tabular font-bold whitespace-nowrap">
+                            <div>
+                              {inv.invoiceNumber}
+                              {inv.type === 'return' && <span className="text-rose-600 mr-1.5">(مرتجع)</span>}
+                            </div>
+                            {inv.offlineInvoiceNumber && inv.offlineInvoiceNumber !== inv.invoiceNumber && (
+                              <div className="text-[10px] font-semibold text-amber-700 dark:text-amber-400 mt-0.5">
+                                أوفلاين: {inv.offlineInvoiceNumber}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 tabular-nums text-slate-500 whitespace-nowrap">
+                            {formatDateTimeEn(inv.createdAt)}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div>{branches.find((b) => b.id === inv.branchId)?.name}</div>
+                            <div className="text-[11px] text-slate-500">{inv.userName}</div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div>{inv.customerName || 'عميل نقدي'}</div>
+                            {(() => {
+                              const cust = inv.customerId ? customers.find((c) => c.id === inv.customerId) : undefined;
+                              const repName =
+                                inv.salesRepName ||
+                                salesReps.find((r) => r.id === (inv.salesRepId || cust?.salesRepId))?.name ||
+                                cust?.salesRepName;
+                              return repName ? (
+                                <div className="text-[11px] text-teal-700 dark:text-teal-400 font-semibold">
+                                  المندوب: {repName}
+                                </div>
+                              ) : null;
+                            })()}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <div
+                              className={`font-bold ${
+                                cat === 'credit'
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : cat === 'cash_under_collection'
+                                  ? 'text-sky-700 dark:text-sky-400'
+                                  : 'text-slate-700 dark:text-slate-200'
+                              }`}
                             >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>معاينة / طباعة</span>
-                            </button>
-                            {can('invoice.delete') && inv.status === 'completed' && (
-                              confirmVoidId === inv.id ? (
-                                <span className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      deleteOrVoidInvoice(inv.id);
-                                      setConfirmVoidId(null);
-                                    }}
-                                    className="px-2 py-0.5 rounded bg-rose-600 text-white text-[11px]"
-                                  >
-                                    تأكيد الإلغاء
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmVoidId(null)}
-                                    className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[11px]"
-                                  >
-                                    تراجع
-                                  </button>
-                                </span>
-                              ) : (
+                              {getInvoiceCategoryLabel(cat)}
+                            </div>
+                            {cat !== 'cash' && inv.type === 'sale' && (
+                              <div className="text-[10px] tabular-nums text-slate-500 mt-0.5">
+                                {remainingAmt <= 0.001
+                                  ? 'محصّلة بالكامل'
+                                  : `متبقي للتحصيل: ${formatMoney(remainingAmt)}`}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={
+                                inv.status === 'voided'
+                                  ? 'text-rose-600 font-semibold'
+                                  : 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                              }
+                            >
+                              {inv.status === 'voided' ? 'ملغاة' : inv.status === 'held' ? 'معلّقة' : 'مكتملة'}
+                            </span>
+                            <span className="text-slate-400 mx-1">·</span>
+                            <span className={inv.syncStatus === 'pending' ? 'text-amber-600 font-semibold' : 'text-slate-500'}>
+                              {inv.syncStatus === 'pending'
+                                ? 'بانتظار المزامنة'
+                                : inv.syncStatus === 'conflict'
+                                  ? 'تعارض'
+                                  : 'متزامنة'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 tabular-nums">
+                            {inv.discount > 0 ? (
+                              <span className="font-semibold text-amber-700 dark:text-amber-400">
+                                -{formatMoney(inv.discount)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">{formatMoney(0)}</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 tabular-nums font-bold">{formatMoney(inv.netTotal)}</td>
+                          <td className="py-3 px-4 text-left whitespace-nowrap no-print">
+                            <div className="inline-flex items-center gap-2.5">
+                              {canCollect && (
                                 <button
                                   type="button"
-                                  onClick={() => setConfirmVoidId(inv.id)}
-                                  className="inline-flex items-center gap-1 text-rose-600 font-semibold hover:underline"
+                                  onClick={() => {
+                                    setCollectingInvoice(inv);
+                                    setCollectChannel('cash');
+                                    setCollectAmount(remainingAmt.toFixed(currentTenant.settings.decimals));
+                                    setCollectNotes('');
+                                    setCollectDate(new Date().toISOString().slice(0, 10));
+                                  }}
+                                  className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-bold hover:underline"
                                 >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                  <span>إلغاء</span>
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>تحصيل (سند قبض)</span>
                                 </button>
-                              )
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setPreviewInvoice(inv)}
+                                className="inline-flex items-center gap-1 text-teal-700 dark:text-teal-400 font-semibold hover:underline"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>معاينة / طباعة</span>
+                              </button>
+                              {can('invoice.delete') && inv.status === 'completed' && (
+                                confirmVoidId === inv.id ? (
+                                  <span className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        deleteOrVoidInvoice(inv.id);
+                                        setConfirmVoidId(null);
+                                      }}
+                                      className="px-2 py-0.5 rounded bg-rose-600 text-white text-[11px]"
+                                    >
+                                      تأكيد الإلغاء
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmVoidId(null)}
+                                      className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[11px]"
+                                    >
+                                      تراجع
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmVoidId(inv.id)}
+                                    className="inline-flex items-center gap-1 text-rose-600 font-semibold hover:underline"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>إلغاء</span>
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -903,11 +1102,20 @@ export const InvoicesShiftsView: React.FC = () => {
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5 text-xs">
               {/* Header Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
-                <div>
-                  <div className="text-slate-500">الشركة / الفرع</div>
-                  <div className="font-bold mt-0.5">{currentTenant.name}</div>
-                  <div className="text-[11px] text-slate-500">
-                    {branches.find((b) => b.id === selectedZShift.branchId)?.name}
+                <div className="flex items-center gap-2.5">
+                  {currentTenant.settings.logoDataUrl && (
+                    <img
+                      src={currentTenant.settings.logoDataUrl}
+                      alt={currentTenant.name}
+                      className="w-10 h-10 rounded-lg bg-white p-0.5 object-contain border border-slate-200 shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-slate-500">الشركة / الفرع</div>
+                    <div className="font-bold mt-0.5 truncate">{currentTenant.name}</div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      {branches.find((b) => b.id === selectedZShift.branchId)?.name}
+                    </div>
                   </div>
                 </div>
                 <div>
@@ -982,11 +1190,27 @@ export const InvoicesShiftsView: React.FC = () => {
                     <span className="tabular-nums font-semibold">{formatMoney(selectedZShift.openingCash)}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-500">صافي المبيعات النقدية</span>
+                    <span className="text-slate-500">صافي المبيعات النقدية (بالدرج)</span>
                     <span className="tabular-nums text-emerald-700 dark:text-emerald-400">
                       +{formatMoney(zReportData.cashSales)}
                     </span>
                   </div>
+                  {zReportData.underCollectionSales !== 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">نقدية تحت التحصيل (خارج الدرج)</span>
+                      <span className="tabular-nums text-sky-700 dark:text-sky-400">
+                        {formatMoney(zReportData.underCollectionSales)}
+                      </span>
+                    </div>
+                  )}
+                  {zReportData.creditSales !== 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">مبيعات آجلة — ذمم (خارج الدرج)</span>
+                      <span className="tabular-nums text-amber-700 dark:text-amber-400">
+                        {formatMoney(zReportData.creditSales)}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span className="text-slate-500">مصروفات الوردية ({zReportData.shiftExpenses.length})</span>
                     <span className="tabular-nums text-rose-600">
@@ -1189,64 +1413,199 @@ export const InvoicesShiftsView: React.FC = () => {
 
       {/* Invoice Preview Modal */}
       {previewInvoice && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 print:static print:bg-transparent print:p-0">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-md p-5 space-y-4 print:border-0">
-            <div className="flex justify-between items-center no-print">
-              <h3 className="font-bold text-sm">معاينة الفاتورة {previewInvoice.invoiceNumber}</h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-4 print-modal-backdrop">
+          <div
+            className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full flex flex-col max-h-[92dvh] overflow-hidden print-modal-card ${
+              previewPrintFormat === 'a4' ? 'max-w-4xl' : 'max-w-md'
+            }`}
+          >
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 no-print">
+              <div className="flex items-center gap-2">
+                <h3 className="font-bold text-sm">معاينة الفاتورة {previewInvoice.invoiceNumber}</h3>
+                {isMandatoryA4Category(resolveInvoiceCategory(previewInvoice)) ? (
+                  <span className="text-[11px] font-bold text-amber-700 dark:text-amber-400">
+                    · A4 إجباري ({getInvoiceCategoryLabel(resolveInvoiceCategory(previewInvoice))})
+                  </span>
+                ) : (
+                  <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewPrintFormat('thermal')}
+                      className={`px-2.5 py-1 font-bold ${
+                        previewPrintFormat === 'thermal'
+                          ? 'bg-teal-700 text-white'
+                          : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      حرارية
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewPrintFormat('a4')}
+                      className={`px-2.5 py-1 font-bold ${
+                        previewPrintFormat === 'a4'
+                          ? 'bg-teal-700 text-white'
+                          : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      A4
+                    </button>
+                  </div>
+                )}
+              </div>
               <button type="button" onClick={() => setPreviewInvoice(null)}>
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-4 bg-white text-slate-900 rounded-lg border border-slate-200 text-xs space-y-2">
-              <div className="font-bold text-center">{currentTenant.name}</div>
-              <div className="text-center text-[11px] text-slate-500">
-                {branches.find((b) => b.id === previewInvoice.branchId)?.name} · الكاشير: {previewInvoice.userName}
-              </div>
-              <div className="text-center text-[10px] text-slate-400 tabular-nums">
-                {formatDateTimeEn(previewInvoice.createdAt)}
-              </div>
-              <div className="border-y border-dashed border-slate-300 py-2 space-y-1">
-                {previewInvoice.items.map((it, i) => (
-                  <div key={i} className="flex justify-between">
-                    <span>
-                      {it.productName} × {it.qty}
-                    </span>
-                    <span className="tabular-nums font-semibold">{formatMoney(it.lineTotal)}</span>
-                  </div>
-                ))}
-              </div>
-              <div className="space-y-1 text-[11px]">
-                <div className="flex justify-between">
-                  <span className="text-slate-500">الإجمالي الفرعي</span>
-                  <span className="tabular-nums">{formatMoney(previewInvoice.subtotal)}</span>
-                </div>
-                {previewInvoice.discount > 0 && (
-                  <div className="flex justify-between text-amber-700 font-semibold">
-                    <span>الخصم</span>
-                    <span className="tabular-nums">-{formatMoney(previewInvoice.discount)}</span>
-                  </div>
-                )}
-                <div className="flex justify-between">
-                  <span className="text-slate-500">الضريبة</span>
-                  <span className="tabular-nums">{formatMoney(previewInvoice.tax)}</span>
-                </div>
-                <div className="flex justify-between font-bold text-sm pt-1 border-t border-slate-200">
-                  <span>الصافي</span>
-                  <span className="tabular-nums">{formatMoney(previewInvoice.netTotal)}</span>
-                </div>
-              </div>
-              <div className="flex justify-center pt-2">
-                <BarcodeSvg value={previewInvoice.invoiceNumber} height={32} width={1.3} fontSize={9} />
-              </div>
+            <div className="p-4 sm:p-5 bg-slate-100 dark:bg-slate-950 overflow-y-auto print-scroll-area print:bg-white print:p-0">
+              <InvoicePrintDocument
+                invoice={previewInvoice}
+                tenant={currentTenant}
+                branch={branches.find((b) => b.id === previewInvoice.branchId)}
+                customers={customers}
+                salesReps={salesReps}
+                overrideFormat={previewPrintFormat}
+              />
             </div>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="w-full py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 no-print"
+            <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 no-print">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex-1 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-teal-800"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>{previewPrintFormat === 'a4' ? 'طباعة الفاتورة (A4)' : 'إعادة طباعة الإيصال'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewInvoice(null)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+              >
+                إغلاق
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Collect Credit / Under-Collection Invoice Modal (Receipt Voucher) */}
+      {collectingInvoice && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 no-print">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-md overflow-hidden shadow-xl">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100">
+                  تحصيل فاتورة وإصدار سند قبض
+                </h3>
+                <div className="text-[11px] text-slate-500 mt-0.5 font-mono-tabular">
+                  {collectingInvoice.invoiceNumber} · {getInvoiceCategoryLabel(resolveInvoiceCategory(collectingInvoice))}
+                </div>
+              </div>
+              <button type="button" onClick={() => setCollectingInvoice(null)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const ok = collectInvoice(collectingInvoice.id, {
+                  channel: collectChannel,
+                  amount: parseFloat(collectAmount) || 0,
+                  notes: collectNotes,
+                  createdAt: collectDate ? `${collectDate}T12:00:00` : undefined,
+                });
+                if (ok) {
+                  setCollectingInvoice(null);
+                }
+              }}
+              className="p-5 space-y-3.5 text-xs"
             >
-              <Printer className="w-3.5 h-3.5" />
-              <span>إعادة طباعة</span>
-            </button>
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">العميل:</span>
+                  <span className="font-bold">{collectingInvoice.customerName || 'عميل نقدي'}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">إجمالي الفاتورة:</span>
+                  <span className="font-bold tabular-nums">{formatMoney(collectingInvoice.netTotal)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">المحصّل سابقاً:</span>
+                  <span className="font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                    {formatMoney(collectingInvoice.collectedAmount || 0)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block mb-1 text-slate-500 font-semibold">جهة الإيداع</label>
+                  <select
+                    value={collectChannel}
+                    onChange={(e) => setCollectChannel(e.target.value as 'cash' | 'bank')}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
+                  >
+                    <option value="cash">الصندوق النقدي (120101)</option>
+                    <option value="bank">الحساب البنكي (120201)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block mb-1 text-slate-500 font-semibold">تاريخ السند</label>
+                  <input
+                    type="date"
+                    value={collectDate}
+                    onChange={(e) => setCollectDate(e.target.value)}
+                    required
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block mb-1 text-slate-500 font-semibold">
+                  المبلغ المحصّل ({currentTenant.settings.currency})
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0.001"
+                  max={Math.max(0.001, collectingInvoice.netTotal - (collectingInvoice.collectedAmount || 0))}
+                  value={collectAmount}
+                  onChange={(e) => setCollectAmount(e.target.value)}
+                  required
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-bold tabular-nums text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block mb-1 text-slate-500 font-semibold">بيان / ملاحظة سند القبض</label>
+                <input
+                  type="text"
+                  value={collectNotes}
+                  onChange={(e) => setCollectNotes(e.target.value)}
+                  placeholder="مثال: استلام قيمة الفاتورة من المندوب أو تحويل بنكي"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                />
+              </div>
+
+              <div className="flex items-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCollectingInvoice(null)}
+                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-bold flex items-center justify-center gap-1.5"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>اعتماد التحصيل وإصدار سند قبض</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

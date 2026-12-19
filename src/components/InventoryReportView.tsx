@@ -154,14 +154,6 @@ export const InventoryReportView: React.FC = () => {
           >
             تقارير المخازن
           </button>
-          {can('accounting.view') && (
-            <button
-              onClick={() => setActiveTab('accounting_report')}
-              className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
-            >
-              المحاسبي الموحد
-            </button>
-          )}
         </div>
       </div>
 

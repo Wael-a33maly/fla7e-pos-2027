@@ -1,10 +1,21 @@
 import React, { useState } from 'react';
 import { Check, Copy, Download, FileCode2 } from 'lucide-react';
 import { LARAVEL_BLUEPRINT_SECTIONS } from '../data/laravelBlueprint';
+import { usePos } from '../context/PosContext';
 
 export const LaravelBlueprintView: React.FC = () => {
+  const { can } = usePos();
   const [activeId, setActiveId] = useState(LARAVEL_BLUEPRINT_SECTIONS[0].id);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  if (!can('settings.manage')) {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center space-y-2">
+        <p className="text-base font-bold text-rose-600 dark:text-rose-400">ليست لديك صلاحية الوصول إلى المعمارية التقنية</p>
+        <p className="text-xs text-slate-500">تتطلب هذه الشاشة صلاحية إدارة إعدادات النظام.</p>
+      </div>
+    );
+  }
 
   const activeSection = LARAVEL_BLUEPRINT_SECTIONS.find((s) => s.id === activeId) || LARAVEL_BLUEPRINT_SECTIONS[0];
 

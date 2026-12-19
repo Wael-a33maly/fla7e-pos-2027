@@ -3,8 +3,18 @@ import { v4 as uuidv4 } from 'uuid';
 import { INITIAL_SEED } from '../data/seedData';
 import { cacheTenantBundleOffline, getOrCreateDeviceId, offlineDb } from '../db/dexieDb';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
-import { DEFAULT_ROLE_TEMPLATES, hasPermission } from '../services/permissions';
+import { DEFAULT_ROLE_TEMPLATES, ROLE_PERMISSIONS, hasPermission } from '../services/permissions';
 import { enqueueOfflineOperation, getPendingSyncItems, processSyncQueue } from '../services/syncEngine';
+import { mergeInvoicePrintTemplates, resolveInvoiceCategory } from '../services/printTemplates';
+import { classifyPaymentMethodType } from '../utils/accountingEngine';
+import {
+  applyWarehouseStockChange,
+  buildDefaultWarehouseForBranch,
+  getVariantWarehouseStock,
+  normalizeWarehousesForBranches,
+  reconcileProductsWithWarehouses,
+  resolveDefaultWarehouseForBranch,
+} from '../utils/warehouseHelpers';
 import {
   AccountingVoucher,
   ApiKeyRecord,
@@ -26,12 +36,15 @@ import {
   PushRule,
   PushSubscriptionRecord,
   RoleTemplate,
+  SalesRep,
+  SalesRepCommissionScheme,
   Shift,
   Supplier,
   SyncQueueItem,
   Tenant,
   Unit,
   User,
+  Warehouse,
   WarehouseInvoice,
   WebhookRecord,
 } from '../types/pos';
@@ -47,6 +60,7 @@ export type NavTab =
   | 'warehouse_report'
   | 'accounting'
   | 'accounting_report'
+  | 'sales_reps'
   | 'expenses'
   | 'reports'
   | 'sales_report'
@@ -57,6 +71,7 @@ export type NavTab =
   | 'super_admin'
   | 'users'
   | 'settings'
+  | 'print_templates'
   | 'blueprint';
 
 interface ToastMessage {
@@ -79,6 +94,7 @@ interface PosContextValue {
   branches: Branch[];
   currentBranch: Branch;
   switchBranch: (branchId: string) => void;
+  warehouses: Warehouse[];
   users: User[];
   currentUser: User;
   switchUser: (userId: string) => void;
@@ -93,12 +109,15 @@ interface PosContextValue {
   addRoleTemplate: (name: string, description: string, permissions: PermissionKey[]) => void;
   updateRoleTemplate: (id: string, name: string, description: string, permissions: PermissionKey[]) => void;
   deleteRoleTemplate: (id: string) => void;
+  resetRoleTemplatesAndUsers: (syncExistingUsers?: boolean) => void;
   can: (permission: PermissionKey) => boolean;
 
   categories: Category[];
   units: Unit[];
   products: Product[];
   paymentMethods: PaymentMethod[];
+  salesReps: SalesRep[];
+  salesRepCommissionSchemes: SalesRepCommissionScheme[];
   customers: Customer[];
   shifts: Shift[];
   invoices: Invoice[];
@@ -141,18 +160,39 @@ interface PosContextValue {
   holdInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt' | 'status'>) => void;
   resumeHeldInvoice: (invoiceId: string) => Invoice | null;
   deleteOrVoidInvoice: (invoiceId: string) => void;
-  addQuickCustomer: (name: string, phone: string) => Customer;
+  addQuickCustomer: (
+    name: string,
+    phone: string,
+    extra?: { accountNumber?: string; address?: string; salesRepId?: string }
+  ) => Customer;
   upsertCustomer: (customer: Customer) => void;
   deleteCustomer: (customerId: string) => void;
+  upsertSalesRep: (rep: SalesRep) => void;
+  deleteSalesRep: (repId: string) => void;
+  upsertCommissionScheme: (scheme: SalesRepCommissionScheme) => void;
+  deleteCommissionScheme: (schemeId: string) => void;
   addExpense: (category: string, description: string, amount: number, shiftId: string) => boolean;
   deleteExpense: (expenseId: string) => void;
   addExpenseCategory: (name: string) => boolean;
   deleteExpenseCategory: (name: string) => void;
   addAccountingVoucher: (
-    voucher: Omit<AccountingVoucher, 'id' | 'tenantId' | 'createdAt' | 'userId' | 'userName'>
+    voucher: Omit<AccountingVoucher, 'id' | 'tenantId' | 'createdAt' | 'userId' | 'userName'> & {
+      createdAt?: string;
+    }
   ) => AccountingVoucher | null;
   deleteAccountingVoucher: (voucherId: string) => void;
+  collectInvoice: (
+    invoiceId: string,
+    params: { channel: 'cash' | 'bank'; amount: number; notes?: string; createdAt?: string }
+  ) => AccountingVoucher | null;
   upsertProduct: (product: Product) => void;
+  importProductsBulk: (payload: {
+    nextProducts: Product[];
+    newCategories?: Category[];
+    newUnits?: Unit[];
+    addedCount: number;
+    updatedCount: number;
+  }) => void;
   deleteProduct: (productId: string) => void;
   deleteVariantSafely: (productId: string, variantId: string) => void;
   upsertCategory: (cat: Category) => void;
@@ -161,6 +201,8 @@ interface PosContextValue {
   deleteUnit: (unitId: string) => void;
   upsertBranch: (branch: Branch) => void;
   deleteBranch: (branchId: string) => void;
+  upsertWarehouse: (warehouse: Warehouse) => void;
+  deleteWarehouse: (warehouseId: string) => void;
   addPurchase: (purchase: Omit<PurchaseInvoice, 'id' | 'tenantId' | 'createdAt' | 'userId'>) => boolean;
   updatePurchase: (purchase: PurchaseInvoice) => boolean;
   deletePurchase: (purchaseId: string) => void;
@@ -177,6 +219,8 @@ interface PosContextValue {
   logPrintJob: (job: Omit<PrintJob, 'id' | 'tenantId' | 'createdAt'>) => void;
   markNotificationRead: (id: string) => void;
   markAllNotificationsRead: () => void;
+  deleteNotification: (id: string) => void;
+  clearReadNotifications: () => void;
   togglePushRule: (event: NotificationEventType) => void;
   triggerNotification: (type: NotificationEventType, title: string, body: string, deepLinkView?: string) => void;
   revokePushSubscription: (subId: string) => void;
@@ -216,6 +260,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [tenants, setTenants] = useState<Tenant[]>(INITIAL_SEED.tenants);
   const [currentTenantId, setCurrentTenantId] = useState<string>(INITIAL_SEED.tenants[0].id);
   const [branches, setBranches] = useState<Branch[]>(INITIAL_SEED.branches);
+  const [warehouses, setWarehouses] = useState<Warehouse[]>(INITIAL_SEED.warehouses);
   const [currentBranchId, setCurrentBranchId] = useState<string>(INITIAL_SEED.branches[0].id);
   const [users, setUsers] = useState<User[]>(INITIAL_SEED.users);
   const [currentUserId, setCurrentUserId] = useState<string>(
@@ -224,12 +269,27 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => localStorage.getItem('mizan_logged_in') !== '0');
   const sessionIdRef = useRef<string>(localStorage.getItem('mizan_session_id') || '');
   const sessionRegisteredRef = useRef<boolean>(false);
-  const [roleTemplates, setRoleTemplates] = useState<RoleTemplate[]>(DEFAULT_ROLE_TEMPLATES);
+  const syncInFlightRef = useRef<boolean>(false);
+  const [roleTemplates, setRoleTemplates] = useState<RoleTemplate[]>(() => {
+    try {
+      const raw = localStorage.getItem('mizan_role_templates_v2');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore invalid storage
+    }
+    return DEFAULT_ROLE_TEMPLATES;
+  });
 
   const [categories, setCategories] = useState<Category[]>(INITIAL_SEED.categories);
   const [units, setUnits] = useState<Unit[]>(INITIAL_SEED.units);
   const [products, setProducts] = useState<Product[]>(INITIAL_SEED.products);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>(INITIAL_SEED.paymentMethods);
+  const [salesReps, setSalesReps] = useState<SalesRep[]>(INITIAL_SEED.salesReps);
   const [customers, setCustomers] = useState<Customer[]>(INITIAL_SEED.customers);
   const [shifts, setShifts] = useState<Shift[]>(INITIAL_SEED.shifts);
   const [invoices, setInvoices] = useState<Invoice[]>(INITIAL_SEED.invoices);
@@ -331,12 +391,19 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (d.tenant) {
             setTenants((prev) => prev.map((t) => (t.id === d.tenant.id ? d.tenant : t)));
           }
-          setBranches(d.branches || []);
+          const loadedBranches: Branch[] = d.branches || [];
+          const whNorm = normalizeWarehousesForBranches(d.warehouses, loadedBranches);
+          const loadedWarehouses = whNorm.warehouses;
+          const prodRec = reconcileProductsWithWarehouses(d.products || [], loadedWarehouses, loadedBranches);
+
+          setBranches(loadedBranches);
+          setWarehouses(loadedWarehouses);
           setUsers(d.users || []);
           setCategories(d.categories || []);
           setUnits(d.units || []);
-          setProducts(d.products || []);
+          setProducts(prodRec.products);
           setPaymentMethods(d.paymentMethods || []);
+          setSalesReps(d.salesReps || INITIAL_SEED.salesReps);
           setCustomers(d.customers || []);
           setShifts(d.shifts || []);
           setInvoices(d.invoices || []);
@@ -347,7 +414,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setAccountingVouchers(d.accountingVouchers || []);
           setLabelTemplates(d.labelTemplates || []);
           setPrintJobs(d.printJobs || []);
-          if (d.pushRules) setPushRules(d.pushRules);
+          if (d.pushRules && Array.isArray(d.pushRules)) {
+            const existingEvents = new Set(d.pushRules.map((r: PushRule) => r.event));
+            const missingDefaults = INITIAL_SEED.pushRules.filter((r) => !existingEvents.has(r.event));
+            setPushRules([...d.pushRules, ...missingDefaults]);
+          }
           setPushSubscriptions(d.pushSubscriptions || []);
           setNotifications(d.notifications || []);
           setApiKeys(d.apiKeys || []);
@@ -355,8 +426,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setAuditLogs(d.auditLogs || []);
           setConflicts(d.conflicts || []);
 
-          if (d.branches?.length) {
-            setCurrentBranchId((prev) => (d.branches.some((b: Branch) => b.id === prev) ? prev : d.branches[0].id));
+          if (loadedBranches.length) {
+            setCurrentBranchId((prev) => (loadedBranches.some((b: Branch) => b.id === prev) ? prev : loadedBranches[0].id));
           }
           if (d.users?.length) {
             setCurrentUserId((prev) => {
@@ -367,11 +438,13 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           await cacheTenantBundleOffline({
             tenantId,
-            products: d.products || [],
+            products: prodRec.products,
             categories: d.categories || [],
             units: d.units || [],
-            branches: d.branches || [],
+            branches: loadedBranches,
+            warehouses: loadedWarehouses,
             paymentMethods: d.paymentMethods || [],
+            salesReps: d.salesReps || INITIAL_SEED.salesReps,
             customers: d.customers || [],
             shifts: d.shifts || [],
             invoices: d.invoices || [],
@@ -386,26 +459,34 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     // Offline fallback from IndexedDB
-    const [p, c, u, b, pm, cu, sh, inv, tpl, ntf] = await Promise.all([
+    const [p, c, u, b, wh, pm, sr, cu, sh, inv, tpl, ntf] = await Promise.all([
       offlineDb.products.where('tenantId').equals(tenantId).toArray(),
       offlineDb.categories.where('tenantId').equals(tenantId).toArray(),
       offlineDb.units.where('tenantId').equals(tenantId).toArray(),
       offlineDb.branches.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.warehouses.where('tenantId').equals(tenantId).toArray(),
       offlineDb.paymentMethods.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.salesReps.where('tenantId').equals(tenantId).toArray(),
       offlineDb.customers.where('tenantId').equals(tenantId).toArray(),
       offlineDb.shifts.where('tenantId').equals(tenantId).toArray(),
       offlineDb.invoices.where('tenantId').equals(tenantId).toArray(),
       offlineDb.labelTemplates.where('tenantId').equals(tenantId).toArray(),
       offlineDb.notifications.where('tenantId').equals(tenantId).toArray(),
     ]);
-    if (p.length) setProducts(p);
-    if (c.length) setCategories(c);
-    if (u.length) setUnits(u);
     if (b.length) {
       setBranches(b);
       setCurrentBranchId(b[0].id);
     }
+    const effectiveBranches = b.length ? b : INITIAL_SEED.branches;
+    const whNorm = normalizeWarehousesForBranches(wh.length ? wh : undefined, effectiveBranches);
+    if (wh.length) setWarehouses(whNorm.warehouses);
+    if (p.length) {
+      setProducts(reconcileProductsWithWarehouses(p, whNorm.warehouses, effectiveBranches).products);
+    }
+    if (c.length) setCategories(c);
+    if (u.length) setUnits(u);
     if (pm.length) setPaymentMethods(pm);
+    if (sr.length) setSalesReps(sr);
     if (cu.length) setCustomers(cu);
     if (sh.length) setShifts(sh);
     if (inv.length) setInvoices(inv);
@@ -418,9 +499,24 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     hydrateTenant(currentTenantId);
   }, [currentTenantId, hydrateTenant, refreshAllTenants]);
 
-  const currentTenant = useMemo(
-    () => tenants.find((t) => t.id === currentTenantId) || tenants[0],
-    [tenants, currentTenantId]
+  const currentTenant = useMemo(() => {
+    const raw = tenants.find((t) => t.id === currentTenantId) || tenants[0];
+    if (!raw) return raw;
+    return {
+      ...raw,
+      settings: {
+        ...raw.settings,
+        invoiceSystemMode: raw.settings.invoiceSystemMode || 'thermal_only',
+        defaultPrintFormat: raw.settings.defaultPrintFormat || 'thermal',
+        invoicePrintTemplates: mergeInvoicePrintTemplates(raw.settings.invoicePrintTemplates),
+        salesRepCommissionSchemes: raw.settings.salesRepCommissionSchemes || [],
+      },
+    };
+  }, [tenants, currentTenantId]);
+
+  const salesRepCommissionSchemes = useMemo(
+    () => currentTenant?.settings?.salesRepCommissionSchemes || [],
+    [currentTenant]
   );
 
   const currentUser = useMemo(
@@ -471,14 +567,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const canAccessRecord = useCallback(
     (record: { userId?: string; branchId?: string }) => {
-      if (isSuperAdmin) return true;
-      if (isBranchManager) {
+      if (isSuperAdmin || currentUser.role === 'tenant_admin') return true;
+      if (currentUser.role === 'branch_manager' || can('invoice.view_all')) {
         return !record.branchId || record.branchId === currentBranch.id;
       }
       if (record.branchId && record.branchId !== currentBranch.id) return false;
-      return record.userId === currentUser.id;
+      return Boolean(record.userId && record.userId === currentUser.id);
     },
-    [currentBranch.id, currentUser.id, isBranchManager, isSuperAdmin]
+    [can, currentBranch.id, currentUser.id, currentUser.role, isSuperAdmin]
   );
 
   const forceRemoteLogout = useCallback(
@@ -655,6 +751,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [currentUserId, isOnline]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('mizan_role_templates_v2', JSON.stringify(roleTemplates));
+    } catch {
+      // ignore storage quota
+    }
+  }, [roleTemplates]);
+
   const addRoleTemplate = useCallback((name: string, description: string, permissions: PermissionKey[]) => {
     if (!isSuperAdmin) {
       notifyToast('error', 'فقط السوبر أدمن يمكنه إنشاء قوالب الصلاحيات.');
@@ -729,6 +833,34 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [currentTenant.id, currentUserId, forceRemoteLogout, isOnline]
   );
 
+  const resetRoleTemplatesAndUsers = useCallback(
+    (syncExistingUsers = false) => {
+      if (!isSuperAdmin) {
+        notifyToast('error', 'فقط السوبر أدمن يمكنه إعادة ضبط نظام الصلاحيات.');
+        return;
+      }
+      setRoleTemplates((prev) => {
+        const customOnly = prev.filter((t) => !t.isSystem);
+        return [...DEFAULT_ROLE_TEMPLATES, ...customOnly];
+      });
+      if (syncExistingUsers) {
+        const syncedUsers = users.map((u) => ({
+          ...u,
+          customPermissions: [...ROLE_PERMISSIONS[u.role]],
+        }));
+        setUsers(syncedUsers);
+        persistSnapshotToServer({ users: syncedUsers });
+      }
+      notifyToast(
+        'success',
+        syncExistingUsers
+          ? 'تم إعادة ضبط جميع قوالب الأدوار ومزامنة صلاحيات كافة المستخدمين بنجاح.'
+          : 'تمت استعادة الصلاحيات الافتراضية المحدثة لجميع قوالب النظام.'
+      );
+    },
+    [isSuperAdmin, notifyToast, persistSnapshotToServer, users]
+  );
+
   const triggerNotification = useCallback(
     (type: NotificationEventType, title: string, body: string, deepLinkView = 'dashboard') => {
       const rule = pushRules.find((r) => r.event === type);
@@ -774,26 +906,34 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       notifyToast('warning', 'الاتصال غير متاح حالياً — ستتم المزامنة تلقائياً فور عودة الإنترنت.');
       return;
     }
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
     setIsSyncing(true);
-    const res = await processSyncQueue(currentTenant.id);
-    await refreshSyncQueue(currentTenant.id);
-    if (res.conflicts.length > 0) {
-      setConflicts(res.conflicts);
-      notifyToast('warning', `تم رصد ${res.conflicts.length} تعارض أثناء المزامنة (الخادم هو المصدر النهائي).`);
+    try {
+      const res = await processSyncQueue(currentTenant.id);
+      await refreshSyncQueue(currentTenant.id);
+      if (res.conflicts.length > 0) {
+        setConflicts(res.conflicts);
+        notifyToast('warning', `تم رصد ${res.conflicts.length} تعارض أثناء المزامنة (الخادم هو المصدر النهائي).`);
+      }
+      if (res.errorMessage) {
+        notifyToast('error', res.errorMessage);
+        triggerNotification('sync.failed', 'فشل مزامنة العمليات', res.errorMessage, 'dashboard');
+      } else if (res.syncedCount > 0 || res.duplicateCount > 0) {
+        if (res.syncedCount > 0) {
+          notifyToast('success', `تمت مزامنة ${res.syncedCount} عملية معلّقة مع الخادم بنجاح وربطها بالورديات.`);
+        }
+        await hydrateTenant(currentTenant.id);
+      }
+    } finally {
+      syncInFlightRef.current = false;
+      setIsSyncing(false);
     }
-    if (res.errorMessage) {
-      notifyToast('error', res.errorMessage);
-      triggerNotification('sync.failed', 'فشل مزامنة العمليات', res.errorMessage, 'dashboard');
-    } else if (res.syncedCount > 0) {
-      notifyToast('success', `تمت مزامنة ${res.syncedCount} عملية معلّقة مع الخادم بنجاح.`);
-      await hydrateTenant(currentTenant.id);
-    }
-    setIsSyncing(false);
   }, [currentTenant.id, hydrateTenant, isOnline, notifyToast, refreshSyncQueue, triggerNotification]);
 
   // Auto-sync when connectivity returns
   useEffect(() => {
-    if (isOnline && syncQueueItems.length > 0 && !isSyncing) {
+    if (isOnline && syncQueueItems.length > 0 && !isSyncing && !syncInFlightRef.current) {
       syncNow();
     }
   }, [isOnline, syncQueueItems.length, isSyncing, syncNow]);
@@ -869,6 +1009,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (openingCash: number): Promise<Shift | null> => {
       if (!can('shift.open')) {
         notifyToast('error', 'ليس لديك صلاحية فتح وردية.');
+        return null;
+      }
+      if (!isSuperAdmin && currentUser.branchId !== 'all' && currentBranch.id !== currentUser.branchId) {
+        notifyToast('error', 'غير مصرح لك بفتح وردية خارج فرعك المعتمد.');
         return null;
       }
       if (openingCash < 0 || Number.isNaN(openingCash)) {
@@ -950,6 +1094,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       const target = shifts.find((s) => s.id === shiftId);
       if (!target) return false;
+      if (!isSuperAdmin && target.branchId !== currentBranch.id) {
+        notifyToast('error', 'غير مصرح لك بإغلاق وردية تابعة لفرع آخر.');
+        return false;
+      }
       if (!isSuperAdmin && target.userId !== currentUser.id && !(isBranchManager && target.branchId === currentBranch.id)) {
         notifyToast('error', 'غير مصرح لك بإغلاق وردية مستخدم آخر.');
         return false;
@@ -958,18 +1106,71 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('error', 'لا يمكن تعديل وردية مغلقة إطلاقاً.');
         return false;
       }
+      if (closingCash < 0 || Number.isNaN(closingCash)) {
+        notifyToast('error', 'يرجى إدخال رصيد صندوق فعلي صحيح (صفر أو أكبر).');
+        return false;
+      }
+
+      // Reconcile shift totals from all linked branch invoices (including offline-created ones) and expenses
+      const linkedInvoices = invoices.filter(
+        (i) => i.shiftId === shiftId && i.branchId === target.branchId && i.status === 'completed'
+      );
+      const linkedExpenses = expenses.filter(
+        (e) => e.shiftId === shiftId && e.branchId === target.branchId
+      );
+      const hasVoidedInvoices = invoices.some(
+        (i) => i.shiftId === shiftId && i.branchId === target.branchId && i.status === 'voided'
+      );
+      const hasLiveEvents = target.events.some(
+        (ev) => ev.type === 'sale' || ev.type === 'return' || ev.type === 'expense'
+      );
+
+      let calcSales = 0;
+      let calcReturns = 0;
+      let calcCashNet = 0;
+      for (const inv of linkedInvoices) {
+        const cashAmt = inv.payments
+          .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods) === 'cash')
+          .reduce((s, p) => s + p.amount, 0);
+        if (inv.type === 'return') {
+          calcReturns += inv.netTotal;
+          calcCashNet -= cashAmt;
+        } else {
+          calcSales += inv.netTotal;
+          calcCashNet += cashAmt;
+        }
+      }
+      const calcExpenses = linkedExpenses.reduce((s, e) => s + e.amount, 0);
+      const useSeedTotalsFallback = linkedInvoices.length === 0 && !hasVoidedInvoices && !hasLiveEvents;
+      const useSeedExpensesFallback = linkedExpenses.length === 0 && !hasLiveEvents;
+
+      const reconciledSales = Number((useSeedTotalsFallback ? target.totalSales : calcSales).toFixed(3));
+      const reconciledReturns = Number((useSeedTotalsFallback ? target.totalReturns : calcReturns).toFixed(3));
+      const reconciledExpenses = Number((useSeedExpensesFallback ? target.totalExpenses : calcExpenses).toFixed(3));
+      const reconciledCount = useSeedTotalsFallback ? target.invoiceCount : linkedInvoices.length;
+      const reconciledExpectedCash = Number(
+        (useSeedTotalsFallback && useSeedExpensesFallback
+          ? target.expectedCash
+          : target.openingCash + calcCashNet - reconciledExpenses
+        ).toFixed(3)
+      );
 
       const closedShift: Shift = {
         ...target,
+        totalSales: reconciledSales,
+        totalReturns: reconciledReturns,
+        totalExpenses: reconciledExpenses,
+        invoiceCount: reconciledCount,
+        expectedCash: reconciledExpectedCash,
         status: 'closed',
         closingCash,
         closedAt: new Date().toISOString(),
         events: [
           ...target.events,
           {
-            id: `ev_${Date.now()}`,
+            id: `ev_close_${shiftId}`,
             type: 'closed',
-            description: `إغلاق الوردية بمبلغ فعلي ${formatMoney(closingCash)} (المتوقع ${formatMoney(target.expectedCash)})`,
+            description: `إغلاق الوردية بمبلغ فعلي ${formatMoney(closingCash)} (المتوقع ${formatMoney(reconciledExpectedCash)})`,
             amount: closingCash,
             createdAt: new Date().toISOString(),
           },
@@ -979,19 +1180,31 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const nextShifts = shifts.map((s) => (s.id === shiftId ? closedShift : s));
       setShifts(nextShifts);
       await offlineDb.shifts.put(closedShift);
-      await persistSnapshotToServer({ shifts: nextShifts });
+      if (!isOnline) {
+        await enqueueOfflineOperation({
+          uuid: uuidv4(),
+          tenantId: currentTenant.id,
+          entityType: 'shift',
+          payload: closedShift,
+          deviceId,
+          createdAt: new Date().toISOString(),
+        });
+        await refreshSyncQueue(currentTenant.id);
+      } else {
+        await persistSnapshotToServer({ shifts: nextShifts });
+      }
 
-      const diff = closingCash - target.expectedCash;
+      const diff = closingCash - reconciledExpectedCash;
       notifyToast('success', `تم إغلاق الوردية نهائياً. الفارق: ${formatMoney(diff)}`);
       triggerNotification(
         'shift.closed',
         'إغلاق وردية',
-        `أغلق ${target.userName} الوردية بمبيعات ${formatMoney(target.totalSales)} وفارق ${formatMoney(diff)}`,
+        `أغلق ${target.userName} الوردية بمبيعات ${formatMoney(reconciledSales)} وفارق ${formatMoney(diff)}`,
         'invoices'
       );
       return true;
     },
-    [can, currentBranch.id, currentUser.id, formatMoney, isBranchManager, isSuperAdmin, notifyToast, persistSnapshotToServer, shifts, triggerNotification]
+    [can, currentBranch.id, currentTenant.id, currentUser.id, deviceId, expenses, formatMoney, invoices, isBranchManager, isOnline, isSuperAdmin, notifyToast, paymentMethods, persistSnapshotToServer, refreshSyncQueue, shifts, triggerNotification]
   );
 
   const completeInvoice = useCallback(
@@ -1010,29 +1223,51 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('error', 'ليس لديك صلاحية منح خصم على الفاتورة.');
         return null;
       }
+      if (!isSuperAdmin && draft.branchId !== currentBranch.id) {
+        notifyToast('error', 'لا يمكنك إصدار فاتورة خارج فرعك المعتمد.');
+        return null;
+      }
       const targetShift = shifts.find((s) => s.id === draft.shiftId);
       if (!targetShift || targetShift.status === 'closed') {
         notifyToast('error', 'لا يمكن إصدار فاتورة بدون وردية مفتوحة صالحة.');
+        return null;
+      }
+      if (targetShift.branchId !== draft.branchId) {
+        notifyToast('error', 'الوردية المختارة لا تنتمي إلى نفس الفرع.');
         return null;
       }
       if (!isSuperAdmin && targetShift.userId !== currentUser.id) {
         notifyToast('error', 'لا يمكن إصدار فاتورة على وردية مستخدم آخر.');
         return null;
       }
+      if (draft.type === 'return' && draft.parentInvoiceId) {
+        const origInv = invoices.find((x) => x.id === draft.parentInvoiceId);
+        if (origInv && origInv.branchId !== draft.branchId) {
+          notifyToast('error', 'لا يمكن عمل مرتجع لفاتورة تابعة لفرع آخر.');
+          return null;
+        }
+      }
+
+      const resolvedSaleWh =
+        (draft.warehouseId ? warehouses.find((w) => w.id === draft.warehouseId) : undefined) ||
+        resolveDefaultWarehouseForBranch(warehouses, draft.branchId, 'pos') ||
+        resolveDefaultWarehouseForBranch(warehouses, draft.branchId);
+      const saleWhId = resolvedSaleWh?.id || draft.warehouseId;
+      const saleWhName = resolvedSaleWh?.name || draft.warehouseName;
 
       const allowNegative = Boolean(currentTenant.settings.allowNegativeStock);
       if (draft.type === 'sale' && !allowNegative) {
         for (const item of draft.items) {
           const prod = products.find((p) => p.id === item.productId);
           const v = prod?.variants.find((vr) => vr.id === item.variantId);
-          const available = v?.stockByBranch[draft.branchId] ?? 0;
+          const available = v ? getVariantWarehouseStock(v, saleWhId, draft.branchId, warehouses) : 0;
           const requestedQty = draft.items
             .filter((it) => it.productId === item.productId && it.variantId === item.variantId)
             .reduce((s, it) => s + it.qty, 0);
           if (requestedQty > available + 0.0001) {
             notifyToast(
               'error',
-              `الكمية المطلوبة من "${item.productName} (${item.variantName})" تتجاوز المتوفر (${available}). يمكنك تفعيل البيع بالسالب من الإعدادات.`
+              `الكمية المطلوبة من "${item.productName} (${item.variantName})" تتجاوز المتوفر (${available}) في ${saleWhName || currentBranch.name}. يمكنك تفعيل البيع بالسالب من الإعدادات.`
             );
             return null;
           }
@@ -1041,18 +1276,26 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const uuid = uuidv4();
       const createdAt = new Date().toISOString();
+      const singleInvoiceMode = Boolean(currentTenant.settings.offlineSingleInvoiceNumber);
+      const offlineNumberTag = !isOnline && !singleInvoiceMode
+        ? (draft.offlineInvoiceNumber || draft.invoiceNumber)
+        : undefined;
+
       const fullInvoice: Invoice = {
         ...draft,
-        id: `inv_${Date.now().toString(36)}`,
+        warehouseId: saleWhId,
+        warehouseName: saleWhName,
+        id: `inv_${Date.now().toString(36)}_${uuid.slice(0, 4)}`,
         uuid,
         tenantId: currentTenant.id,
+        offlineInvoiceNumber: offlineNumberTag,
         deviceId,
         createdOffline: !isOnline,
         syncStatus: isOnline ? 'synced' : 'pending',
         createdAt,
       };
 
-      // Update inventory locally & check low/negative stock
+      // Update inventory locally (warehouse-scoped + synced branch total) & check low/negative stock
       const nextProducts = products.map((prod) => {
         const matchingItems = fullInvoice.items.filter((it) => it.productId === prod.id);
         if (!matchingItems.length) return prod;
@@ -1063,28 +1306,30 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               .filter((it) => it.variantId === v.id)
               .reduce((s, it) => s + it.qty, 0);
             if (!qtyTotal) return v;
-            const currentQty = v.stockByBranch[fullInvoice.branchId] ?? 0;
             const delta = fullInvoice.type === 'return' ? qtyTotal : -qtyTotal;
-            const rawNext = Number((currentQty + delta).toFixed(3));
-            const nextQty = fullInvoice.type === 'sale' && !allowNegative ? Math.max(0, rawNext) : rawNext;
-            if (nextQty <= v.lowStockThreshold) {
+            const applied = applyWarehouseStockChange(
+              v,
+              warehouses,
+              fullInvoice.branchId,
+              fullInvoice.warehouseId,
+              delta,
+              { allowNegative: fullInvoice.type === 'return' || allowNegative }
+            );
+            if (applied.newQty <= v.lowStockThreshold) {
               triggerNotification(
                 'stock.low',
-                nextQty < 0 ? 'تنبيه رصيد سالب (بيع بالسالب)' : 'منتج قارب على النفاد',
-                `${prod.name} (${v.name}) أصبح ${nextQty} في ${currentBranch.name}`,
+                applied.newQty < 0 ? 'تنبيه رصيد سالب (بيع بالسالب)' : 'منتج قارب على النفاد',
+                `${prod.name} (${v.name}) أصبح ${applied.newQty} في ${saleWhName || currentBranch.name}`,
                 'inventory_report'
               );
             }
-            return {
-              ...v,
-              stockByBranch: { ...v.stockByBranch, [fullInvoice.branchId]: nextQty },
-            };
+            return applied.variant;
           }),
         };
       });
 
       const cashPaid = fullInvoice.payments
-        .filter((p) => paymentMethods.find((m) => m.id === p.paymentMethodId)?.type === 'cash')
+        .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods) === 'cash')
         .reduce((sum, p) => sum + p.amount, 0);
 
       const nextShifts = shifts.map((s) => {
@@ -1092,14 +1337,16 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const isRet = fullInvoice.type === 'return';
         return {
           ...s,
-          totalSales: isRet ? s.totalSales : s.totalSales + fullInvoice.netTotal,
-          totalReturns: isRet ? s.totalReturns + fullInvoice.netTotal : s.totalReturns,
-          expectedCash: isRet ? s.expectedCash - cashPaid : s.expectedCash + cashPaid,
+          totalSales: isRet ? s.totalSales : Number((s.totalSales + fullInvoice.netTotal).toFixed(3)),
+          totalReturns: isRet ? Number((s.totalReturns + fullInvoice.netTotal).toFixed(3)) : s.totalReturns,
+          expectedCash: isRet
+            ? Number((s.expectedCash - cashPaid).toFixed(3))
+            : Number((s.expectedCash + cashPaid).toFixed(3)),
           invoiceCount: s.invoiceCount + 1,
           events: [
             ...s.events,
             {
-              id: `ev_${Date.now()}`,
+              id: `ev_${uuid}`,
               type: isRet ? ('return' as const) : ('sale' as const),
               description: `${isRet ? 'مرتجع' : 'فاتورة'} ${fullInvoice.invoiceNumber}`,
               amount: isRet ? -fullInvoice.netTotal : fullInvoice.netTotal,
@@ -1109,7 +1356,28 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       });
 
-      const nextInvoices = [fullInvoice, ...invoices.filter((x) => x.id !== draft.parentInvoiceId || draft.type === 'return')];
+      const nextInvoices = [
+        fullInvoice,
+        ...invoices.filter((x) => x.uuid !== uuid && x.id !== fullInvoice.id && (x.id !== draft.parentInvoiceId || draft.type === 'return')),
+      ];
+
+      let nextCustomers = customers;
+      if (fullInvoice.customerId) {
+        const deltaSpent = fullInvoice.type === 'return' ? -fullInvoice.netTotal : fullInvoice.netTotal;
+        const deltaPts = Math.round(deltaSpent * 10);
+        nextCustomers = customers.map((c) => {
+          if (c.id !== fullInvoice.customerId) return c;
+          const updatedCustomer: Customer = {
+            ...c,
+            totalSpent: Math.max(0, Number((c.totalSpent + deltaSpent).toFixed(3))),
+            loyaltyPoints: Math.max(0, c.loyaltyPoints + deltaPts),
+          };
+          offlineDb.customers.put(updatedCustomer).catch(() => {});
+          return updatedCustomer;
+        });
+        setCustomers(nextCustomers);
+      }
+
       setProducts(nextProducts);
       setShifts(nextShifts);
       setInvoices(nextInvoices);
@@ -1141,38 +1409,56 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('warning', `تم إصدار الفاتورة ${fullInvoice.invoiceNumber} دون اتصال وأُضيفت لطابور المزامنة.`);
       } else {
         try {
-          await fetch('/api/v1/sales', {
+          const saleHeaders: Record<string, string> = {
+            'Content-Type': 'application/json',
+            'X-Tenant-ID': currentTenant.id,
+            'Idempotency-Key': uuid,
+          };
+          if (sessionRegisteredRef.current && currentUserId && sessionIdRef.current) {
+            saleHeaders['X-User-ID'] = currentUserId;
+            saleHeaders['X-Session-ID'] = sessionIdRef.current;
+          }
+          const saleRes = await fetch('/api/v1/sales', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Tenant-ID': currentTenant.id,
-              'Idempotency-Key': uuid,
-            },
+            headers: saleHeaders,
             body: JSON.stringify(fullInvoice),
           });
-          await persistSnapshotToServer({ products: nextProducts, shifts: nextShifts, invoices: nextInvoices });
+          if (!saleRes.ok) throw new Error(`HTTP ${saleRes.status}`);
           notifyToast('success', `تم إكمال الفاتورة ${fullInvoice.invoiceNumber} بنجاح.`);
         } catch {
+          const fallbackInv: Invoice = {
+            ...fullInvoice,
+            createdOffline: true,
+            syncStatus: 'pending',
+            offlineInvoiceNumber: !singleInvoiceMode ? (fullInvoice.offlineInvoiceNumber || fullInvoice.invoiceNumber) : undefined,
+          };
+          setInvoices((prev) => prev.map((x) => (x.uuid === uuid ? fallbackInv : x)));
+          await offlineDb.invoices.put(fallbackInv);
           await enqueueOfflineOperation({
             uuid,
             tenantId: currentTenant.id,
             entityType: 'invoice',
-            payload: fullInvoice,
+            payload: fallbackInv,
             deviceId,
             createdAt,
           });
           await refreshSyncQueue(currentTenant.id);
+          notifyToast('warning', `تعذر الوصول للخادم — تم حفظ الفاتورة ${fallbackInv.invoiceNumber} للمزامنة التلقائية.`);
         }
       }
       return fullInvoice;
     },
-    [can, currentBranch.name, currentTenant.id, currentUser.id, currentUser.name, deviceId, formatMoney, invoices, isOnline, isSuperAdmin, notifyToast, paymentMethods, persistSnapshotToServer, products, refreshSyncQueue, shifts, triggerNotification]
+    [can, currentBranch.id, currentBranch.name, currentTenant.id, currentTenant.settings.allowNegativeStock, currentTenant.settings.offlineSingleInvoiceNumber, currentUser.id, currentUser.name, currentUserId, customers, deviceId, formatMoney, invoices, isOnline, isSuperAdmin, notifyToast, paymentMethods, products, refreshSyncQueue, shifts, triggerNotification, warehouses]
   );
 
   const holdInvoice = useCallback(
     (draft: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt' | 'status'>) => {
       if (!can('pos.hold')) {
         notifyToast('error', 'ليس لديك صلاحية تعليق الفواتير.');
+        return;
+      }
+      if (!isSuperAdmin && draft.branchId !== currentBranch.id) {
+        notifyToast('error', 'لا يمكنك تعليق فاتورة لفرع آخر.');
         return;
       }
       const held: Invoice = {
@@ -1192,7 +1478,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       persistSnapshotToServer({ invoices: next });
       notifyToast('info', `تم تعليق الفاتورة ${held.invoiceNumber} مؤقتاً.`);
     },
-    [can, currentTenant.id, deviceId, invoices, isOnline, notifyToast, persistSnapshotToServer]
+    [can, currentBranch.id, currentTenant.id, deviceId, invoices, isOnline, isSuperAdmin, notifyToast, persistSnapshotToServer]
   );
 
   const resumeHeldInvoice = useCallback(
@@ -1203,6 +1489,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       const target = invoices.find((i) => i.id === invoiceId && i.status === 'held');
       if (!target) return null;
+      if (!isSuperAdmin && target.branchId !== currentBranch.id) {
+        notifyToast('error', 'غير مصرح لك باسترجاع فاتورة معلقة تابعة لفرع آخر.');
+        return null;
+      }
       if (!isSuperAdmin && target.userId !== currentUser.id && !(isBranchManager && target.branchId === currentBranch.id)) {
         notifyToast('error', 'غير مصرح لك باسترجاع فاتورة معلقة لمستخدم آخر.');
         return null;
@@ -1224,6 +1514,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       const target = invoices.find((i) => i.id === invoiceId);
       if (!target || target.status === 'voided') return;
+      if (!isSuperAdmin && target.branchId !== currentBranch.id) {
+        notifyToast('error', 'غير مصرح لك بإلغاء فاتورة تابعة لفرع آخر.');
+        return;
+      }
       if (!isSuperAdmin && target.userId !== currentUser.id && !(isBranchManager && target.branchId === currentBranch.id)) {
         notifyToast('error', 'غير مصرح لك بإلغاء فاتورة لمستخدم آخر.');
         return;
@@ -1251,23 +1545,21 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 .filter((it) => it.variantId === v.id)
                 .reduce((sum, it) => sum + it.qty, 0);
               if (!qtyTotal) return v;
-              const cur = v.stockByBranch[target.branchId] ?? 0;
               const reverseDelta = target.type === 'return' ? -qtyTotal : qtyTotal;
-              const rawReversed = Number((cur + reverseDelta).toFixed(3));
-              const nextQty = currentTenant.settings.allowNegativeStock ? rawReversed : Math.max(0, rawReversed);
-              return {
-                ...v,
-                stockByBranch: {
-                  ...v.stockByBranch,
-                  [target.branchId]: nextQty,
-                },
-              };
+              return applyWarehouseStockChange(
+                v,
+                warehouses,
+                target.branchId,
+                target.warehouseId,
+                reverseDelta,
+                { allowNegative: Boolean(currentTenant.settings.allowNegativeStock) }
+              ).variant;
             }),
           };
         });
 
         const cashPaid = target.payments
-          .filter((p) => paymentMethods.find((m) => m.id === p.paymentMethodId)?.type === 'cash')
+          .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods) === 'cash')
           .reduce((sum, p) => sum + p.amount, 0);
 
         nextShifts = shifts.map((s) => {
@@ -1294,29 +1586,65 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           };
         });
 
+        let nextCustomers = customers;
+        if (target.customerId) {
+          const reverseSpent = target.type === 'return' ? target.netTotal : -target.netTotal;
+          const reversePts = Math.round(reverseSpent * 10);
+          nextCustomers = customers.map((c) => {
+            if (c.id !== target.customerId) return c;
+            const updatedCustomer: Customer = {
+              ...c,
+              totalSpent: Math.max(0, Number((c.totalSpent + reverseSpent).toFixed(3))),
+              loyaltyPoints: Math.max(0, c.loyaltyPoints + reversePts),
+            };
+            offlineDb.customers.put(updatedCustomer).catch(() => {});
+            return updatedCustomer;
+          });
+          setCustomers(nextCustomers);
+        }
+
         setProducts(nextProducts);
         setShifts(nextShifts);
         offlineDb.products.bulkPut(nextProducts).catch(() => {});
         const updatedShift = nextShifts.find((s) => s.id === target.shiftId);
         if (updatedShift) offlineDb.shifts.put(updatedShift).catch(() => {});
-      }
 
-      setInvoices(nextInvoices);
-      const voided = nextInvoices.find((i) => i.id === invoiceId);
-      if (voided) offlineDb.invoices.put(voided).catch(() => {});
-      persistSnapshotToServer({ invoices: nextInvoices, products: nextProducts, shifts: nextShifts });
+        setInvoices(nextInvoices);
+        const voided = nextInvoices.find((i) => i.id === invoiceId);
+        if (voided) offlineDb.invoices.put(voided).catch(() => {});
+        persistSnapshotToServer({
+          invoices: nextInvoices,
+          products: nextProducts,
+          shifts: nextShifts,
+          customers: nextCustomers,
+        });
+      } else {
+        setInvoices(nextInvoices);
+        const voided = nextInvoices.find((i) => i.id === invoiceId);
+        if (voided) offlineDb.invoices.put(voided).catch(() => {});
+        persistSnapshotToServer({ invoices: nextInvoices, products: nextProducts, shifts: nextShifts });
+      }
       notifyToast('info', `تم إلغاء الفاتورة ${target.invoiceNumber} وعكس أثرها المالي والمخزني.`);
     },
-    [can, currentBranch.id, currentUser.id, invoices, isBranchManager, isSuperAdmin, notifyToast, paymentMethods, persistSnapshotToServer, products, shifts]
+    [can, currentBranch.id, currentTenant.settings.allowNegativeStock, currentUser.id, customers, invoices, isBranchManager, isSuperAdmin, notifyToast, paymentMethods, persistSnapshotToServer, products, shifts, warehouses]
   );
 
   const addQuickCustomer = useCallback(
-    (name: string, phone: string): Customer => {
+    (
+      name: string,
+      phone: string,
+      extra?: { accountNumber?: string; address?: string; salesRepId?: string }
+    ): Customer => {
+      const assignedRep = extra?.salesRepId ? salesReps.find((r) => r.id === extra.salesRepId) : undefined;
       const c: Customer = {
         id: `cus_${Date.now().toString(36)}`,
         tenantId: currentTenant.id,
         name,
         phone,
+        accountNumber: extra?.accountNumber?.trim() || `120301-${String(customers.length + 1).padStart(3, '0')}`,
+        address: extra?.address?.trim() || undefined,
+        salesRepId: assignedRep?.id,
+        salesRepName: assignedRep?.name,
         loyaltyPoints: 0,
         totalSpent: 0,
         createdAt: new Date().toISOString(),
@@ -1328,30 +1656,178 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       notifyToast('success', `تمت إضافة العميل ${name}`);
       return c;
     },
-    [currentTenant.id, customers, notifyToast, persistSnapshotToServer]
+    [currentTenant.id, customers, notifyToast, persistSnapshotToServer, salesReps]
   );
 
   const upsertCustomer = useCallback(
     (customer: Customer) => {
-      const exists = customers.some((c) => c.id === customer.id);
-      const next = exists ? customers.map((c) => (c.id === customer.id ? customer : c)) : [customer, ...customers];
+      if (!can('customers.manage')) {
+        notifyToast('error', 'ليس لديك صلاحية إدارة العملاء.');
+        return;
+      }
+      const rep = customer.salesRepId ? salesReps.find((r) => r.id === customer.salesRepId) : undefined;
+      const normalized: Customer = {
+        ...customer,
+        salesRepName: rep?.name || customer.salesRepName,
+      };
+      const exists = customers.some((c) => c.id === normalized.id);
+      const next = exists ? customers.map((c) => (c.id === normalized.id ? normalized : c)) : [normalized, ...customers];
       setCustomers(next);
-      offlineDb.customers.put(customer).catch(() => {});
+      offlineDb.customers.put(normalized).catch(() => {});
       persistSnapshotToServer({ customers: next });
       notifyToast('success', exists ? 'تم تحديث بيانات العميل.' : 'تمت إضافة العميل بنجاح.');
     },
-    [customers, notifyToast, persistSnapshotToServer]
+    [can, customers, notifyToast, persistSnapshotToServer, salesReps]
   );
 
   const deleteCustomer = useCallback(
     (customerId: string) => {
+      if (!can('customers.manage')) {
+        notifyToast('error', 'ليس لديك صلاحية حذف العملاء.');
+        return;
+      }
       const next = customers.filter((c) => c.id !== customerId);
       setCustomers(next);
       offlineDb.customers.delete(customerId).catch(() => {});
       persistSnapshotToServer({ customers: next });
       notifyToast('info', 'تم حذف العميل.');
     },
-    [customers, notifyToast, persistSnapshotToServer]
+    [can, customers, notifyToast, persistSnapshotToServer]
+  );
+
+  const upsertSalesRep = useCallback(
+    (rep: SalesRep) => {
+      if (!can('sales_reps.manage')) {
+        notifyToast('error', 'ليس لديك صلاحية إدارة المناديب.');
+        return;
+      }
+      const exists = salesReps.some((r) => r.id === rep.id);
+      const next = exists ? salesReps.map((r) => (r.id === rep.id ? rep : r)) : [rep, ...salesReps];
+      setSalesReps(next);
+      offlineDb.salesReps.put(rep).catch(() => {});
+
+      const affectedCustomers = customers.filter(
+        (c) => c.salesRepId === rep.id && c.salesRepName !== rep.name
+      );
+      const nextCustomers =
+        affectedCustomers.length > 0
+          ? customers.map((c) => (c.salesRepId === rep.id ? { ...c, salesRepName: rep.name } : c))
+          : customers;
+      if (affectedCustomers.length > 0) {
+        setCustomers(nextCustomers);
+        affectedCustomers.forEach((c) => {
+          offlineDb.customers.put({ ...c, salesRepName: rep.name }).catch(() => {});
+        });
+      }
+
+      persistSnapshotToServer({
+        salesReps: next,
+        ...(affectedCustomers.length > 0 ? { customers: nextCustomers } : {}),
+      });
+      notifyToast('success', exists ? `تم تحديث بيانات المندوب ${rep.name}.` : `تمت إضافة المندوب ${rep.name} بنجاح.`);
+    },
+    [can, customers, notifyToast, persistSnapshotToServer, salesReps]
+  );
+
+  const deleteSalesRep = useCallback(
+    (repId: string) => {
+      if (!can('sales_reps.manage')) {
+        notifyToast('error', 'ليس لديك صلاحية حذف المناديب.');
+        return;
+      }
+      const next = salesReps.filter((r) => r.id !== repId);
+      setSalesReps(next);
+      offlineDb.salesReps.delete(repId).catch(() => {});
+
+      const affectedCustomers = customers.filter((c) => c.salesRepId === repId);
+      const nextCustomers =
+        affectedCustomers.length > 0
+          ? customers.map((c) =>
+              c.salesRepId === repId ? { ...c, salesRepId: undefined, salesRepName: undefined } : c
+            )
+          : customers;
+      if (affectedCustomers.length > 0) {
+        setCustomers(nextCustomers);
+        affectedCustomers.forEach((c) => {
+          offlineDb.customers.put({ ...c, salesRepId: undefined, salesRepName: undefined }).catch(() => {});
+        });
+      }
+
+      persistSnapshotToServer({
+        salesReps: next,
+        ...(affectedCustomers.length > 0 ? { customers: nextCustomers } : {}),
+      });
+      notifyToast('info', 'تم حذف المندوب وفك ارتباطه بالعملاء.');
+    },
+    [can, customers, notifyToast, persistSnapshotToServer, salesReps]
+  );
+
+  const upsertCommissionScheme = useCallback(
+    (scheme: SalesRepCommissionScheme) => {
+      if (!can('sales_reps.manage')) {
+        notifyToast('error', 'ليس لديك صلاحية إدارة شرائح عمولة المناديب.');
+        return;
+      }
+      const existingList = currentTenant.settings.salesRepCommissionSchemes || [];
+      const exists = existingList.some((s) => s.id === scheme.id);
+      const nextSchemes = exists
+        ? existingList.map((s) => (s.id === scheme.id ? scheme : s))
+        : [scheme, ...existingList];
+      const updatedTenant: Tenant = {
+        ...currentTenant,
+        settings: {
+          ...currentTenant.settings,
+          salesRepCommissionSchemes: nextSchemes,
+        },
+      };
+      const nextTenants = tenants.map((t) => (t.id === updatedTenant.id ? updatedTenant : t));
+      setTenants(nextTenants);
+      persistSnapshotToServer({ tenants: nextTenants });
+      notifyToast(
+        'success',
+        exists
+          ? `تم تحديث شريحة العمولة "${scheme.name}".`
+          : `تم إنشاء شريحة العمولة "${scheme.name}" بنجاح.`
+      );
+    },
+    [can, currentTenant, notifyToast, persistSnapshotToServer, tenants]
+  );
+
+  const deleteCommissionScheme = useCallback(
+    (schemeId: string) => {
+      if (!can('sales_reps.manage')) {
+        notifyToast('error', 'ليس لديك صلاحية حذف شرائح عمولة المناديب.');
+        return;
+      }
+      const existingList = currentTenant.settings.salesRepCommissionSchemes || [];
+      const nextSchemes = existingList.filter((s) => s.id !== schemeId);
+      const updatedTenant: Tenant = {
+        ...currentTenant,
+        settings: {
+          ...currentTenant.settings,
+          salesRepCommissionSchemes: nextSchemes,
+        },
+      };
+      const nextTenants = tenants.map((t) => (t.id === updatedTenant.id ? updatedTenant : t));
+      setTenants(nextTenants);
+
+      const affectedReps = salesReps.filter((r) => r.commissionSchemeId === schemeId);
+      const nextReps = salesReps.map((r) =>
+        r.commissionSchemeId === schemeId ? { ...r, commissionSchemeId: undefined } : r
+      );
+      if (affectedReps.length > 0) {
+        setSalesReps(nextReps);
+        affectedReps.forEach((r) => {
+          offlineDb.salesReps.put({ ...r, commissionSchemeId: undefined }).catch(() => {});
+        });
+      }
+      persistSnapshotToServer({
+        tenants: nextTenants,
+        ...(affectedReps.length > 0 ? { salesReps: nextReps } : {}),
+      });
+      notifyToast('info', 'تم حذف شريحة العمولة وفك ارتباطها بالمناديب.');
+    },
+    [can, currentTenant, notifyToast, persistSnapshotToServer, salesReps, tenants]
   );
 
   const addExpense = useCallback(
@@ -1363,6 +1839,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const targetShift = shifts.find((s) => s.id === shiftId);
       if (!targetShift || targetShift.status === 'closed') {
         notifyToast('error', 'لا يمكن تسجيل مصروف على وردية مغلقة.');
+        return false;
+      }
+      if (!isSuperAdmin && targetShift.branchId !== currentBranch.id) {
+        notifyToast('error', 'لا يمكنك تسجيل مصروف على وردية فرع آخر.');
         return false;
       }
       if (!isSuperAdmin && targetShift.userId !== currentUser.id && !(isBranchManager && targetShift.branchId === currentBranch.id)) {
@@ -1386,12 +1866,12 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         s.id === shiftId
           ? {
               ...s,
-              totalExpenses: s.totalExpenses + amount,
-              expectedCash: s.expectedCash - amount,
+              totalExpenses: Number((s.totalExpenses + amount).toFixed(3)),
+              expectedCash: Number((s.expectedCash - amount).toFixed(3)),
               events: [
                 ...s.events,
                 {
-                  id: `ev_${Date.now()}`,
+                  id: `ev_exp_${exp.id}`,
                   type: 'expense' as const,
                   description: `مصروف: ${category} (${description})`,
                   amount: -amount,
@@ -1407,7 +1887,18 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (updatedShift) {
         offlineDb.shifts.put(updatedShift).catch(() => {});
       }
-      persistSnapshotToServer({ expenses: nextExpenses, shifts: nextShifts });
+      if (!isOnline) {
+        enqueueOfflineOperation({
+          uuid: uuidv4(),
+          tenantId: currentTenant.id,
+          entityType: 'expense',
+          payload: exp,
+          deviceId,
+          createdAt: exp.createdAt,
+        }).then(() => refreshSyncQueue(currentTenant.id)).catch(() => {});
+      } else {
+        persistSnapshotToServer({ expenses: nextExpenses, shifts: nextShifts });
+      }
       notifyToast('success', `تم تسجيل المصروف (${formatMoney(amount)}) في الوردية.`);
 
       if (amount >= currentTenant.settings.expenseAlertThreshold) {
@@ -1420,7 +1911,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return true;
     },
-    [can, currentBranch.id, currentTenant.id, currentTenant.settings.expenseAlertThreshold, currentUser.id, currentUser.name, expenses, formatMoney, isBranchManager, isSuperAdmin, notifyToast, persistSnapshotToServer, shifts, triggerNotification]
+    [can, currentBranch.id, currentTenant.id, currentTenant.settings.expenseAlertThreshold, currentUser.id, currentUser.name, deviceId, expenses, formatMoney, isBranchManager, isOnline, isSuperAdmin, notifyToast, persistSnapshotToServer, refreshSyncQueue, shifts, triggerNotification]
   );
 
   const deleteExpense = useCallback(
@@ -1454,8 +1945,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         return {
           ...s,
-          totalExpenses: Math.max(0, s.totalExpenses - target.amount),
-          expectedCash: s.expectedCash + target.amount,
+          totalExpenses: Math.max(0, Number((s.totalExpenses - target.amount).toFixed(3))),
+          expectedCash: Number((s.expectedCash + target.amount).toFixed(3)),
           events: nextEvents,
         };
       });
@@ -1532,7 +2023,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addAccountingVoucher = useCallback(
     (
-      draft: Omit<AccountingVoucher, 'id' | 'tenantId' | 'createdAt' | 'userId' | 'userName'>
+      draft: Omit<AccountingVoucher, 'id' | 'tenantId' | 'createdAt' | 'userId' | 'userName'> & {
+        createdAt?: string;
+      }
     ): AccountingVoucher | null => {
       const permRequired: PermissionKey =
         draft.type === 'receipt'
@@ -1559,7 +2052,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         tenantId: currentTenant.id,
         userId: currentUser.id,
         userName: currentUser.name,
-        createdAt: new Date().toISOString(),
+        createdAt: draft.createdAt || new Date().toISOString(),
       };
       const next = [full, ...accountingVouchers];
       setAccountingVouchers(next);
@@ -1585,22 +2078,210 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       const next = accountingVouchers.filter((v) => v.id !== voucherId);
       setAccountingVouchers(next);
-      persistSnapshotToServer({ accountingVouchers: next });
+
+      let nextInvoices = invoices;
+      if (target.linkedInvoiceId) {
+        nextInvoices = invoices.map((inv) => {
+          if (inv.id !== target.linkedInvoiceId) return inv;
+          const prevCollected = inv.collectedAmount || 0;
+          const newCollected = Math.max(0, Number((prevCollected - target.amount).toFixed(3)));
+          const newStatus =
+            newCollected <= 0.001
+              ? 'pending'
+              : newCollected >= inv.netTotal - 0.001
+              ? 'collected'
+              : 'partial';
+          const updatedInv: Invoice = {
+            ...inv,
+            collectedAmount: newCollected,
+            collectionStatus: newStatus,
+            collectedAt: newStatus === 'pending' ? undefined : inv.collectedAt,
+            collectionVoucherId: inv.collectionVoucherId === target.id ? undefined : inv.collectionVoucherId,
+          };
+          offlineDb.invoices.put(updatedInv).catch(() => {});
+          return updatedInv;
+        });
+        setInvoices(nextInvoices);
+      }
+
+      persistSnapshotToServer({
+        accountingVouchers: next,
+        ...(target.linkedInvoiceId ? { invoices: nextInvoices } : {}),
+      });
       notifyToast('info', `تم إلغاء السند ${target.voucherNumber} وعكس أثره المحاسبي.`);
     },
-    [accountingVouchers, can, canAccessRecord, notifyToast, persistSnapshotToServer]
+    [accountingVouchers, can, canAccessRecord, invoices, notifyToast, persistSnapshotToServer]
+  );
+
+  const collectInvoice = useCallback(
+    (
+      invoiceId: string,
+      params: { channel: 'cash' | 'bank'; amount: number; notes?: string; createdAt?: string }
+    ): AccountingVoucher | null => {
+      if (!can('accounting.receipt')) {
+        notifyToast('error', 'ليس لديك صلاحية إصدار سند قبض لتحصيل الفاتورة.');
+        return null;
+      }
+      const target = invoices.find((i) => i.id === invoiceId);
+      if (!target || target.status !== 'completed' || target.type !== 'sale') {
+        notifyToast('error', 'الفاتورة غير صالحة للتحصيل.');
+        return null;
+      }
+      if (!isSuperAdmin && target.branchId !== currentBranch.id) {
+        notifyToast('error', 'غير مصرح لك بتحصيل فاتورة تابعة لفرع آخر.');
+        return null;
+      }
+
+      const category = resolveInvoiceCategory(target);
+      if (category === 'cash') {
+        notifyToast('info', 'هذه الفاتورة نقدية ومحصّلة بالكامل عند الإصدار.');
+        return null;
+      }
+
+      const alreadyCollected = Number(target.collectedAmount || 0);
+      const remaining = Math.max(0, Number((target.netTotal - alreadyCollected).toFixed(3)));
+      const collectAmount = Number((params.amount || 0).toFixed(3));
+      if (collectAmount <= 0 || Number.isNaN(collectAmount)) {
+        notifyToast('error', 'يرجى إدخال مبلغ تحصيل صحيح أكبر من الصفر.');
+        return null;
+      }
+      if (collectAmount > remaining + 0.001) {
+        notifyToast('error', `المبلغ المدخل يتجاوز الرصيد المتبقي (${formatMoney(remaining)}).`);
+        return null;
+      }
+
+      const linkedCust = target.customerId ? customers.find((c) => c.id === target.customerId) : undefined;
+      const resolvedRepId = target.salesRepId || linkedCust?.salesRepId || undefined;
+      const resolvedRepName =
+        target.salesRepName ||
+        (resolvedRepId ? salesReps.find((r) => r.id === resolvedRepId)?.name : undefined) ||
+        linkedCust?.salesRepName ||
+        undefined;
+
+      const isUnderCollection = category === 'cash_under_collection';
+      const createdAt = params.createdAt || new Date().toISOString();
+      const voucherNumber = `RV-INV-${Date.now().toString().slice(-6)}`;
+      const voucher: AccountingVoucher = {
+        id: `acc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        tenantId: currentTenant.id,
+        branchId: target.branchId,
+        voucherNumber,
+        type: 'receipt',
+        channel: params.channel,
+        fromAccountId: isUnderCollection ? 'coa_110103' : 'coa_110301',
+        toAccountId: params.channel === 'bank' ? 'coa_110201' : 'coa_110101',
+        fromAccount: isUnderCollection
+          ? '120103 · نقدية تحت التحصيل (فواتير قيد التحصيل)'
+          : '120301 · حسابات العملاء (مبيعات آجلة)',
+        toAccount:
+          params.channel === 'bank'
+            ? '120201 · الحساب البنكي ومبيعات الشبكة (كي نت/بطاقات)'
+            : '120101 · الصندوق النقدي الرئيسي (خزينة الورديات)',
+        category: isUnderCollection ? 'تحصيل فاتورة نقدية تحت التحصيل' : 'سداد فاتورة آجلة من عميل',
+        partyType: target.customerId ? 'customer' : 'other',
+        partyId: target.customerId || undefined,
+        partyName: target.customerName || undefined,
+        salesRepId: resolvedRepId,
+        salesRepName: resolvedRepName,
+        amount: collectAmount,
+        referenceNo: target.invoiceNumber,
+        linkedInvoiceId: target.id,
+        notes:
+          params.notes?.trim() ||
+          `${isUnderCollection ? 'تحصيل نقدية تحت التحصيل' : 'تحصيل ذمة آجلة'} للفاتورة ${target.invoiceNumber}`,
+        userId: currentUser.id,
+        userName: currentUser.name,
+        createdAt,
+      };
+
+      const nextCollected = Math.min(target.netTotal, Number((alreadyCollected + collectAmount).toFixed(3)));
+      const nextStatus: Invoice['collectionStatus'] =
+        nextCollected >= target.netTotal - 0.001 ? 'collected' : 'partial';
+
+      const nextInvoices = invoices.map((inv) => {
+        if (inv.id !== target.id) return inv;
+        const updatedInv: Invoice = {
+          ...inv,
+          collectedAmount: nextCollected,
+          collectionStatus: nextStatus,
+          collectedAt: createdAt,
+          collectionVoucherId: voucher.id,
+        };
+        offlineDb.invoices.put(updatedInv).catch(() => {});
+        return updatedInv;
+      });
+      const nextVouchers = [voucher, ...accountingVouchers];
+
+      setInvoices(nextInvoices);
+      setAccountingVouchers(nextVouchers);
+      persistSnapshotToServer({
+        invoices: nextInvoices,
+        accountingVouchers: nextVouchers,
+      });
+
+      notifyToast(
+        'success',
+        `تم تحصيل ${formatMoney(collectAmount)} من الفاتورة ${target.invoiceNumber} وإصدار سند القبض ${voucherNumber}.`
+      );
+      return voucher;
+    },
+    [accountingVouchers, can, currentBranch.id, currentTenant.id, currentUser.id, currentUser.name, customers, formatMoney, invoices, isSuperAdmin, notifyToast, persistSnapshotToServer, salesReps]
   );
 
   const upsertProduct = useCallback(
     (product: Product) => {
-      const exists = products.some((p) => p.id === product.id);
-      const next = exists ? products.map((p) => (p.id === product.id ? product : p)) : [product, ...products];
+      const reconciled = reconcileProductsWithWarehouses([product], warehouses, branches).products[0];
+      const exists = products.some((p) => p.id === reconciled.id);
+      const next = exists ? products.map((p) => (p.id === reconciled.id ? reconciled : p)) : [reconciled, ...products];
       setProducts(next);
-      offlineDb.products.put(product).catch(() => {});
+      offlineDb.products.put(reconciled).catch(() => {});
       persistSnapshotToServer({ products: next });
-      notifyToast('success', exists ? 'تم تحديث بيانات المنتج والتباينات.' : 'تمت إضافة المنتج بنجاح.');
+      notifyToast('success', exists ? 'تم تحديث بيانات المنتج والتباينات والمخازن.' : 'تمت إضافة المنتج بنجاح.');
     },
-    [notifyToast, persistSnapshotToServer, products]
+    [branches, notifyToast, persistSnapshotToServer, products, warehouses]
+  );
+
+  const importProductsBulk = useCallback(
+    ({
+      nextProducts,
+      newCategories = [],
+      newUnits = [],
+      addedCount,
+      updatedCount,
+    }: {
+      nextProducts: Product[];
+      newCategories?: Category[];
+      newUnits?: Unit[];
+      addedCount: number;
+      updatedCount: number;
+    }) => {
+      const reconciledProducts = reconcileProductsWithWarehouses(nextProducts, warehouses, branches).products;
+      setProducts(reconciledProducts);
+      offlineDb.products.bulkPut(reconciledProducts).catch(() => {});
+
+      const snapshotPatch: Record<string, unknown> = {
+        products: reconciledProducts,
+      };
+
+      if (newCategories.length > 0) {
+        const mergedCats = [...categories, ...newCategories];
+        setCategories(mergedCats);
+        snapshotPatch.categories = mergedCats;
+      }
+
+      if (newUnits.length > 0) {
+        const mergedUnits = [...units, ...newUnits];
+        setUnits(mergedUnits);
+        snapshotPatch.units = mergedUnits;
+      }
+
+      persistSnapshotToServer(snapshotPatch);
+      notifyToast(
+        'success',
+        `تم الاستيراد من إكسيل بنجاح (جديد: ${addedCount}، محدّث: ${updatedCount}).`
+      );
+    },
+    [branches, categories, notifyToast, persistSnapshotToServer, units, warehouses]
   );
 
   const deleteProduct = useCallback(
@@ -1677,12 +2358,25 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const upsertBranch = useCallback(
     (branch: Branch) => {
       const exists = branches.some((b) => b.id === branch.id);
-      const next = exists ? branches.map((b) => (b.id === branch.id ? branch : b)) : [...branches, branch];
-      setBranches(next);
-      persistSnapshotToServer({ branches: next });
-      notifyToast('success', 'تم حفظ بيانات الفرع.');
+      const nextBranches = exists ? branches.map((b) => (b.id === branch.id ? branch : b)) : [...branches, branch];
+      setBranches(nextBranches);
+
+      let nextWarehouses = warehouses;
+      const hasBranchWh = warehouses.some((w) => w.branchId === branch.id);
+      if (!exists && !hasBranchWh) {
+        const autoWh = buildDefaultWarehouseForBranch(branch);
+        nextWarehouses = [...warehouses, autoWh];
+        setWarehouses(nextWarehouses);
+        offlineDb.warehouses.put(autoWh).catch(() => {});
+        persistSnapshotToServer({ branches: nextBranches, warehouses: nextWarehouses });
+        notifyToast('success', `تم إنشاء الفرع "${branch.name}" وتجهيز مخزنه الرئيسي تلقائياً.`);
+      } else {
+        persistSnapshotToServer({ branches: nextBranches });
+        notifyToast('success', 'تم حفظ بيانات الفرع.');
+      }
+      offlineDb.branches.put(branch).catch(() => {});
     },
-    [branches, notifyToast, persistSnapshotToServer]
+    [branches, notifyToast, persistSnapshotToServer, warehouses]
   );
 
   const deleteBranch = useCallback(
@@ -1691,15 +2385,108 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('error', 'لا يمكن حذف آخر فرع في الشركة.');
         return;
       }
-      const next = branches.filter((b) => b.id !== branchId);
-      setBranches(next);
-      if (currentBranchId === branchId && next[0]) {
-        setCurrentBranchId(next[0].id);
+      const nextBranches = branches.filter((b) => b.id !== branchId);
+      const removedWhIds = new Set(warehouses.filter((w) => w.branchId === branchId).map((w) => w.id));
+      const nextWarehouses = warehouses.filter((w) => w.branchId !== branchId);
+      setBranches(nextBranches);
+      setWarehouses(nextWarehouses);
+      if (currentBranchId === branchId && nextBranches[0]) {
+        setCurrentBranchId(nextBranches[0].id);
       }
-      persistSnapshotToServer({ branches: next });
-      notifyToast('info', 'تم حذف الفرع.');
+      offlineDb.branches.delete(branchId).catch(() => {});
+      removedWhIds.forEach((id) => offlineDb.warehouses.delete(id).catch(() => {}));
+      persistSnapshotToServer({ branches: nextBranches, warehouses: nextWarehouses });
+      notifyToast('info', 'تم حذف الفرع والمخازن التابعة له.');
     },
-    [branches, currentBranchId, notifyToast, persistSnapshotToServer]
+    [branches, currentBranchId, notifyToast, persistSnapshotToServer, warehouses]
+  );
+
+  const upsertWarehouse = useCallback(
+    (warehouse: Warehouse) => {
+      if (!can('warehouse.manage') && !can('catalog.manage') && !isSuperAdmin) {
+        notifyToast('error', 'ليس لديك صلاحية إدارة المخازن.');
+        return;
+      }
+      const exists = warehouses.some((w) => w.id === warehouse.id);
+      const branchWhs = warehouses.filter((w) => w.branchId === warehouse.branchId && w.id !== warehouse.id);
+      const normalized: Warehouse = {
+        ...warehouse,
+        tenantId: currentTenant.id,
+        isDefault: branchWhs.length === 0 ? true : warehouse.isDefault,
+      };
+
+      const nextWarehouses = (
+        exists
+          ? warehouses.map((w) => (w.id === normalized.id ? normalized : w))
+          : [...warehouses, normalized]
+      ).map((w) => {
+        if (w.branchId === normalized.branchId && w.id !== normalized.id && normalized.isDefault) {
+          return { ...w, isDefault: false };
+        }
+        return w;
+      });
+
+      setWarehouses(nextWarehouses);
+      offlineDb.warehouses.bulkPut(nextWarehouses).catch(() => {});
+      persistSnapshotToServer({ warehouses: nextWarehouses });
+      notifyToast('success', exists ? `تم تحديث بيانات المخزن "${normalized.name}".` : `تم إنشاء المخزن "${normalized.name}" بنجاح.`);
+    },
+    [can, currentTenant.id, isSuperAdmin, notifyToast, persistSnapshotToServer, warehouses]
+  );
+
+  const deleteWarehouse = useCallback(
+    (warehouseId: string) => {
+      if (!can('warehouse.manage') && !can('catalog.manage') && !isSuperAdmin) {
+        notifyToast('error', 'ليس لديك صلاحية حذف المخازن.');
+        return;
+      }
+      const target = warehouses.find((w) => w.id === warehouseId);
+      if (!target) return;
+      const sameBranch = warehouses.filter((w) => w.branchId === target.branchId);
+      if (sameBranch.length <= 1) {
+        notifyToast('error', 'لا يمكن حذف آخر مخزن مرتبط بهذا الفرع.');
+        return;
+      }
+      const hasStock = products.some((p) =>
+        p.variants.some((v) => Math.abs(v.stockByWarehouse?.[warehouseId] || 0) > 0.0005)
+      );
+      if (hasStock) {
+        notifyToast('error', 'لا يمكن حذف مخزن يحتوي على أرصدة أصناف. يرجى تحويل الرصيد لمخزن آخر أولاً.');
+        return;
+      }
+      const usedInDocs =
+        warehouseInvoices.some((w) => w.warehouseId === warehouseId || w.targetWarehouseId === warehouseId) ||
+        purchases.some((p) => p.warehouseId === warehouseId) ||
+        invoices.some((i) => i.warehouseId === warehouseId);
+      if (usedInDocs) {
+        notifyToast('error', 'لا يمكن حذف هذا المخزن لارتباطه بفواتير أو حركات مسجلة. يمكنك إيقاف تفعيله بدلاً من الحذف.');
+        return;
+      }
+
+      const nextWarehouses = warehouses
+        .filter((w) => w.id !== warehouseId)
+        .map((w, _, arr) => {
+          if (target.isDefault && w.branchId === target.branchId) {
+            const firstOfBranch = arr.find((x) => x.branchId === target.branchId);
+            if (firstOfBranch && firstOfBranch.id === w.id) {
+              return { ...w, isDefault: true };
+            }
+          }
+          return w;
+        });
+
+      const nextProducts = products.map((p) => {
+        if (!p.warehouseIds?.includes(warehouseId)) return p;
+        return { ...p, warehouseIds: p.warehouseIds.filter((id) => id !== warehouseId) };
+      });
+
+      setWarehouses(nextWarehouses);
+      setProducts(nextProducts);
+      offlineDb.warehouses.delete(warehouseId).catch(() => {});
+      persistSnapshotToServer({ warehouses: nextWarehouses, products: nextProducts });
+      notifyToast('info', `تم حذف المخزن "${target.name}".`);
+    },
+    [can, invoices, isSuperAdmin, notifyToast, persistSnapshotToServer, products, purchases, warehouseInvoices, warehouses]
   );
 
   const addPurchase = useCallback(
@@ -1712,8 +2499,13 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('error', 'لا يمكنك تسجيل فاتورة مشتريات لفرع آخر.');
         return false;
       }
+      const resolvedWh =
+        (purchase.warehouseId ? warehouses.find((w) => w.id === purchase.warehouseId) : undefined) ||
+        resolveDefaultWarehouseForBranch(warehouses, purchase.branchId);
       const full: PurchaseInvoice = {
         ...purchase,
+        warehouseId: resolvedWh?.id || purchase.warehouseId,
+        warehouseName: resolvedWh?.name || purchase.warehouseName,
         id: `pur_${Date.now().toString(36)}`,
         tenantId: currentTenant.id,
         userId: currentUser.id,
@@ -1726,30 +2518,40 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const nextProducts = products.map((prod) => {
         const items = full.items.filter((i) => i.productId === prod.id);
         if (!items.length) return prod;
+        const nextWhIds =
+          full.warehouseId && !prod.warehouseIds?.includes(full.warehouseId)
+            ? [...(prod.warehouseIds || []), full.warehouseId]
+            : prod.warehouseIds;
         return {
           ...prod,
+          warehouseIds: nextWhIds,
           variants: prod.variants.map((v) => {
             const matched = items.filter((i) => i.variantId === v.id);
             if (!matched.length) return v;
             const totalQty = matched.reduce((s, i) => s + i.qty, 0);
             const lastItem = matched[matched.length - 1];
-            const cur = v.stockByBranch[full.branchId] ?? 0;
             const delta = full.type === 'purchase' ? totalQty : -totalQty;
-            if (full.type === 'purchase' && cur < 0) {
+            const applied = applyWarehouseStockChange(
+              v,
+              warehouses,
+              full.branchId,
+              full.warehouseId,
+              delta,
+              { allowNegative: full.type === 'purchase' || allowNeg }
+            );
+            if (full.type === 'purchase' && applied.previousQty < 0) {
               settledNegativeCount += 1;
             }
-            const rawNext = Number((cur + delta).toFixed(3));
-            const nextQty = full.type === 'purchase_return' && !allowNeg ? Math.max(0, rawNext) : rawNext;
             return {
-              ...v,
+              ...applied.variant,
               cost: full.type === 'purchase' ? lastItem.unitCost : v.cost,
-              stockByBranch: { ...v.stockByBranch, [full.branchId]: nextQty },
             };
           }),
         };
       });
       setPurchases(nextPurchases);
       setProducts(nextProducts);
+      offlineDb.products.bulkPut(nextProducts).catch(() => {});
       persistSnapshotToServer({ purchases: nextPurchases, products: nextProducts });
       if (settledNegativeCount > 0) {
         notifyToast(
@@ -1757,7 +2559,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           `تم حفظ فاتورة المشتريات وتسوية العجز السالب تلقائياً لـ ${settledNegativeCount} صنف.`
         );
       } else {
-        notifyToast('success', `تم حفظ ${full.type === 'purchase' ? 'فاتورة المشتريات' : 'مرتجع المشتريات'} وتحديث المخزون.`);
+        notifyToast('success', `تم حفظ ${full.type === 'purchase' ? 'فاتورة المشتريات' : 'مرتجع المشتريات'} وتحديث المخزون (${full.warehouseName || ''}).`);
       }
       triggerNotification(
         'purchase.created',
@@ -1767,7 +2569,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
       return true;
     },
-    [can, currentBranch.id, currentTenant.id, currentTenant.settings.allowNegativeStock, currentUser.id, currentUser.name, formatMoney, isSuperAdmin, notifyToast, persistSnapshotToServer, products, purchases, triggerNotification]
+    [can, currentBranch.id, currentTenant.id, currentTenant.settings.allowNegativeStock, currentUser.id, currentUser.name, formatMoney, isSuperAdmin, notifyToast, persistSnapshotToServer, products, purchases, triggerNotification, warehouses]
   );
 
   const updatePurchase = useCallback(
@@ -1778,15 +2580,29 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       const existing = purchases.find((p) => p.id === updated.id);
       if (!existing) return false;
+      if (!isSuperAdmin && (existing.branchId !== currentBranch.id || updated.branchId !== currentBranch.id)) {
+        notifyToast('error', 'غير مصرح لك بتعديل أو نقل فاتورة مشتريات لفرع آخر.');
+        return false;
+      }
       if (!canAccessRecord({ userId: existing.userId, branchId: existing.branchId })) {
         notifyToast('error', 'غير مصرح لك بتعديل فاتورة مشتريات لمستخدم أو فرع آخر.');
         return false;
       }
 
+      const resolvedNewWh =
+        (updated.warehouseId ? warehouses.find((w) => w.id === updated.warehouseId) : undefined) ||
+        resolveDefaultWarehouseForBranch(warehouses, updated.branchId);
+      const patchedUpdated: PurchaseInvoice = {
+        ...updated,
+        warehouseId: resolvedNewWh?.id || updated.warehouseId,
+        warehouseName: resolvedNewWh?.name || updated.warehouseName,
+        userId: existing.userId || currentUser.id,
+      };
+
       const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
       const nextProducts = products.map((prod) => {
         const oldItems = existing.items.filter((i) => i.productId === prod.id);
-        const newItems = updated.items.filter((i) => i.productId === prod.id);
+        const newItems = patchedUpdated.items.filter((i) => i.productId === prod.id);
         if (!oldItems.length && !newItems.length) return prod;
 
         return {
@@ -1799,39 +2615,48 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const newQty = newMatch.reduce((sum, i) => sum + i.qty, 0);
             if (!oldQty && !newQty) return v;
 
-            const nextStockByBranch = { ...v.stockByBranch };
+            let nextVar = v;
             if (oldQty) {
-              const curOld = nextStockByBranch[existing.branchId] ?? 0;
               const reverseDelta = existing.type === 'purchase' ? -oldQty : oldQty;
-              const rawOld = Number((curOld + reverseDelta).toFixed(3));
-              nextStockByBranch[existing.branchId] = allowNeg ? rawOld : Math.max(0, rawOld);
+              nextVar = applyWarehouseStockChange(
+                nextVar,
+                warehouses,
+                existing.branchId,
+                existing.warehouseId,
+                reverseDelta,
+                { allowNegative: allowNeg }
+              ).variant;
             }
             if (newQty) {
-              const curNew = nextStockByBranch[updated.branchId] ?? 0;
-              const applyDelta = updated.type === 'purchase' ? newQty : -newQty;
-              const rawNew = Number((curNew + applyDelta).toFixed(3));
-              nextStockByBranch[updated.branchId] =
-                updated.type === 'purchase_return' && !allowNeg ? Math.max(0, rawNew) : rawNew;
+              const applyDelta = patchedUpdated.type === 'purchase' ? newQty : -newQty;
+              nextVar = applyWarehouseStockChange(
+                nextVar,
+                warehouses,
+                patchedUpdated.branchId,
+                patchedUpdated.warehouseId,
+                applyDelta,
+                { allowNegative: patchedUpdated.type === 'purchase' || allowNeg }
+              ).variant;
             }
 
             const lastNewItem = newMatch[newMatch.length - 1];
             return {
-              ...v,
-              cost: updated.type === 'purchase' && lastNewItem ? lastNewItem.unitCost : v.cost,
-              stockByBranch: nextStockByBranch,
+              ...nextVar,
+              cost: patchedUpdated.type === 'purchase' && lastNewItem ? lastNewItem.unitCost : v.cost,
             };
           }),
         };
       });
 
-      const nextPurchases = purchases.map((p) => (p.id === updated.id ? { ...updated, userId: existing.userId || currentUser.id } : p));
+      const nextPurchases = purchases.map((p) => (p.id === updated.id ? patchedUpdated : p));
       setPurchases(nextPurchases);
       setProducts(nextProducts);
+      offlineDb.products.bulkPut(nextProducts).catch(() => {});
       persistSnapshotToServer({ purchases: nextPurchases, products: nextProducts });
-      notifyToast('success', `تم تحديث الفاتورة ${updated.referenceNo} بنجاح.`);
+      notifyToast('success', `تم تحديث الفاتورة ${patchedUpdated.referenceNo} بنجاح.`);
       return true;
     },
-    [can, canAccessRecord, currentTenant.settings.allowNegativeStock, currentUser.id, notifyToast, persistSnapshotToServer, products, purchases]
+    [can, canAccessRecord, currentBranch.id, currentTenant.settings.allowNegativeStock, currentUser.id, isSuperAdmin, notifyToast, persistSnapshotToServer, products, purchases, warehouses]
   );
 
   const deletePurchase = useCallback(
@@ -1858,26 +2683,26 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               .filter((i) => i.variantId === v.id)
               .reduce((sum, i) => sum + i.qty, 0);
             if (!qty) return v;
-            const cur = v.stockByBranch[target.branchId] ?? 0;
             const reverseDelta = target.type === 'purchase' ? -qty : qty;
-            const rawNext = Number((cur + reverseDelta).toFixed(3));
-            return {
-              ...v,
-              stockByBranch: {
-                ...v.stockByBranch,
-                [target.branchId]: allowNeg ? rawNext : Math.max(0, rawNext),
-              },
-            };
+            return applyWarehouseStockChange(
+              v,
+              warehouses,
+              target.branchId,
+              target.warehouseId,
+              reverseDelta,
+              { allowNegative: allowNeg }
+            ).variant;
           }),
         };
       });
 
       setPurchases(nextPurchases);
       setProducts(nextProducts);
+      offlineDb.products.bulkPut(nextProducts).catch(() => {});
       persistSnapshotToServer({ purchases: nextPurchases, products: nextProducts });
       notifyToast('info', 'تم حذف الفاتورة وعكس أثرها المخزني.');
     },
-    [can, canAccessRecord, currentTenant.settings.allowNegativeStock, notifyToast, persistSnapshotToServer, products, purchases]
+    [can, canAccessRecord, currentTenant.settings.allowNegativeStock, notifyToast, persistSnapshotToServer, products, purchases, warehouses]
   );
 
   const addWarehouseInvoice = useCallback(
@@ -1888,6 +2713,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         opening_balance: 'warehouse.opening',
         stock_adjustment: 'warehouse.adjustment',
         waste: 'warehouse.waste',
+        transfer: 'warehouse.transfer',
       };
       if (!can(permMap[draft.type])) {
         notifyToast('error', 'ليس لديك صلاحية تنفيذ هذه الحركة المخزنية.');
@@ -1898,15 +2724,62 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return null;
       }
       if (!draft.items.length) {
-        notifyToast('error', 'يرجى إضافة صنف واحد على الأقل إلى الفاتورة المخزنية.');
+        notifyToast('error', 'يرجى إضافة صنف واحد على الأقل إلى السند المخزني.');
         return null;
       }
 
       const branchObj = branches.find((b) => b.id === draft.branchId) || currentBranch;
+      const sourceWh =
+        (draft.warehouseId ? warehouses.find((w) => w.id === draft.warehouseId) : undefined) ||
+        resolveDefaultWarehouseForBranch(warehouses, draft.branchId);
       const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
+
+      let targetBranchObj = branchObj;
+      let targetWh: Warehouse | undefined;
+      if (draft.type === 'transfer') {
+        targetBranchObj = branches.find((b) => b.id === (draft.targetBranchId || draft.branchId)) || branchObj;
+        targetWh =
+          (draft.targetWarehouseId ? warehouses.find((w) => w.id === draft.targetWarehouseId) : undefined) ||
+          resolveDefaultWarehouseForBranch(warehouses, targetBranchObj.id);
+        if (!sourceWh || !targetWh) {
+          notifyToast('error', 'يرجى اختيار مخزن المصدر ومخزن الوجهة.');
+          return null;
+        }
+        if (sourceWh.id === targetWh.id) {
+          notifyToast('error', 'لا يمكن التحويل من نفس المخزن إلى نفسه.');
+          return null;
+        }
+        if (!allowNeg) {
+          for (const item of draft.items) {
+            const prod = products.find((p) => p.id === item.productId);
+            const v = prod?.variants.find((vr) => vr.id === item.variantId);
+            const avail = v ? getVariantWarehouseStock(v, sourceWh.id, draft.branchId, warehouses) : 0;
+            const reqQty = draft.items
+              .filter((x) => x.productId === item.productId && x.variantId === item.variantId)
+              .reduce((s, x) => s + Math.abs(x.qty), 0);
+            if (reqQty > avail + 0.0001) {
+              notifyToast(
+                'error',
+                `الكمية المطلوبة لتحويل "${item.productName} (${item.variantName})" تتجاوز المتوفر في ${sourceWh.name} (${avail}).`
+              );
+              return null;
+            }
+          }
+        }
+      }
+
       let settledNegativeCount = 0;
       const full: WarehouseInvoice = {
         ...draft,
+        warehouseId: sourceWh?.id || draft.warehouseId,
+        warehouseName: sourceWh?.name || draft.warehouseName,
+        ...(draft.type === 'transfer' && targetWh
+          ? {
+              targetBranchId: targetBranchObj.id,
+              targetWarehouseId: targetWh.id,
+              targetWarehouseName: targetWh.name,
+            }
+          : {}),
         id: `whi_${Date.now().toString(36)}`,
         tenantId: currentTenant.id,
         userId: currentUser.id,
@@ -1917,40 +2790,109 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const nextProducts = products.map((prod) => {
         const items = full.items.filter((i) => i.productId === prod.id);
         if (!items.length) return prod;
+
+        let nextBranchIds = prod.branchIds;
+        let nextWarehouseIds = prod.warehouseIds ? [...prod.warehouseIds] : [];
+        if (full.warehouseId && !nextWarehouseIds.includes(full.warehouseId)) {
+          nextWarehouseIds.push(full.warehouseId);
+        }
+        if (full.type === 'transfer' && full.targetBranchId && full.targetWarehouseId) {
+          if (!nextBranchIds.includes(full.targetBranchId)) {
+            nextBranchIds = [...nextBranchIds, full.targetBranchId];
+          }
+          if (!nextWarehouseIds.includes(full.targetWarehouseId)) {
+            nextWarehouseIds.push(full.targetWarehouseId);
+          }
+        }
+
         return {
           ...prod,
+          branchIds: nextBranchIds,
+          warehouseIds: nextWarehouseIds,
           variants: prod.variants.map((v) => {
             const matched = items.filter((i) => i.variantId === v.id);
             if (!matched.length) return v;
             const lastItem = matched[matched.length - 1];
-            const cur = v.stockByBranch[full.branchId] ?? 0;
-            if ((full.type === 'opening_balance' || full.type === 'stock_adjustment') && cur < 0) {
+            let nextVar = v;
+            const curSource = getVariantWarehouseStock(v, full.warehouseId, full.branchId, warehouses);
+            if ((full.type === 'opening_balance' || full.type === 'stock_adjustment') && curSource < 0) {
               settledNegativeCount += 1;
             }
-            let nextQty = cur;
+
+            if (full.type === 'transfer' && full.targetBranchId && full.targetWarehouseId) {
+              const transferQty = matched.reduce((s, it) => s + Math.abs(it.qty), 0);
+              const outRes = applyWarehouseStockChange(
+                nextVar,
+                warehouses,
+                full.branchId,
+                full.warehouseId,
+                -transferQty,
+                { allowNegative: allowNeg }
+              );
+              nextVar = outRes.variant;
+              const inRes = applyWarehouseStockChange(
+                nextVar,
+                warehouses,
+                full.targetBranchId,
+                full.targetWarehouseId,
+                transferQty,
+                { allowNegative: true }
+              );
+              nextVar = inRes.variant;
+              if (outRes.newQty <= v.lowStockThreshold) {
+                triggerNotification(
+                  'stock.low',
+                  'تنبيه انخفاض المخزون بعد تحويل',
+                  `${prod.name} (${v.name}) أصبح ${outRes.newQty} في ${full.warehouseName || branchObj.name}`,
+                  'warehouse_report'
+                );
+              }
+              return nextVar;
+            }
+
             for (const it of matched) {
               if (full.type === 'opening_balance') {
-                nextQty = Number((nextQty + it.qty).toFixed(3));
+                nextVar = applyWarehouseStockChange(
+                  nextVar,
+                  warehouses,
+                  full.branchId,
+                  full.warehouseId,
+                  it.qty,
+                  { allowNegative: true }
+                ).variant;
               } else if (full.type === 'stock_adjustment') {
-                const targetQty = Number(it.newQty.toFixed(3));
-                nextQty = allowNeg ? targetQty : Math.max(0, targetQty);
+                nextVar = applyWarehouseStockChange(
+                  nextVar,
+                  warehouses,
+                  full.branchId,
+                  full.warehouseId,
+                  0,
+                  { allowNegative: allowNeg, absoluteQty: it.newQty }
+                ).variant;
               } else {
-                const afterWaste = Number((nextQty - it.qty).toFixed(3));
-                nextQty = allowNeg ? afterWaste : Math.max(0, afterWaste);
+                nextVar = applyWarehouseStockChange(
+                  nextVar,
+                  warehouses,
+                  full.branchId,
+                  full.warehouseId,
+                  -Math.abs(it.qty),
+                  { allowNegative: allowNeg }
+                ).variant;
               }
             }
-            if (full.type !== 'opening_balance' && nextQty <= v.lowStockThreshold) {
+
+            const finalQty = getVariantWarehouseStock(nextVar, full.warehouseId, full.branchId, warehouses);
+            if (full.type !== 'opening_balance' && finalQty <= v.lowStockThreshold) {
               triggerNotification(
                 'stock.low',
                 'تنبيه انخفاض المخزون بعد حركة مخزنية',
-                `${prod.name} (${v.name}) أصبح ${nextQty} في ${branchObj.name}`,
+                `${prod.name} (${v.name}) أصبح ${finalQty} في ${full.warehouseName || branchObj.name}`,
                 'warehouse_report'
               );
             }
             return {
-              ...v,
+              ...nextVar,
               cost: full.type === 'opening_balance' && lastItem.unitCost > 0 ? lastItem.unitCost : v.cost,
-              stockByBranch: { ...v.stockByBranch, [full.branchId]: nextQty },
             };
           }),
         };
@@ -1967,27 +2909,37 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? 'فاتورة أول المدة'
           : full.type === 'stock_adjustment'
           ? 'فاتورة التسوية المخزنية'
+          : full.type === 'transfer'
+          ? 'سند التحويل المخزني'
           : 'فاتورة التوالف';
-      if (settledNegativeCount > 0) {
-        notifyToast('success', `تم اعتماد ${label} وتسوية العجز السالب تلقائياً لـ ${settledNegativeCount} صنف في ${branchObj.name}.`);
+      if (full.type === 'transfer') {
+        notifyToast('success', `تم اعتماد ${label} (${full.referenceNo}): من ${full.warehouseName} إلى ${full.targetWarehouseName}.`);
+        triggerNotification(
+          'warehouse.transfer',
+          `تحويل مخزني جديد (${full.referenceNo})`,
+          `تم تحويل ${full.items.length} صنف من ${full.warehouseName || branchObj.name} إلى ${full.targetWarehouseName || 'المخزن الوجهة'}.`,
+          'warehouse_report'
+        );
+      } else if (settledNegativeCount > 0) {
+        notifyToast('success', `تم اعتماد ${label} وتسوية العجز السالب تلقائياً لـ ${settledNegativeCount} صنف في ${full.warehouseName || branchObj.name}.`);
       } else {
-        notifyToast('success', `تم اعتماد ${label} (${full.referenceNo}) وتحديث مخزن ${branchObj.name}.`);
+        notifyToast('success', `تم اعتماد ${label} (${full.referenceNo}) وتحديث ${full.warehouseName || branchObj.name}.`);
       }
       return full;
     },
-    [branches, can, currentBranch, currentTenant.id, currentTenant.settings.allowNegativeStock, currentUser.id, currentUser.name, isSuperAdmin, notifyToast, persistSnapshotToServer, products, triggerNotification, warehouseInvoices]
+    [branches, can, currentBranch, currentTenant.id, currentTenant.settings.allowNegativeStock, currentUser.id, currentUser.name, isSuperAdmin, notifyToast, persistSnapshotToServer, products, triggerNotification, warehouseInvoices, warehouses]
   );
 
   const deleteWarehouseInvoice = useCallback(
     (invoiceId: string) => {
       if (!can('warehouse.delete')) {
-        notifyToast('error', 'ليس لديك صلاحية إلغاء أو حذف الفواتير المخزنية.');
+        notifyToast('error', 'ليس لديك صلاحية إلغاء أو حذف السندات المخزنية.');
         return;
       }
       const target = warehouseInvoices.find((w) => w.id === invoiceId);
       if (!target) return;
       if (!canAccessRecord({ userId: target.userId, branchId: target.branchId })) {
-        notifyToast('error', 'غير مصرح لك بحذف فاتورة مخزنية لمستخدم أو فرع آخر.');
+        notifyToast('error', 'غير مصرح لك بحذف سند مخزني لمستخدم أو فرع آخر.');
         return;
       }
 
@@ -2001,22 +2953,40 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           variants: prod.variants.map((v) => {
             const matched = items.filter((i) => i.variantId === v.id);
             if (!matched.length) return v;
-            const cur = v.stockByBranch[target.branchId] ?? 0;
-            let reversed = cur;
-            for (const it of matched) {
-              if (target.type === 'opening_balance' || target.type === 'stock_adjustment') {
-                reversed = Number((reversed - it.qty).toFixed(3));
-              } else {
-                reversed = Number((reversed + it.qty).toFixed(3));
-              }
+            let nextVar = v;
+            if (target.type === 'transfer' && target.targetBranchId && target.targetWarehouseId) {
+              const transferQty = matched.reduce((s, it) => s + Math.abs(it.qty), 0);
+              nextVar = applyWarehouseStockChange(
+                nextVar,
+                warehouses,
+                target.branchId,
+                target.warehouseId,
+                transferQty,
+                { allowNegative: true }
+              ).variant;
+              nextVar = applyWarehouseStockChange(
+                nextVar,
+                warehouses,
+                target.targetBranchId,
+                target.targetWarehouseId,
+                -transferQty,
+                { allowNegative: allowNeg }
+              ).variant;
+              return nextVar;
             }
-            return {
-              ...v,
-              stockByBranch: {
-                ...v.stockByBranch,
-                [target.branchId]: allowNeg ? reversed : Math.max(0, reversed),
-              },
-            };
+            for (const it of matched) {
+              const reverseDelta =
+                target.type === 'opening_balance' || target.type === 'stock_adjustment' ? -it.qty : Math.abs(it.qty);
+              nextVar = applyWarehouseStockChange(
+                nextVar,
+                warehouses,
+                target.branchId,
+                target.warehouseId,
+                reverseDelta,
+                { allowNegative: allowNeg }
+              ).variant;
+            }
+            return nextVar;
           }),
         };
       });
@@ -2025,9 +2995,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setProducts(nextProducts);
       offlineDb.products.bulkPut(nextProducts).catch(() => {});
       persistSnapshotToServer({ warehouseInvoices: nextWarehouseInvoices, products: nextProducts });
-      notifyToast('info', `تم حذف الفاتورة المخزنية ${target.referenceNo} وعكس أثرها على المخزون.`);
+      notifyToast('info', `تم حذف السند المخزني ${target.referenceNo} وعكس أثره على المخازن.`);
     },
-    [can, canAccessRecord, currentTenant.settings.allowNegativeStock, notifyToast, persistSnapshotToServer, products, warehouseInvoices]
+    [can, canAccessRecord, currentTenant.settings.allowNegativeStock, notifyToast, persistSnapshotToServer, products, warehouseInvoices, warehouses]
   );
 
   const upsertSupplier = useCallback(
@@ -2157,6 +3127,22 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setNotifications(next);
     persistSnapshotToServer({ notifications: next });
   }, [notifications, persistSnapshotToServer]);
+
+  const deleteNotification = useCallback(
+    (id: string) => {
+      const next = notifications.filter((n) => n.id !== id);
+      setNotifications(next);
+      persistSnapshotToServer({ notifications: next });
+    },
+    [notifications, persistSnapshotToServer]
+  );
+
+  const clearReadNotifications = useCallback(() => {
+    const next = notifications.filter((n) => !n.read);
+    setNotifications(next);
+    persistSnapshotToServer({ notifications: next });
+    notifyToast('info', 'تم حذف جميع الإشعارات المقروءة.');
+  }, [notifications, notifyToast, persistSnapshotToServer]);
 
   const togglePushRule = useCallback(
     (event: NotificationEventType) => {
@@ -2297,6 +3283,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     branches,
     currentBranch,
     switchBranch,
+    warehouses,
     users,
     currentUser,
     switchUser,
@@ -2311,11 +3298,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addRoleTemplate,
     updateRoleTemplate,
     deleteRoleTemplate,
+    resetRoleTemplatesAndUsers,
     can,
     categories,
     units,
     products,
     paymentMethods,
+    salesReps,
+    salesRepCommissionSchemes,
     customers,
     shifts,
     invoices,
@@ -2358,13 +3348,19 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addQuickCustomer,
     upsertCustomer,
     deleteCustomer,
+    upsertSalesRep,
+    deleteSalesRep,
+    upsertCommissionScheme,
+    deleteCommissionScheme,
     addExpense,
     deleteExpense,
     addExpenseCategory,
     deleteExpenseCategory,
     addAccountingVoucher,
     deleteAccountingVoucher,
+    collectInvoice,
     upsertProduct,
+    importProductsBulk,
     deleteProduct,
     deleteVariantSafely,
     upsertCategory,
@@ -2373,6 +3369,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     deleteUnit,
     upsertBranch,
     deleteBranch,
+    upsertWarehouse,
+    deleteWarehouse,
     addPurchase,
     updatePurchase,
     deletePurchase,
@@ -2387,6 +3385,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     logPrintJob,
     markNotificationRead,
     markAllNotificationsRead,
+    deleteNotification,
+    clearReadNotifications,
     togglePushRule,
     triggerNotification,
     revokePushSubscription,

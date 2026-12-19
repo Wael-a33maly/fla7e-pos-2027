@@ -6,7 +6,10 @@ import {
   ArrowUpRight,
   BarChart3,
   BellRing,
+  BookOpen,
   Boxes,
+  Briefcase,
+  Building2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -15,10 +18,12 @@ import {
   Clock,
   FileCode2,
   FilePlus2,
+  FileSpreadsheet,
   FileText,
   FolderTree,
   History,
   Landmark,
+  Layers,
   LayoutDashboard,
   Package,
   Printer,
@@ -40,6 +45,7 @@ import {
 } from 'lucide-react';
 import { NavTab, usePos } from '../context/PosContext';
 import { PermissionKey } from '../types/pos';
+import { computeAccountingSnapshot } from '../utils/accountingEngine';
 
 interface SidebarNavProps {
   mobileOpen: boolean;
@@ -56,6 +62,7 @@ interface TreeLeafItem {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   permission?: PermissionKey;
+  children?: TreeLeafItem[];
 }
 
 interface TreeCategoryGroup {
@@ -116,7 +123,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
   },
   {
     id: 'catalog_group',
-    label: 'الكتالوج والعملاء والفروع',
+    label: 'التعريفات',
     icon: Package,
     children: [
       {
@@ -158,7 +165,75 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         subTab: 'customers',
         label: 'العملاء',
         icon: Users,
-        permission: 'catalog.manage',
+        permission: 'customers.manage',
+      },
+      {
+        id: 'sales_reps_group',
+        tab: 'sales_reps',
+        subTab: 'sales_reps_dashboard',
+        label: 'المناديب والتقارير',
+        icon: Briefcase,
+        children: [
+          {
+            id: 'rep_sr_dashboard',
+            tab: 'sales_reps',
+            subTab: 'sales_reps_dashboard',
+            isDefaultForTab: true,
+            label: 'لوحة تحكم المناديب',
+            icon: BarChart3,
+            permission: 'sales_reps.view',
+          },
+          {
+            id: 'cat_sales_reps',
+            tab: 'sales_reps',
+            subTab: 'sales_reps_manage',
+            label: 'تعريف المناديب',
+            icon: Users,
+            permission: 'sales_reps.manage',
+            children: [
+              {
+                id: 'cat_sales_reps_manage',
+                tab: 'sales_reps',
+                subTab: 'sales_reps_manage',
+                label: 'بطاقات وإدارة المناديب',
+                icon: Users,
+                permission: 'sales_reps.manage',
+              },
+              {
+                id: 'cat_sales_reps_commissions',
+                tab: 'sales_reps',
+                subTab: 'sales_reps_commissions',
+                label: 'شرائح عمولة المناديب',
+                icon: Layers,
+                permission: 'sales_reps.manage',
+              },
+            ],
+          },
+          {
+            id: 'rep_sr_invoices',
+            tab: 'sales_reps',
+            subTab: 'sales_reps_invoices',
+            label: 'تقاطع الفواتير والمناديب',
+            icon: FileSpreadsheet,
+            permission: 'sales_reps.view',
+          },
+          {
+            id: 'rep_sr_collections',
+            tab: 'sales_reps',
+            subTab: 'sales_reps_collections',
+            label: 'حركة قبض المناديب',
+            icon: ArrowDownLeft,
+            permission: 'sales_reps.view',
+          },
+          {
+            id: 'rep_sr_reports',
+            tab: 'sales_reps',
+            subTab: 'sales_reps_reports',
+            label: 'التقارير التحليلية للمناديب',
+            icon: TrendingUp,
+            permission: 'sales_reps.view',
+          },
+        ],
       },
     ],
   },
@@ -188,7 +263,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
   },
   {
     id: 'warehouse_group',
-    label: 'نظام المخازن (حسب الفرع)',
+    label: 'نظام المخازن',
     icon: Warehouse,
     children: [
       {
@@ -196,9 +271,33 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         tab: 'warehouse',
         subTab: 'stock',
         isDefaultForTab: true,
-        label: 'أرصدة مخزن الفرع',
+        label: 'أرصدة المخازن',
         icon: Boxes,
         permission: 'warehouse.view',
+      },
+      {
+        id: 'wh_warehouses',
+        tab: 'warehouse',
+        subTab: 'warehouses',
+        label: 'تعريف وإدارة المخازن',
+        icon: Warehouse,
+        permission: 'warehouse.manage',
+      },
+      {
+        id: 'wh_branches',
+        tab: 'warehouse',
+        subTab: 'branches',
+        label: 'إنشاء وإدارة الأفرع',
+        icon: Building2,
+        permission: 'warehouse.manage',
+      },
+      {
+        id: 'wh_item_card',
+        tab: 'warehouse',
+        subTab: 'item_card',
+        label: 'كارت الصنف',
+        icon: ClipboardList,
+        permission: 'warehouse.stock_card',
       },
       {
         id: 'wh_opening',
@@ -225,12 +324,27 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         permission: 'warehouse.waste',
       },
       {
+        id: 'wh_transfer',
+        tab: 'warehouse',
+        subTab: 'transfer',
+        label: 'تحويل بين المخازن والأفرع',
+        icon: ArrowLeftRight,
+        permission: 'warehouse.transfer',
+      },
+      {
         id: 'wh_history',
         tab: 'warehouse',
         subTab: 'history',
-        label: 'سجل وحركات المخزن',
+        label: 'سجل وحركات المخازن',
         icon: History,
         permission: 'warehouse.view',
+      },
+      {
+        id: 'wh_reports',
+        tab: 'warehouse_report',
+        label: 'تقارير المخازن الشاملة',
+        icon: BarChart3,
+        permission: 'reports.view',
       },
     ],
   },
@@ -276,8 +390,123 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         tab: 'accounting',
         subTab: 'overview',
         isDefaultForTab: true,
-        label: 'لوحة الخزينة والربط المالي',
+        label: 'لوحة الخزينة والربط',
         icon: Landmark,
+        permission: 'accounting.view',
+      },
+      {
+        id: 'acc_coa',
+        tab: 'accounting',
+        subTab: 'coa',
+        label: 'شجرة الحسابات',
+        icon: FolderTree,
+        permission: 'accounting.view',
+      },
+      {
+        id: 'acc_closing',
+        tab: 'accounting',
+        subTab: 'closing_trading',
+        label: 'الحسابات الختامية والميزان',
+        icon: FileSpreadsheet,
+        permission: 'accounting.closing_reports',
+        children: [
+          {
+            id: 'acc_close_trading',
+            tab: 'accounting',
+            subTab: 'closing_trading',
+            label: 'حساب المتاجرة',
+            icon: TrendingUp,
+            permission: 'accounting.closing_reports',
+          },
+          {
+            id: 'acc_close_pnl',
+            tab: 'accounting',
+            subTab: 'closing_pnl',
+            label: 'حساب الأرباح والخسائر',
+            icon: BarChart3,
+            permission: 'accounting.closing_reports',
+          },
+          {
+            id: 'acc_close_bs',
+            tab: 'accounting',
+            subTab: 'closing_balance_sheet',
+            label: 'الميزانية العمومية',
+            icon: Landmark,
+            permission: 'accounting.closing_reports',
+          },
+          {
+            id: 'acc_close_tb',
+            tab: 'accounting',
+            subTab: 'closing_trial_balance',
+            label: 'ميزان المراجعة',
+            icon: Scale,
+            permission: 'accounting.closing_reports',
+          },
+        ],
+      },
+      {
+        id: 'acc_analytical',
+        tab: 'accounting',
+        subTab: 'analytical_customers',
+        label: 'الحسابات التحليلية',
+        icon: Layers,
+        permission: 'accounting.analytical',
+        children: [
+          {
+            id: 'acc_ana_customers',
+            tab: 'accounting',
+            subTab: 'analytical_customers',
+            label: 'تحليلي العملاء',
+            icon: Users,
+            permission: 'accounting.analytical',
+          },
+          {
+            id: 'acc_ana_suppliers',
+            tab: 'accounting',
+            subTab: 'analytical_suppliers',
+            label: 'تحليلي الموردين',
+            icon: UserCheck,
+            permission: 'accounting.analytical',
+          },
+          {
+            id: 'acc_ana_branches',
+            tab: 'accounting',
+            subTab: 'analytical_branches',
+            label: 'مراكز التكلفة والفروع',
+            icon: Store,
+            permission: 'accounting.analytical',
+          },
+          {
+            id: 'acc_ana_shifts',
+            tab: 'accounting',
+            subTab: 'analytical_shifts',
+            label: 'تحليلي الصناديق والورديات',
+            icon: Clock,
+            permission: 'accounting.analytical',
+          },
+          {
+            id: 'acc_ana_categories',
+            tab: 'accounting',
+            subTab: 'analytical_categories',
+            label: 'تحليل بنود المصروفات والإيرادات',
+            icon: BarChart3,
+            permission: 'accounting.analytical',
+          },
+        ],
+      },
+      {
+        id: 'acc_ledger',
+        tab: 'accounting',
+        subTab: 'ledger',
+        label: 'دفتر الأستاذ العام',
+        icon: BookOpen,
+        permission: 'accounting.view',
+      },
+      {
+        id: 'acc_unified_report',
+        tab: 'accounting_report',
+        label: 'التقرير المحاسبي الموحد (لغير المحاسبين)',
+        icon: FileText,
         permission: 'accounting.view',
       },
       {
@@ -308,7 +537,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         id: 'acc_vouchers',
         tab: 'accounting',
         subTab: 'vouchers',
-        label: 'سجل السندات المحاسبية',
+        label: 'سجل السندات',
         icon: History,
         permission: 'accounting.view',
       },
@@ -347,13 +576,6 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         icon: Warehouse,
         permission: 'warehouse.view',
       },
-      {
-        id: 'rep_accounting',
-        tab: 'accounting_report',
-        label: 'التقرير المحاسبي الموحد',
-        icon: Landmark,
-        permission: 'accounting.view',
-      },
     ],
   },
   {
@@ -387,7 +609,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         tab: 'notifications',
         label: 'إشعارات Push',
         icon: BellRing,
-        permission: 'notifications.manage',
+        permission: 'notifications.view',
       },
       {
         id: 'sys_api',
@@ -404,10 +626,18 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         permission: 'settings.manage',
       },
       {
+        id: 'sys_print_templates',
+        tab: 'print_templates',
+        label: 'قوالب الطباعة',
+        icon: Printer,
+        permission: 'settings.print_templates',
+      },
+      {
         id: 'sys_blueprint',
         tab: 'blueprint',
         label: 'معمارية Laravel وهواستنجر',
         icon: FileCode2,
+        permission: 'settings.manage',
       },
     ],
   },
@@ -420,60 +650,221 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   onToggleCollapse,
 }) => {
   const {
+    currentTenant,
+    branches,
+    currentBranch,
+    isSuperAdmin,
     activeTab,
     activeSubTab,
     navigateTo,
     can,
+    customers,
+    invoices,
+    purchases,
+    expenses,
+    warehouseInvoices,
+    accountingVouchers,
+    paymentMethods,
+    suppliers,
+    products,
+    shifts,
+    salesReps,
+    canAccessRecord,
   } = usePos();
+
+  const scopedVoucherCount = useMemo(
+    () => accountingVouchers.filter((v) => canAccessRecord({ userId: v.userId, branchId: v.branchId })).length,
+    [accountingVouchers, canAccessRecord]
+  );
+
+  const analyticalCounts = useMemo(() => {
+    const snap = computeAccountingSnapshot({
+      branchFilter: isSuperAdmin ? 'all' : currentBranch.id,
+      shiftClosingMode: 'closed_only',
+      chartOfAccounts: currentTenant.settings.chartOfAccounts,
+      branches,
+      customers,
+      invoices: invoices.filter((i) => canAccessRecord(i)),
+      purchases: purchases.filter((p) => canAccessRecord({ userId: p.userId, branchId: p.branchId })),
+      expenses: expenses.filter((e) => canAccessRecord(e)),
+      warehouseInvoices: warehouseInvoices.filter((w) => canAccessRecord({ userId: w.userId, branchId: w.branchId })),
+      accountingVouchers: accountingVouchers.filter((v) => canAccessRecord({ userId: v.userId, branchId: v.branchId })),
+      paymentMethods,
+      suppliers,
+      products,
+      shifts: shifts.filter((s) => canAccessRecord({ userId: s.userId, branchId: s.branchId })),
+      salesReps,
+      salesRepCommissionSchemes: currentTenant.settings.salesRepCommissionSchemes,
+      decimals: currentTenant.settings.decimals,
+    });
+    return {
+      customers: snap.analytical.customers.length,
+      suppliers: snap.analytical.suppliers.length,
+      branches: snap.analytical.branches.length,
+      shifts: snap.analytical.shifts.length,
+      categories: snap.analytical.categoriesBreakdown.length,
+    };
+  }, [
+    accountingVouchers,
+    branches,
+    canAccessRecord,
+    currentBranch.id,
+    currentTenant.settings.chartOfAccounts,
+    currentTenant.settings.decimals,
+    currentTenant.settings.salesRepCommissionSchemes,
+    customers,
+    expenses,
+    invoices,
+    isSuperAdmin,
+    paymentMethods,
+    products,
+    purchases,
+    salesReps,
+    shifts,
+    suppliers,
+    warehouseInvoices,
+  ]);
+
+  const filterLeafItems = (items: TreeLeafItem[]): TreeLeafItem[] =>
+    items
+      .filter((item) => !item.permission || can(item.permission))
+      .map((item) =>
+        item.children
+          ? {
+              ...item,
+              children: filterLeafItems(item.children),
+            }
+          : item
+      )
+      .filter((item) => !item.children || item.children.length > 0);
 
   const visibleCategories = useMemo(() => {
     return TREE_CATEGORIES.map((group) => ({
       ...group,
-      children: group.children.filter((item) => !item.permission || can(item.permission)),
+      children: filterLeafItems(group.children),
     })).filter((group) => group.children.length > 0);
   }, [can]);
 
+  // True Accordion state: only one top-level group (and one nested subgroup per level) open at a time
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(() => ({
     pos_ops: true,
-    sales_shifts: true,
-    catalog_group: true,
-    purchases_group: true,
-    warehouse_group: true,
-    suppliers_group: true,
-    accounting_group: true,
-    reports_group: true,
-    labels_group: true,
-    system_group: false,
   }));
 
-  // Ensure the group containing the active tab stays expanded when activeTab changes
-  useEffect(() => {
-    const owner = visibleCategories.find((g) => g.children.some((c) => c.tab === activeTab));
-    if (owner) {
-      setExpandedGroups((prev) => (prev[owner.id] ? prev : { ...prev, [owner.id]: true }));
+  const isLeafActive = (item: TreeLeafItem): boolean => {
+    if (item.children && item.children.length > 0) {
+      return item.children.some((sub) => isLeafActive(sub));
     }
-  }, [activeTab, visibleCategories]);
-
-  const toggleGroup = (groupId: string) => {
-    setExpandedGroups((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
-  };
-
-  const allExpanded = visibleCategories.every((g) => expandedGroups[g.id]);
-
-  const toggleExpandAll = () => {
-    const nextVal = !allExpanded;
-    const nextMap: Record<string, boolean> = {};
-    visibleCategories.forEach((g) => {
-      nextMap[g.id] = nextVal;
-    });
-    setExpandedGroups(nextMap);
-  };
-
-  const isLeafActive = (item: TreeLeafItem) => {
     if (item.tab !== activeTab) return false;
     if (!item.subTab) return true;
-    if (activeSubTab) return activeSubTab === item.subTab;
+    if (activeSubTab) {
+      if (activeSubTab === 'analytical' && item.subTab === 'analytical_customers') return true;
+      if (activeSubTab === 'closing' && item.subTab === 'closing_trading') return true;
+      return activeSubTab === item.subTab;
+    }
     return Boolean(item.isDefaultForTab);
+  };
+
+  // Auto-open strictly the active route's ancestor chain (collapsing other top-level groups)
+  useEffect(() => {
+    const collectActiveAncestorIds = (items: TreeLeafItem[]): string[] => {
+      for (const item of items) {
+        if (item.children && item.children.length > 0) {
+          if (item.children.some((sub) => isLeafActive(sub))) {
+            return [item.id, ...collectActiveAncestorIds(item.children)];
+          }
+        }
+      }
+      return [];
+    };
+
+    const owner = visibleCategories.find((g) => g.children.some((c) => isLeafActive(c)));
+    if (owner) {
+      const idsToExpand = [owner.id, ...collectActiveAncestorIds(owner.children)];
+      setExpandedGroups(() => {
+        const next: Record<string, boolean> = {};
+        for (const id of idsToExpand) next[id] = true;
+        return next;
+      });
+    }
+  }, [activeSubTab, activeTab, visibleCategories]);
+
+  // Helper to collect sibling group IDs so opening any node closes all its siblings automatically
+  const findSiblingIds = (targetId: string): string[] | null => {
+    if (visibleCategories.some((g) => g.id === targetId)) {
+      return visibleCategories.map((g) => g.id);
+    }
+    const searchChildren = (items: TreeLeafItem[]): string[] | null => {
+      if (items.some((i) => i.id === targetId && i.children && i.children.length > 0)) {
+        return items.filter((i) => i.children && i.children.length > 0).map((i) => i.id);
+      }
+      for (const item of items) {
+        if (item.children && item.children.length > 0) {
+          const found = searchChildren(item.children);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    for (const g of visibleCategories) {
+      const found = searchChildren(g.children);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  const toggleGroup = (groupId: string) => {
+    setExpandedGroups((prev) => {
+      const willOpen = !prev[groupId];
+      const next: Record<string, boolean> = { ...prev };
+      const siblings = findSiblingIds(groupId);
+      if (willOpen && siblings) {
+        // Collect all descendant group IDs of closed siblings so nothing stays stale open
+        const collectDescendantIds = (items: TreeLeafItem[], acc: string[]) => {
+          for (const item of items) {
+            if (item.children && item.children.length > 0) {
+              acc.push(item.id);
+              collectDescendantIds(item.children, acc);
+            }
+          }
+        };
+        for (const sibId of siblings) {
+          if (sibId !== groupId) {
+            delete next[sibId];
+            const topGroup = visibleCategories.find((g) => g.id === sibId);
+            if (topGroup) {
+              const desc: string[] = [];
+              collectDescendantIds(topGroup.children, desc);
+              for (const dId of desc) delete next[dId];
+            }
+          }
+        }
+      }
+      next[groupId] = willOpen;
+      return next;
+    });
+  };
+
+  const collapseAll = () => {
+    setExpandedGroups({});
+  };
+
+  const getLeafDisplayLabel = (item: TreeLeafItem): string => {
+    switch (item.id) {
+      case 'acc_vouchers':
+        return `${item.label} (${scopedVoucherCount})`;
+      case 'acc_ana_customers':
+        return `${item.label} (${analyticalCounts.customers})`;
+      case 'acc_ana_suppliers':
+        return `${item.label} (${analyticalCounts.suppliers})`;
+      case 'acc_ana_branches':
+        return `${item.label} (${analyticalCounts.branches})`;
+      case 'acc_ana_shifts':
+        return `${item.label} (${analyticalCounts.shifts})`;
+      case 'acc_ana_categories':
+        return `${item.label} (${analyticalCounts.categories})`;
+      default:
+        return item.label;
+    }
   };
 
   const renderSidebarContent = (isCollapsed: boolean) => (
@@ -484,12 +875,22 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     >
       <div className="h-16 px-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 overflow-hidden">
-          <div className="w-9 h-9 rounded-lg bg-teal-700 text-white flex items-center justify-center shrink-0">
-            <ShoppingBag className="w-5 h-5" />
-          </div>
+          {currentTenant.settings.logoDataUrl ? (
+            <div className="w-9 h-9 rounded-lg bg-white border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
+              <img
+                src={currentTenant.settings.logoDataUrl}
+                alt={currentTenant.name}
+                className="w-full h-full object-contain"
+              />
+            </div>
+          ) : (
+            <div className="w-9 h-9 rounded-lg bg-teal-700 text-white flex items-center justify-center shrink-0">
+              <ShoppingBag className="w-5 h-5" />
+            </div>
+          )}
           {!isCollapsed && (
-            <span className="text-lg font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-              ميزان POS
+            <span className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+              {currentTenant.name}
             </span>
           )}
         </div>
@@ -513,13 +914,13 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       {/* Tree Navigation Controls */}
       {!isCollapsed && (
         <div className="px-3 pt-2.5 pb-1 flex items-center justify-between text-[11px] text-slate-400">
-          <span className="font-semibold">شجرة أقسام النظام</span>
+          <span className="font-semibold">أقسام النظام (أكورديون)</span>
           <button
             type="button"
-            onClick={toggleExpandAll}
+            onClick={collapseAll}
             className="text-teal-700 dark:text-teal-400 font-semibold hover:underline"
           >
-            {allExpanded ? 'طي الكل' : 'توسيع الكل'}
+            طي الكل
           </button>
         </div>
       )}
@@ -532,14 +933,19 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
           const isOpen = Boolean(expandedGroups[group.id]);
 
           if (isCollapsed) {
-            const firstChild = group.children[0];
+            const getFirstLeaf = (item?: TreeLeafItem): TreeLeafItem | undefined => {
+              if (!item) return undefined;
+              if (item.children && item.children.length > 0) return getFirstLeaf(item.children[0]);
+              return item;
+            };
+            const firstLeaf = getFirstLeaf(group.children[0]);
             return (
               <button
                 key={group.id}
                 type="button"
                 onClick={() => {
-                  if (firstChild) {
-                    navigateTo(firstChild.tab, firstChild.subTab ?? null);
+                  if (firstLeaf) {
+                    navigateTo(firstLeaf.tab, firstLeaf.subTab ?? null);
                   }
                   onCloseMobile();
                 }}
@@ -554,6 +960,71 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
               </button>
             );
           }
+
+          const renderTreeLeaf = (item: TreeLeafItem, depth: number): React.ReactNode => {
+            const ItemIcon = item.icon;
+            const active = isLeafActive(item);
+            if (item.children && item.children.length > 0) {
+              const subOpen = Boolean(expandedGroups[item.id]);
+              return (
+                <div key={item.id} className="space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => toggleGroup(item.id)}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg ${
+                      depth > 0 ? 'text-[11px]' : 'text-xs'
+                    } font-semibold transition-colors ${
+                      active
+                        ? 'bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300'
+                        : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <ItemIcon className={`${depth > 0 ? 'w-3 h-3' : 'w-3.5 h-3.5'} shrink-0`} />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    <span className="flex items-center gap-1 shrink-0">
+                      <span className="text-[10px] font-normal text-slate-400 tabular-nums">
+                        {item.children.length}
+                      </span>
+                      {subOpen ? (
+                        <ChevronDown className="w-3 h-3 text-slate-400" />
+                      ) : (
+                        <ChevronLeft className="w-3 h-3 text-slate-400" />
+                      )}
+                    </span>
+                  </button>
+
+                  {subOpen && (
+                    <div className="mr-3 pr-2 border-r border-slate-200 dark:border-slate-700/80 space-y-0.5 py-0.5">
+                      {item.children.map((sub) => renderTreeLeaf(sub, depth + 1))}
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  navigateTo(item.tab, item.subTab ?? null);
+                  onCloseMobile();
+                }}
+                className={`w-full flex items-center gap-2 ${
+                  depth > 0 ? 'px-2 py-1.5 text-[11px]' : 'px-2.5 py-1.5 text-xs'
+                } rounded-lg font-medium transition-colors ${
+                  active
+                    ? 'bg-teal-700 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <ItemIcon className={`${depth > 0 ? 'w-3 h-3' : 'w-3.5 h-3.5'} shrink-0`} />
+                <span className="truncate flex-1 text-right">{getLeafDisplayLabel(item)}</span>
+              </button>
+            );
+          };
 
           return (
             <div key={group.id} className="space-y-0.5">
@@ -586,28 +1057,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
               {/* Tree Branch Children */}
               {isOpen && (
                 <div className="mr-3.5 pr-2.5 border-r border-slate-200 dark:border-slate-700/80 space-y-0.5 py-0.5">
-                  {group.children.map((item) => {
-                    const ChildIcon = item.icon;
-                    const active = isLeafActive(item);
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => {
-                          navigateTo(item.tab, item.subTab ?? null);
-                          onCloseMobile();
-                        }}
-                        className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                          active
-                            ? 'bg-teal-700 text-white'
-                            : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        <ChildIcon className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{item.label}</span>
-                      </button>
-                    );
-                  })}
+                  {group.children.map((item) => renderTreeLeaf(item, 0))}
                 </div>
               )}
             </div>

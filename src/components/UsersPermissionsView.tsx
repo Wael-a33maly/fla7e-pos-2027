@@ -33,6 +33,7 @@ export const UsersPermissionsView: React.FC = () => {
     addRoleTemplate,
     updateRoleTemplate,
     deleteRoleTemplate,
+    resetRoleTemplatesAndUsers,
     isSuperAdmin,
     isBranchManager,
     can,
@@ -50,6 +51,7 @@ export const UsersPermissionsView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'users' | 'templates'>('users');
   const [showModal, setShowModal] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
+  const [permSearch, setPermSearch] = useState('');
 
   // Template Modal State
   const [showTemplateModal, setShowTemplateModal] = useState(false);
@@ -209,7 +211,18 @@ export const UsersPermissionsView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => resetRoleTemplatesAndUsers(true)}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-300 text-xs font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors"
+              title="إعادة ضبط قوالب النظام ومزامنة صلاحيات كافة المستخدمين مع جميع الميزات الجديدة"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>إعادة ضبط ومزامنة صلاحيات النظام</span>
+            </button>
+          )}
           {activeTab === 'users' && canManageUsers && (
             <button
               onClick={openNewUserModal}
@@ -316,9 +329,9 @@ export const UsersPermissionsView: React.FC = () => {
                         </span>
                       </div>
                       <div className="flex items-center justify-between">
-                        <span>رمز الدخول PIN:</span>
-                        <strong className="font-mono-tabular bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded">
-                          {u.pinCode}
+                        <span>رمز الدخول السريع:</span>
+                        <strong className="font-mono-tabular bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded tracking-widest text-slate-500">
+                          {u.pinCode ? '••••' : 'غير محدد'}
                         </strong>
                       </div>
                     </div>
@@ -692,14 +705,23 @@ export const UsersPermissionsView: React.FC = () => {
                 </div>
                 <div>
                   <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
-                    رمز الدخول السريع (PIN)
+                    رمز الدخول السريع (PIN — 4 إلى 8 أرقام)
                   </label>
                   <input
-                    type="text"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
                     value={editingUser.pinCode}
-                    onChange={(e) => setEditingUser({ ...editingUser, pinCode: e.target.value })}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
+                    onChange={(e) => setEditingUser({ ...editingUser, pinCode: e.target.value.replace(/\D/g, '') })}
+                    placeholder="أدخل رمزاً فريداً"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular tracking-widest"
                   />
+                  {editingUser.pinCode &&
+                    users.some((u) => u.id !== editingUser.id && u.pinCode === editingUser.pinCode) && (
+                      <p className="text-[10px] text-amber-600 dark:text-amber-400 mt-1 font-semibold">
+                        تنبيه: هذا الرمز مستخدم لموظف آخر؛ يُفضّل اختيار رمز فريد لكل مستخدم.
+                      </p>
+                    )}
                 </div>
                 <div className="flex items-end pb-2">
                   <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-800 dark:text-slate-200">
@@ -754,7 +776,7 @@ export const UsersPermissionsView: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="font-bold text-sm text-slate-900 dark:text-slate-100">
-                      الصلاحيات التفصيلية للعمليات (بما فيها الخصم والميزان والمخازن)
+                      الصلاحيات التفصيلية للعمليات (المحاسبة، الشجرة، المخازن، كارت الصنف، العملاء)
                     </span>
                     <span className="text-teal-700 dark:text-teal-400 font-bold tabular-nums">
                       {(editingUser.customPermissions || ROLE_PERMISSIONS[editingUser.role]).length} من{' '}
@@ -786,10 +808,22 @@ export const UsersPermissionsView: React.FC = () => {
                   </div>
                 </div>
 
+                <input
+                  type="search"
+                  value={permSearch}
+                  onChange={(e) => setPermSearch(e.target.value)}
+                  placeholder="ابحث داخل الصلاحيات (مثال: حذف، تقارير، هوامش، استضافة، مناديب)..."
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+                />
+
                 <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
                   {permissionGroups.map((group) => {
+                    const q = permSearch.trim().toLowerCase();
                     const groupPerms = ALL_PERMISSIONS.filter(
-                      (p) => p.group === group && (isSuperAdmin || p.key !== 'tenant.super_admin')
+                      (p) =>
+                        p.group === group &&
+                        (isSuperAdmin || p.key !== 'tenant.super_admin') &&
+                        (!q || p.label.toLowerCase().includes(q) || p.group.toLowerCase().includes(q) || p.key.toLowerCase().includes(q))
                     );
                     if (groupPerms.length === 0) return null;
                     const currentPerms = editingUser.customPermissions || ROLE_PERMISSIONS[editingUser.role];

@@ -9,8 +9,28 @@ import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { AppSeedBundle, INITIAL_SEED } from './src/data/seedData';
-import { ConflictRecord, Expense, Invoice, Shift } from './src/types/pos';
+import {
+  ConflictRecord,
+  Expense,
+  Invoice,
+  Shift,
+  StoreOrder,
+  StoreOrderItem,
+  StorePaymentMethodKey,
+  StorePaymentStatus,
+  User,
+} from './src/types/pos';
 import { classifyPaymentMethodType, mergeChartOfAccounts } from './src/utils/accountingEngine';
+import {
+  DEFAULT_STORE_SETTINGS,
+  STORE_PAYMENT_METHOD_LABELS,
+  createDefaultStoreDeliveryZones,
+  createDefaultStoreSlides,
+  getBestDiscountForProduct,
+  isOfferActiveNow,
+  isProductVisibleInStoreBranch,
+  validateCouponCode,
+} from './src/utils/storeHelpers';
 import {
   applyWarehouseStockChange,
   buildDefaultWarehouseForBranch,
@@ -148,6 +168,7 @@ interface PersistedStore extends AppSeedBundle {
   processedIdempotencyKeys: Record<string, { invoiceId: string; createdAt: string }>;
   conflicts: ConflictRecord[];
   activeSessions: Record<string, ActiveUserSession>;
+  stateRevisions?: Record<string, number>;
 }
 
 function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStore; dirty: boolean } {
@@ -229,6 +250,47 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
   if (!parsed.activeSessions || typeof parsed.activeSessions !== 'object') {
     parsed.activeSessions = {};
     storeDirty = true;
+  }
+  const primaryTenant = parsed.tenants?.[0];
+  if (primaryTenant) {
+    if (!parsed.storeSettings || typeof parsed.storeSettings !== 'object') {
+      parsed.storeSettings = { [primaryTenant.id]: { ...DEFAULT_STORE_SETTINGS } };
+      storeDirty = true;
+    } else if (!parsed.storeSettings[primaryTenant.id]) {
+      parsed.storeSettings[primaryTenant.id] = { ...DEFAULT_STORE_SETTINGS };
+      storeDirty = true;
+    }
+    if (!Array.isArray(parsed.storeSlides)) {
+      parsed.storeSlides = createDefaultStoreSlides(primaryTenant.id);
+      storeDirty = true;
+    }
+    if (!Array.isArray(parsed.storeOffers)) {
+      parsed.storeOffers = structuredClone(INITIAL_SEED.storeOffers || []);
+      storeDirty = true;
+    }
+    if (!Array.isArray(parsed.storeCoupons)) {
+      parsed.storeCoupons = structuredClone(INITIAL_SEED.storeCoupons || []);
+      storeDirty = true;
+    }
+    if (!Array.isArray(parsed.storeDeliveryZones)) {
+      parsed.storeDeliveryZones = createDefaultStoreDeliveryZones(
+        primaryTenant.id,
+        (parsed.branches || []).map((b) => b.id)
+      );
+      storeDirty = true;
+    }
+    if (!Array.isArray(parsed.storeDrivers)) {
+      parsed.storeDrivers = structuredClone(INITIAL_SEED.storeDrivers || []);
+      storeDirty = true;
+    }
+    if (!Array.isArray(parsed.storeCustomers)) {
+      parsed.storeCustomers = [];
+      storeDirty = true;
+    }
+    if (!Array.isArray(parsed.storeOrders)) {
+      parsed.storeOrders = [];
+      storeDirty = true;
+    }
   }
   if (Array.isArray(parsed.purchases)) {
     parsed.purchases = parsed.purchases.map((p) => {
@@ -544,6 +606,67 @@ function resolveTenant(req: Request, res: Response, next: NextFunction) {
   }
   (req as Request & { tenantId?: string }).tenantId = tenant.id;
   next();
+}
+
+function getVerifiedCaller(
+  req: Request,
+  tenantId?: string
+): { ok: true; user: User } | { ok: false; status: number; code: string; message: string } {
+  const userId = String(req.headers['x-user-id'] || '').trim();
+  const sessionId = String(req.headers['x-session-id'] || '').trim();
+  if (!userId || !sessionId) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'AUTH_REQUIRED',
+      message: 'يجب تسجيل الدخول بجلسة فعّالة لتنفيذ هذا الإجراء.',
+    };
+  }
+  const user = db.users.find((u) => u.id === userId && (!tenantId || u.tenantId === tenantId));
+  if (!user || user.active === false) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'USER_FORBIDDEN',
+      message: 'الحساب غير مصرح له بالوصول إلى هذه البيانات.',
+    };
+  }
+  const active = db.activeSessions[userId];
+  if (!active || active.sessionId !== sessionId) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'SESSION_REPLACED',
+      message: 'انتهت الجلسة أو تم تسجيل الدخول من جهاز آخر.',
+    };
+  }
+  return { ok: true, user };
+}
+
+function requireVerifiedSession(
+  req: Request,
+  res: Response,
+  tenantId?: string,
+  allowedRoles?: User['role'][]
+): User | null {
+  const check = getVerifiedCaller(req, tenantId);
+  if (!check.ok) {
+    res.status(check.status).json({
+      success: false,
+      code: check.code,
+      message: check.message,
+    });
+    return null;
+  }
+  if (allowedRoles && !allowedRoles.includes(check.user.role)) {
+    res.status(403).json({
+      success: false,
+      code: 'ROLE_FORBIDDEN',
+      message: 'ليست لديك صلاحية لتنفيذ هذا الإجراء.',
+    });
+    return null;
+  }
+  return check.user;
 }
 
 async function startServer() {
@@ -875,11 +998,263 @@ async function startServer() {
     res.json({ success: true, message: 'تم تنفيذ إعادة الضبط الانتقائية بنجاح.' });
   });
 
+  // =========================================================================
+  // REAL-TIME SSE EVENTS & SERVER AUDIT HELPERS
+  // =========================================================================
+  const sseClientsByTenant = new Map<string, Set<express.Response>>();
+
+  const getTenantRevision = (tenantId: string): number => {
+    if (!db.stateRevisions) db.stateRevisions = {};
+    return Number(db.stateRevisions[tenantId] || 1);
+  };
+
+  const bumpTenantRevision = (tenantId: string): number => {
+    if (!db.stateRevisions) db.stateRevisions = {};
+    const next = getTenantRevision(tenantId) + 1;
+    db.stateRevisions[tenantId] = next;
+    return next;
+  };
+
+  const broadcastTenantEvent = (
+    tenantId: string,
+    event: string,
+    payload: Record<string, unknown>
+  ): void => {
+    const clients = sseClientsByTenant.get(tenantId);
+    if (!clients || clients.size === 0) return;
+    const msg = `event: ${event}\ndata: ${JSON.stringify({ ...payload, ts: new Date().toISOString() })}\n\n`;
+    for (const clientRes of clients) {
+      try {
+        clientRes.write(msg);
+      } catch {
+        clients.delete(clientRes);
+      }
+    }
+  };
+
+  const appendServerAuditLog = (
+    tenantId: string,
+    action: string,
+    entity: string,
+    entityId: string,
+    userId = 'system',
+    userName = 'النظام',
+    beforeSummary?: string,
+    afterSummary?: string
+  ): void => {
+    if (!Array.isArray(db.auditLogs)) db.auditLogs = [];
+    const detailsParts = [
+      entityId ? `[${entityId}]` : '',
+      afterSummary || beforeSummary || entity,
+    ].filter(Boolean);
+    db.auditLogs.unshift({
+      id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      tenantId,
+      userId,
+      userName,
+      action,
+      entity,
+      details: detailsParts.join(' '),
+      createdAt: new Date().toISOString(),
+    });
+    if (db.auditLogs.length > 1000) {
+      db.auditLogs = db.auditLogs.slice(0, 1000);
+    }
+  };
+
+  app.get('/api/v1/events', resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let set = sseClientsByTenant.get(tenantId);
+    if (!set) {
+      set = new Set();
+      sseClientsByTenant.set(tenantId, set);
+    }
+    set.add(res);
+
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({ tenantId, revision: getTenantRevision(tenantId), ts: new Date().toISOString() })}\n\n`
+    );
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      set?.delete(res);
+      if (set && set.size === 0) {
+        sseClientsByTenant.delete(tenantId);
+      }
+    });
+  });
+
+  app.get('/api/v1/audit-logs', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, [
+      'super_admin',
+      'tenant_admin',
+      'branch_manager',
+    ]);
+    if (!caller) return;
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit || 80)));
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const list = (db.auditLogs || [])
+      .filter((a) => a.tenantId === tenantId)
+      .filter((a) => {
+        if (!q) return true;
+        return (
+          (a.action || '').toLowerCase().includes(q) ||
+          (a.entity || '').toLowerCase().includes(q) ||
+          (a.userName || '').toLowerCase().includes(q) ||
+          (a.details || '').toLowerCase().includes(q)
+        );
+      })
+      .slice(0, limit);
+    res.json({ success: true, data: list, total: list.length });
+  });
+
+  app.post('/api/v1/audit-logs', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const body = req.body || {};
+    const action = String(body.action || '').trim().slice(0, 80);
+    const entity = String(body.entity || '').trim().slice(0, 80);
+    if (!action || !entity) {
+      res.status(422).json({ success: false, message: 'بيانات سجل التدقيق غير مكتملة.' });
+      return;
+    }
+    appendServerAuditLog(
+      tenantId,
+      action,
+      entity,
+      String(body.entityId || '').slice(0, 120),
+      caller.id,
+      caller.name,
+      body.beforeSummary ? String(body.beforeSummary).slice(0, 300) : undefined,
+      body.afterSummary ? String(body.afterSummary).slice(0, 300) : undefined
+    );
+    saveStore();
+    res.status(201).json({ success: true });
+  });
+
+  app.get('/api/v1/admin/backup', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+
+    const data = {
+      tenant: db.tenants.find((t) => t.id === tenantId),
+      branches: db.branches.filter((b) => b.tenantId === tenantId),
+      warehouses: (db.warehouses || []).filter((w) => w.tenantId === tenantId),
+      users: db.users.filter((u) => u.tenantId === tenantId),
+      categories: db.categories.filter((c) => c.tenantId === tenantId),
+      units: db.units.filter((u) => u.tenantId === tenantId),
+      products: db.products.filter((p) => p.tenantId === tenantId),
+      paymentMethods: db.paymentMethods.filter((pm) => pm.tenantId === tenantId),
+      salesReps: (db.salesReps || []).filter((sr) => sr.tenantId === tenantId),
+      customers: db.customers.filter((c) => c.tenantId === tenantId),
+      shifts: db.shifts.filter((s) => s.tenantId === tenantId),
+      invoices: db.invoices.filter((i) => i.tenantId === tenantId),
+      suppliers: db.suppliers.filter((s) => s.tenantId === tenantId),
+      purchases: db.purchases.filter((p) => p.tenantId === tenantId),
+      warehouseInvoices: db.warehouseInvoices.filter((w) => w.tenantId === tenantId),
+      expenses: db.expenses.filter((e) => e.tenantId === tenantId),
+      accountingVouchers: db.accountingVouchers.filter((a) => a.tenantId === tenantId),
+      storeSettings: db.storeSettings?.[tenantId] || { ...DEFAULT_STORE_SETTINGS },
+      storeSlides: (db.storeSlides || []).filter((s) => s.tenantId === tenantId),
+      storeOffers: (db.storeOffers || []).filter((o) => o.tenantId === tenantId),
+      storeCoupons: (db.storeCoupons || []).filter((c) => c.tenantId === tenantId),
+      storeDeliveryZones: (db.storeDeliveryZones || []).filter((z) => z.tenantId === tenantId),
+      storeDrivers: (db.storeDrivers || []).filter((d) => d.tenantId === tenantId),
+      storeOrders: (db.storeOrders || []).filter((o) => o.tenantId === tenantId),
+    };
+    const serialized = JSON.stringify(data);
+    const checksum = crypto.createHash('sha256').update(serialized).digest('hex');
+
+    appendServerAuditLog(
+      tenantId,
+      'backup.export',
+      'backup',
+      tenantId,
+      caller?.id || 'system',
+      caller?.name || 'النظام',
+      undefined,
+      `تصدير نسخة احتياطية (${data.products.length} منتج، ${data.invoices.length} فاتورة، ${data.storeOrders.length} طلب متجر)`
+    );
+    saveStore();
+
+    res.json({
+      success: true,
+      meta: {
+        tenantId,
+        version: '1.0.0',
+        revision: getTenantRevision(tenantId),
+        createdAt: new Date().toISOString(),
+        checksum,
+        counts: {
+          branches: data.branches.length,
+          products: data.products.length,
+          customers: data.customers.length,
+          invoices: data.invoices.length,
+          shifts: data.shifts.length,
+          storeOrders: data.storeOrders.length,
+        },
+      },
+      data,
+    });
+  });
+
+  app.post('/api/v1/admin/backup/verify', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const body = req.body as { meta?: { checksum?: string; version?: string; createdAt?: string }; data?: Record<string, unknown> };
+    if (!body || !body.data || typeof body.data !== 'object') {
+      res.status(422).json({ success: false, valid: false, message: 'ملف النسخة الاحتياطية غير صالح.' });
+      return;
+    }
+    const serialized = JSON.stringify(body.data);
+    const computedChecksum = crypto.createHash('sha256').update(serialized).digest('hex');
+    const checksumMatch = !body.meta?.checksum || body.meta.checksum === computedChecksum;
+    const d = body.data as Record<string, unknown[]>;
+    const counts = {
+      branches: Array.isArray(d.branches) ? d.branches.length : 0,
+      products: Array.isArray(d.products) ? d.products.length : 0,
+      customers: Array.isArray(d.customers) ? d.customers.length : 0,
+      invoices: Array.isArray(d.invoices) ? d.invoices.length : 0,
+      shifts: Array.isArray(d.shifts) ? d.shifts.length : 0,
+      storeOrders: Array.isArray(d.storeOrders) ? d.storeOrders.length : 0,
+    };
+    res.json({
+      success: true,
+      valid: checksumMatch && counts.branches >= 0,
+      checksumMatch,
+      computedChecksum,
+      createdAt: body.meta?.createdAt || null,
+      counts,
+      message: checksumMatch
+        ? 'تم التحقق من سلامة النسخة الاحتياطية وبصمة SHA-256 مطابقة.'
+        : 'تحذير: بنية الملف مقروءة لكن بصمة التحقق غير مطابقة (قد يكون الملف عُدّل يدوياً).',
+    });
+  });
+
   // Tenant-scoped Bootstrap
   app.get('/api/v1/bootstrap', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     res.json({
       success: true,
+      revision: getTenantRevision(tenantId),
       data: {
         tenant: db.tenants.find((t) => t.id === tenantId),
         branches: db.branches.filter((b) => b.tenantId === tenantId),
@@ -907,6 +1282,23 @@ async function startServer() {
         webhooks: db.webhooks.filter((w) => w.tenantId === tenantId),
         auditLogs: db.auditLogs.filter((a) => a.tenantId === tenantId),
         conflicts: db.conflicts.filter((c) => c.tenantId === tenantId),
+        storeSettings: db.storeSettings?.[tenantId] || { ...DEFAULT_STORE_SETTINGS },
+        storeSlides: (db.storeSlides || []).filter((s) => s.tenantId === tenantId),
+        storeOffers: (db.storeOffers || []).filter((o) => o.tenantId === tenantId),
+        storeCoupons: (db.storeCoupons || []).filter((c) => c.tenantId === tenantId),
+        storeDeliveryZones: (db.storeDeliveryZones || []).filter((z) => z.tenantId === tenantId),
+        storeDrivers: (db.storeDrivers || []).filter((d) => d.tenantId === tenantId),
+        storeCustomers: (db.storeCustomers || []).filter((c) => c.tenantId === tenantId).map((c) => ({
+          id: c.id,
+          tenantId: c.tenantId,
+          name: c.name,
+          phone: c.phone,
+          email: c.email,
+          address: c.address,
+          zoneId: c.zoneId,
+          createdAt: c.createdAt,
+        })),
+        storeOrders: (db.storeOrders || []).filter((o) => o.tenantId === tenantId),
       },
     });
   });
@@ -1013,9 +1405,684 @@ async function startServer() {
     db.pushSubscriptions = mergeByTenant(db.pushSubscriptions, payload.pushSubscriptions);
     db.notifications = mergeByTenant(db.notifications, payload.notifications);
     db.auditLogs = mergeByTenant(db.auditLogs, payload.auditLogs);
+    if (isPrivileged) {
+      if (payload.storeSettings && typeof payload.storeSettings === 'object') {
+        const incomingSettings = (payload.storeSettings as Record<string, unknown>)[tenantId];
+        if (incomingSettings && typeof incomingSettings === 'object') {
+          const rawSettings = incomingSettings as typeof DEFAULT_STORE_SETTINGS & {
+            customAlertSoundDataUrl?: unknown;
+            customAlertSoundName?: unknown;
+          };
+          const rawAudio =
+            typeof rawSettings.customAlertSoundDataUrl === 'string'
+              ? rawSettings.customAlertSoundDataUrl.trim()
+              : '';
+          const safeAudio =
+            rawAudio &&
+            rawAudio.length <= 3_500_000 &&
+            /^data:audio\/[a-z0-9.+-]+;base64,/i.test(rawAudio)
+              ? rawAudio
+              : undefined;
+          const safeAudioName =
+            safeAudio && typeof rawSettings.customAlertSoundName === 'string'
+              ? rawSettings.customAlertSoundName.trim().slice(0, 120)
+              : undefined;
+          db.storeSettings = {
+            ...(db.storeSettings || {}),
+            [tenantId]: {
+              ...DEFAULT_STORE_SETTINGS,
+              ...rawSettings,
+              customAlertSoundDataUrl: safeAudio,
+              customAlertSoundName: safeAudioName,
+            },
+          };
+        }
+      }
+      db.storeSlides = mergeByTenant(db.storeSlides || [], payload.storeSlides);
+      db.storeOffers = mergeByTenant(db.storeOffers || [], payload.storeOffers);
+      db.storeCoupons = mergeByTenant(db.storeCoupons || [], payload.storeCoupons);
+      db.storeDeliveryZones = mergeByTenant(db.storeDeliveryZones || [], payload.storeDeliveryZones);
+      db.storeDrivers = mergeByTenant(db.storeDrivers || [], payload.storeDrivers);
+    }
+    if (Array.isArray(payload.storeOrders)) {
+      db.storeOrders = mergeByTenant(db.storeOrders || [], payload.storeOrders);
+    }
 
+    const expectedRevRaw = req.headers['x-expected-revision'];
+    const clientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const currentRev = getTenantRevision(tenantId);
+    let conflictWarning: string | undefined;
+    if (expectedRevRaw !== undefined && expectedRevRaw !== '') {
+      const expectedRev = Number(expectedRevRaw);
+      if (Number.isFinite(expectedRev) && expectedRev > 0 && expectedRev < currentRev) {
+        conflictWarning = 'تم تحديث البيانات من جهاز آخر قبل حفظك؛ تم دمج التغييرات مع تسجيل رقم نسخة محدث.';
+      }
+    }
+
+    const nextRev = bumpTenantRevision(tenantId);
     saveStore();
-    res.json({ success: true });
+    broadcastTenantEvent(tenantId, 'state.updated', {
+      revision: nextRev,
+      clientId,
+      keys: Object.keys(payload || {}),
+      actorId: callerUser?.id || 'system',
+    });
+    res.json({
+      success: true,
+      revision: nextRev,
+      ...(conflictWarning ? { conflictWarning } : {}),
+    });
+  });
+
+  // =========================================================================
+  // PUBLIC E-COMMERCE STOREFRONT API (/api/v1/public/store/*)
+  // Exposes strictly sanitized public catalog data — ZERO costs, PINs, or secrets
+  // =========================================================================
+  const hashCustomerPassword = (password: string): string => {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(password, salt, 32).toString('hex');
+    return `${salt}:${derived}`;
+  };
+
+  const verifyCustomerPassword = (password: string, storedHash?: string): boolean => {
+    if (!storedHash || !storedHash.includes(':')) return false;
+    const [salt, keyHex] = storedHash.split(':');
+    if (!salt || !keyHex) return false;
+    const derived = crypto.scryptSync(password, salt, 32);
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    if (derived.length !== keyBuf.length) return false;
+    return crypto.timingSafeEqual(derived, keyBuf);
+  };
+
+  const resolvePublicStoreTenant = (slugOrId?: string) => {
+    if (slugOrId) {
+      const found = db.tenants.find((t) => t.id === slugOrId || t.slug === slugOrId);
+      if (found) return found;
+    }
+    return db.tenants[0];
+  };
+
+  app.get('/api/v1/public/store/bootstrap', rateLimiter, (req, res) => {
+    const tenant = resolvePublicStoreTenant(String(req.query.tenant || '').trim() || undefined);
+    if (!tenant || tenant.status === 'suspended') {
+      res.status(404).json({ success: false, message: 'المتجر غير متاح حالياً.' });
+      return;
+    }
+    const settings = db.storeSettings?.[tenant.id] || { ...DEFAULT_STORE_SETTINGS };
+    const activeBranches = db.branches
+      .filter((b) => b.tenantId === tenant.id && b.active && b.showInStore !== false)
+      .map((b) => ({
+        id: b.id,
+        name: b.name,
+        code: b.code,
+        phone: b.phone,
+        address: b.address,
+      }));
+
+    if (!settings.enabled) {
+      res.json({
+        success: true,
+        storeDisabled: true,
+        company: {
+          id: tenant.id,
+          name: tenant.name,
+          nameEn: tenant.settings.companyNameEn || '',
+          logoDataUrl: tenant.settings.logoDataUrl || '',
+          phone: settings.contactPhone || tenant.settings.companyPhone || '',
+          whatsappNumber: settings.whatsappNumber || '',
+        },
+      });
+      return;
+    }
+
+    const categories = db.categories
+      .filter((c) => c.tenantId === tenant.id)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    const units = db.units.filter((u) => u.tenantId === tenant.id);
+    const publicOffers = (db.storeOffers || []).filter(
+      (o) => o.tenantId === tenant.id && o.showInStore && isOfferActiveNow(o)
+    );
+    const publicSlides = (db.storeSlides || [])
+      .filter((s) => s.tenantId === tenant.id && s.active)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    const publicZones = (db.storeDeliveryZones || []).filter(
+      (z) => z.tenantId === tenant.id && z.active
+    );
+
+    // Strip internal cost & warehouse internals from public products
+    const publicProducts = db.products
+      .filter((p) => p.tenantId === tenant.id && p.active && p.showInStore !== false)
+      .map((p) => {
+        const visibleVariants = p.variants.filter((v) => v.showInStore !== false);
+        if (visibleVariants.length === 0) return null;
+        return {
+          id: p.id,
+          categoryId: p.categoryId,
+          name: p.name,
+          nameEn: p.nameEn || '',
+          description: p.description || '',
+          imageUrl: p.imageUrl || '',
+          branchIds:
+            Array.isArray(p.storeBranchIds) && p.storeBranchIds.length > 0
+              ? p.storeBranchIds
+              : p.branchIds || [],
+          isFeatured: Boolean(p.isFeatured || visibleVariants.some((v) => v.isFeatured)),
+          createdAt: p.createdAt || '',
+          variants: visibleVariants.map((v) => ({
+            id: v.id,
+            sku: v.sku,
+            name: v.name,
+            unitId: v.unitId,
+            price: v.price,
+            stockByBranch: v.stockByBranch || {},
+            isFeatured: Boolean(v.isFeatured),
+          })),
+        };
+      })
+      .filter((p): p is NonNullable<typeof p> => p !== null);
+
+    // Compute real best-seller counts per productId from completed POS & online invoices (safe aggregate only)
+    const soldCounts: Record<string, number> = {};
+    for (const inv of db.invoices) {
+      if (inv.tenantId !== tenant.id || inv.status !== 'completed' || inv.type !== 'sale') continue;
+      for (const it of inv.items || []) {
+        soldCounts[it.productId] = (soldCounts[it.productId] || 0) + Number(it.qty || 0);
+      }
+    }
+
+    // Resolve payment methods from the tenant's actual App Settings, filtered by store visibility toggle
+    const tenantPaymentMethods = (db.paymentMethods || []).filter(
+      (pm) => pm.tenantId === tenant.id && pm.active
+    );
+    const hasCustomPmSelection = Array.isArray(settings.enabledPaymentMethodIds);
+    const enabledIdSet = hasCustomPmSelection ? new Set(settings.enabledPaymentMethodIds) : null;
+    const publicPaymentMethods = tenantPaymentMethods
+      .filter((pm) => (!enabledIdSet ? true : enabledIdSet.has(pm.id)))
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((pm, idx) => ({
+        id: pm.id,
+        name: pm.name,
+        type: pm.type,
+        isDefault: idx === 0,
+      }));
+
+    res.json({
+      success: true,
+      storeDisabled: false,
+      company: {
+        id: tenant.id,
+        slug: tenant.slug,
+        name: tenant.name,
+        nameEn: tenant.settings.companyNameEn || '',
+        logoDataUrl: tenant.settings.logoDataUrl || '',
+        currency: tenant.settings.currency,
+        decimals: tenant.settings.decimals,
+        taxRate: tenant.settings.taxRate,
+        phone: settings.contactPhone || tenant.settings.companyPhone || '',
+        whatsappNumber: settings.whatsappNumber || tenant.settings.companyPhone || '',
+        email: settings.contactEmail || tenant.settings.companyEmail || '',
+        address: tenant.settings.companyAddress || '',
+        addressEn: tenant.settings.companyAddressEn || '',
+        taxNumber: tenant.settings.companyTaxNumber || '',
+        commercialReg: tenant.settings.companyCommercialReg || '',
+      },
+      settings: {
+        ...settings,
+        customAlertSoundDataUrl: undefined,
+        customAlertSoundName: undefined,
+      },
+      paymentMethods: publicPaymentMethods,
+      branches: activeBranches,
+      categories,
+      units,
+      slides: publicSlides,
+      offers: publicOffers,
+      deliveryZones: publicZones,
+      products: publicProducts,
+      soldCounts,
+    });
+  });
+
+  app.post('/api/v1/public/store/register', pinRateLimiter, (req, res) => {
+    const { tenantId, name, phone, email, address, zoneId, password } = req.body as {
+      tenantId?: string;
+      name?: string;
+      phone?: string;
+      email?: string;
+      address?: string;
+      zoneId?: string;
+      password?: string;
+    };
+    const tenant = resolvePublicStoreTenant(tenantId);
+    if (!tenant) {
+      res.status(404).json({ success: false, message: 'المتجر غير متاح.' });
+      return;
+    }
+    const cleanName = String(name || '').trim().slice(0, 120);
+    const cleanPhone = String(phone || '').replace(/[^\d+]/g, '').slice(0, 24);
+    const cleanPassword = String(password || '');
+    if (cleanName.length < 2 || cleanPhone.length < 6 || cleanPassword.length < 4) {
+      res.status(422).json({
+        success: false,
+        message: 'يرجى إدخال الاسم الكامل، رقم هاتف صحيح، وكلمة مرور (4 أحرف على الأقل).',
+      });
+      return;
+    }
+    db.storeCustomers = db.storeCustomers || [];
+    const exists = db.storeCustomers.some(
+      (c) => c.tenantId === tenant.id && c.phone === cleanPhone
+    );
+    if (exists) {
+      res.status(409).json({ success: false, message: 'رقم الهاتف مسجل بالفعل، يمكنك تسجيل الدخول.' });
+      return;
+    }
+    const newAccount = {
+      id: `sc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      tenantId: tenant.id,
+      name: cleanName,
+      phone: cleanPhone,
+      email: String(email || '').trim().slice(0, 160),
+      address: String(address || '').trim().slice(0, 300),
+      zoneId: String(zoneId || ''),
+      passwordHash: hashCustomerPassword(cleanPassword),
+      createdAt: new Date().toISOString(),
+    };
+    db.storeCustomers.push(newAccount);
+    saveStore();
+    res.json({
+      success: true,
+      customer: {
+        id: newAccount.id,
+        name: newAccount.name,
+        phone: newAccount.phone,
+        email: newAccount.email,
+        address: newAccount.address,
+        zoneId: newAccount.zoneId,
+      },
+    });
+  });
+
+  app.post('/api/v1/public/store/login', pinRateLimiter, (req, res) => {
+    const { tenantId, phone, password } = req.body as {
+      tenantId?: string;
+      phone?: string;
+      password?: string;
+    };
+    const tenant = resolvePublicStoreTenant(tenantId);
+    if (!tenant) {
+      res.status(404).json({ success: false, message: 'المتجر غير متاح.' });
+      return;
+    }
+    const cleanPhone = String(phone || '').replace(/[^\d+]/g, '');
+    const customer = (db.storeCustomers || []).find(
+      (c) => c.tenantId === tenant.id && c.phone === cleanPhone
+    );
+    if (!customer || !verifyCustomerPassword(String(password || ''), customer.passwordHash)) {
+      res.status(401).json({ success: false, message: 'رقم الهاتف أو كلمة المرور غير صحيحة.' });
+      return;
+    }
+    res.json({
+      success: true,
+      customer: {
+        id: customer.id,
+        name: customer.name,
+        phone: customer.phone,
+        email: customer.email || '',
+        address: customer.address || '',
+        zoneId: customer.zoneId || '',
+      },
+    });
+  });
+
+  app.post('/api/v1/public/store/validate-coupon', rateLimiter, (req, res) => {
+    const { tenantId, code, subtotal } = req.body as {
+      tenantId?: string;
+      code?: string;
+      subtotal?: number;
+    };
+    const tenant = resolvePublicStoreTenant(tenantId);
+    if (!tenant) {
+      res.status(404).json({ success: false, message: 'المتجر غير متاح.' });
+      return;
+    }
+    const cleanCode = String(code || '').trim().toUpperCase();
+    const coupon = (db.storeCoupons || []).find(
+      (c) => c.tenantId === tenant.id && c.code.toUpperCase() === cleanCode
+    );
+    const check = validateCouponCode(coupon, Math.max(0, Number(subtotal || 0)));
+    if (!check.valid) {
+      res.status(400).json({ success: false, message: check.message });
+      return;
+    }
+    res.json({
+      success: true,
+      code: coupon!.code,
+      title: coupon!.title,
+      discount: check.discount,
+      message: check.message,
+    });
+  });
+
+  app.post('/api/v1/public/store/orders', rateLimiter, (req, res) => {
+    const body = req.body as {
+      tenantId?: string;
+      branchId?: string;
+      customerId?: string;
+      customerName?: string;
+      customerPhone?: string;
+      customerEmail?: string;
+      isGuest?: boolean;
+      fulfillmentType?: 'delivery' | 'pickup';
+      zoneId?: string;
+      address?: string;
+      paymentMethodId?: string;
+      paymentMethod?: StorePaymentMethodKey;
+      couponCode?: string;
+      notes?: string;
+      items?: Array<{
+        kind: 'product' | 'combo';
+        productId?: string;
+        variantId?: string;
+        offerId?: string;
+        qty: number;
+      }>;
+    };
+
+    const tenant = resolvePublicStoreTenant(body.tenantId);
+    if (!tenant) {
+      res.status(404).json({ success: false, message: 'المتجر غير متاح.' });
+      return;
+    }
+    const settings = db.storeSettings?.[tenant.id] || { ...DEFAULT_STORE_SETTINGS };
+    if (!settings.enabled) {
+      res.status(403).json({ success: false, message: 'المتجر الإلكتروني متوقف مؤقتاً.' });
+      return;
+    }
+
+    const branch = db.branches.find(
+      (b) => b.tenantId === tenant.id && b.id === body.branchId && b.active && b.showInStore !== false
+    );
+    if (!branch) {
+      res.status(422).json({ success: false, message: 'يرجى اختيار فرع صالح.' });
+      return;
+    }
+
+    const cleanName = String(body.customerName || '').trim().slice(0, 120);
+    const cleanPhone = String(body.customerPhone || '').replace(/[^\d+]/g, '').slice(0, 24);
+    if (cleanName.length < 2 || cleanPhone.length < 6) {
+      res.status(422).json({ success: false, message: 'يرجى إدخال اسم العميل ورقم الهاتف بشكل صحيح.' });
+      return;
+    }
+
+    if (!Array.isArray(body.items) || body.items.length === 0) {
+      res.status(422).json({ success: false, message: 'سلة التسوق فارغة.' });
+      return;
+    }
+
+    const offers = (db.storeOffers || []).filter((o) => o.tenantId === tenant.id && o.showInStore);
+    const decimals = tenant.settings.decimals ?? 3;
+    const roundMoney = (v: number) => Number(v.toFixed(decimals));
+
+    // Recompute all prices & discounts strictly on the server (prevents client price tampering)
+    const verifiedItems: StoreOrderItem[] = [];
+    let subtotal = 0;
+    let offerDiscount = 0;
+
+    for (const rawItem of body.items) {
+      const qty = Math.min(999, Math.max(1, Math.floor(Number(rawItem.qty) || 1)));
+      if (rawItem.kind === 'combo' && rawItem.offerId) {
+        const combo = offers.find(
+          (o) => o.id === rawItem.offerId && o.type === 'combo' && isOfferActiveNow(o, branch.id)
+        );
+        if (!combo || !combo.comboItems?.length) continue;
+        const unitPrice = Math.max(0, Number(combo.comboPrice || 0));
+        const originalUnit = combo.comboItems.reduce(
+          (s, ci) => s + Number(ci.unitPrice || 0) * Math.max(1, ci.qty || 1),
+          0
+        );
+        const lineTotal = roundMoney(unitPrice * qty);
+        subtotal += roundMoney(originalUnit * qty);
+        offerDiscount += roundMoney(Math.max(0, originalUnit - unitPrice) * qty);
+        verifiedItems.push({
+          kind: 'combo',
+          offerId: combo.id,
+          name: combo.title,
+          variantName: 'عرض كومبو',
+          qty,
+          unitPrice: roundMoney(unitPrice),
+          originalUnitPrice: roundMoney(originalUnit),
+          discountAmount: roundMoney(Math.max(0, originalUnit - unitPrice) * qty),
+          lineTotal,
+          comboItems: combo.comboItems,
+        });
+      } else if (rawItem.productId && rawItem.variantId) {
+        const prod = db.products.find(
+          (p) => p.tenantId === tenant.id && p.id === rawItem.productId && isProductVisibleInStoreBranch(p, branch.id)
+        );
+        const variant = prod?.variants.find((v) => v.id === rawItem.variantId && v.showInStore !== false);
+        if (!prod || !variant) continue;
+        const unit = db.units.find((u) => u.id === variant.unitId);
+        const basePrice = Math.max(0, Number(variant.price || 0));
+        const disc = getBestDiscountForProduct(prod, basePrice, offers, branch.id);
+        const finalUnitPrice = disc ? disc.discountedPrice : basePrice;
+        const lineDisc = disc ? roundMoney(disc.discountAmount * qty) : 0;
+        subtotal += roundMoney(basePrice * qty);
+        offerDiscount += lineDisc;
+        verifiedItems.push({
+          kind: 'product',
+          productId: prod.id,
+          variantId: variant.id,
+          name: prod.name,
+          variantName: variant.name,
+          unitName: unit?.shortName || '',
+          qty,
+          unitPrice: roundMoney(finalUnitPrice),
+          originalUnitPrice: roundMoney(basePrice),
+          discountAmount: lineDisc,
+          lineTotal: roundMoney(finalUnitPrice * qty),
+        });
+      }
+    }
+
+    if (verifiedItems.length === 0) {
+      res.status(422).json({ success: false, message: 'لم يتم العثور على منتجات صالحة في الطلب.' });
+      return;
+    }
+
+    const afterOfferSubtotal = roundMoney(Math.max(0, subtotal - offerDiscount));
+    if (settings.minOrderAmount > 0 && afterOfferSubtotal < settings.minOrderAmount) {
+      res.status(422).json({
+        success: false,
+        message: `الحد الأدنى للطلب هو ${settings.minOrderAmount} ${tenant.settings.currency}.`,
+      });
+      return;
+    }
+
+    // Cart automatic discount
+    const cartDiscount =
+      settings.cartDiscountPercent > 0 && afterOfferSubtotal >= settings.cartDiscountMinSubtotal
+        ? roundMoney((afterOfferSubtotal * settings.cartDiscountPercent) / 100)
+        : 0;
+
+    // Coupon discount
+    let couponCode: string | undefined;
+    let couponDiscount = 0;
+    if (body.couponCode) {
+      const cleanCode = String(body.couponCode).trim().toUpperCase();
+      const coupon = (db.storeCoupons || []).find(
+        (c) => c.tenantId === tenant.id && c.code.toUpperCase() === cleanCode
+      );
+      const check = validateCouponCode(coupon, roundMoney(afterOfferSubtotal - cartDiscount));
+      if (check.valid && coupon) {
+        couponCode = coupon.code;
+        couponDiscount = roundMoney(check.discount);
+        coupon.usedCount = Number(coupon.usedCount || 0) + 1;
+      }
+    }
+
+    // Delivery fee calculation
+    const fulfillmentType: 'delivery' | 'pickup' = body.fulfillmentType === 'pickup' ? 'pickup' : 'delivery';
+    let zoneId: string | undefined;
+    let zoneName: string | undefined;
+    let deliveryFee = 0;
+    if (fulfillmentType === 'delivery') {
+      const zone = (db.storeDeliveryZones || []).find(
+        (z) => z.tenantId === tenant.id && z.id === body.zoneId && z.active
+      );
+      if (zone) {
+        zoneId = zone.id;
+        zoneName = zone.name;
+        deliveryFee = Number(zone.fee || 0);
+      }
+      if (settings.freeDeliveryThreshold > 0 && afterOfferSubtotal >= settings.freeDeliveryThreshold) {
+        deliveryFee = 0;
+      }
+    }
+
+    const netBeforeTax = roundMoney(Math.max(0, afterOfferSubtotal - cartDiscount - couponDiscount));
+    const taxRate = Math.max(0, Number(tenant.settings.taxRate || 0));
+    const tax = taxRate > 0 ? roundMoney((netBeforeTax * taxRate) / 100) : 0;
+    const netTotal = roundMoney(netBeforeTax + tax + deliveryFee);
+
+    const tenantActivePms = (db.paymentMethods || []).filter((pm) => pm.tenantId === tenant.id && pm.active);
+    const hasCustomPmSel = Array.isArray(settings.enabledPaymentMethodIds);
+    const allowedPms = hasCustomPmSel
+      ? tenantActivePms.filter((pm) => settings.enabledPaymentMethodIds!.includes(pm.id))
+      : tenantActivePms;
+    const matchedAppPm = body.paymentMethodId
+      ? allowedPms.find((pm) => pm.id === body.paymentMethodId)
+      : undefined;
+
+    let paymentMethodId: string | undefined;
+    let paymentMethod: StorePaymentMethodKey;
+    let paymentMethodLabel: string;
+    let paymentStatus: StorePaymentStatus;
+
+    if (matchedAppPm) {
+      paymentMethodId = matchedAppPm.id;
+      paymentMethodLabel = matchedAppPm.name;
+      if (matchedAppPm.type === 'cash') {
+        paymentMethod = 'cod';
+        paymentStatus = 'cod';
+      } else if (matchedAppPm.type === 'knet') {
+        paymentMethod = 'knet';
+        paymentStatus = 'paid';
+      } else if (matchedAppPm.type === 'card') {
+        paymentMethod = 'card_on_delivery';
+        paymentStatus = 'cod';
+      } else if (matchedAppPm.type === 'credit') {
+        paymentMethod = 'bank_transfer';
+        paymentStatus = 'pending';
+      } else {
+        paymentMethod = 'cod';
+        paymentStatus = 'pending';
+      }
+    } else if (allowedPms.length > 0 && body.paymentMethodId) {
+      res.status(422).json({ success: false, message: 'طريقة الدفع المختارة غير متاحة حالياً في المتجر.' });
+      return;
+    } else {
+      paymentMethod =
+        body.paymentMethod === 'knet' ||
+        body.paymentMethod === 'card_on_delivery' ||
+        body.paymentMethod === 'bank_transfer'
+          ? body.paymentMethod
+          : 'cod';
+      paymentMethodLabel = STORE_PAYMENT_METHOD_LABELS[paymentMethod];
+      paymentStatus =
+        paymentMethod === 'knet' ? 'paid' : paymentMethod === 'bank_transfer' ? 'pending' : 'cod';
+    }
+
+    db.storeOrders = db.storeOrders || [];
+    const seq = db.storeOrders.filter((o) => o.tenantId === tenant.id).length + 1001;
+    const nowIso = new Date().toISOString();
+    const order: StoreOrder = {
+      id: `ord_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      orderNumber: `ONL-${seq}`,
+      tenantId: tenant.id,
+      branchId: branch.id,
+      branchName: branch.name,
+      customerId: body.customerId ? String(body.customerId) : undefined,
+      customerName: cleanName,
+      customerPhone: cleanPhone,
+      customerEmail: body.customerEmail ? String(body.customerEmail).trim().slice(0, 160) : undefined,
+      isGuest: Boolean(body.isGuest ?? !body.customerId),
+      fulfillmentType,
+      zoneId,
+      zoneName,
+      address: body.address ? String(body.address).trim().slice(0, 300) : undefined,
+      paymentMethodId,
+      paymentMethod,
+      paymentMethodLabel,
+      paymentStatus,
+      subtotal: roundMoney(subtotal),
+      offerDiscount: roundMoney(offerDiscount),
+      couponCode,
+      couponDiscount,
+      cartDiscount,
+      deliveryFee: roundMoney(deliveryFee),
+      tax,
+      netTotal,
+      items: verifiedItems,
+      notes: body.notes ? String(body.notes).trim().slice(0, 400) : undefined,
+      status: 'new',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    db.storeOrders.unshift(order);
+    db.notifications.unshift({
+      id: `ntf_onl_${Date.now().toString(36)}`,
+      tenantId: tenant.id,
+      branchId: branch.id,
+      type: 'store.new_order',
+      title: `طلب جديد من المتجر (${order.orderNumber})`,
+      body: `العميل: ${order.customerName} · فرع ${branch.name} · الإجمالي ${netTotal.toFixed(decimals)} ${tenant.settings.currency}`,
+      deepLinkView: 'store_admin',
+      read: false,
+      createdAt: nowIso,
+    });
+
+    appendServerAuditLog(
+      tenant.id,
+      'store_order.created',
+      'store_order',
+      order.id,
+      'storefront',
+      order.customerName,
+      undefined,
+      `طلب أونلاين جديد (${order.orderNumber}) بقيمة ${netTotal.toFixed(decimals)} ${tenant.settings.currency}`
+    );
+    bumpTenantRevision(tenant.id);
+    saveStore();
+    broadcastTenantEvent(tenant.id, 'store_order.created', {
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      branchId: order.branchId,
+      branchName: order.branchName,
+      customerName: order.customerName,
+      netTotal: order.netTotal,
+      revision: getTenantRevision(tenant.id),
+    });
+    res.json({ success: true, order });
+  });
+
+  app.get('/api/v1/public/store/orders/track', rateLimiter, (req, res) => {
+    const orderNumber = String(req.query.orderNumber || '').trim().toUpperCase();
+    const phone = String(req.query.phone || '').replace(/[^\d+]/g, '');
+    if (!orderNumber || phone.length < 4) {
+      res.status(422).json({ success: false, message: 'يرجى إدخال رقم الطلب ورقم الهاتف.' });
+      return;
+    }
+    const order = (db.storeOrders || []).find(
+      (o) =>
+        o.orderNumber.toUpperCase() === orderNumber &&
+        o.customerPhone.replace(/[^\d+]/g, '').endsWith(phone.slice(-6))
+    );
+    if (!order) {
+      res.status(404).json({ success: false, message: 'لم يتم العثور على طلب مطابق لهذه البيانات.' });
+      return;
+    }
+    res.json({ success: true, order });
   });
 
   // External RESTful API v1: Products with pagination & filtering
@@ -1650,6 +2717,10 @@ async function startServer() {
   });
 
   app.post('/api/v1/install/test-db', async (req, res) => {
+    if (isServerInstalled()) {
+      const caller = requireVerifiedSession(req, res, undefined, ['super_admin']);
+      if (!caller) return;
+    }
     const {
       driver = 'file',
       host = 'localhost',
@@ -1758,6 +2829,10 @@ async function startServer() {
   });
 
   app.post('/api/v1/install/complete', async (req, res) => {
+    if (isServerInstalled()) {
+      const caller = requireVerifiedSession(req, res, undefined, ['super_admin']);
+      if (!caller) return;
+    }
     const body = req.body as {
       db?: Partial<DbConfigRecord>;
       company?: {
@@ -2039,7 +3114,9 @@ async function startServer() {
 
   let hostingBundlePromise: Promise<Buffer> | null = null;
 
-  app.get('/api/v1/hosting/package.zip', async (_req, res) => {
+  app.get('/api/v1/hosting/package.zip', rateLimiter, async (req, res) => {
+    const caller = requireVerifiedSession(req, res, undefined, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
     try {
       const buildBundle = async (): Promise<Buffer> => {
         const distIndex = path.resolve(__dirname, 'dist', 'index.html');

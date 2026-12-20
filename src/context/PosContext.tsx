@@ -8,6 +8,13 @@ import { enqueueOfflineOperation, getPendingSyncItems, processSyncQueue } from '
 import { mergeInvoicePrintTemplates, resolveInvoiceCategory } from '../services/printTemplates';
 import { classifyPaymentMethodType } from '../utils/accountingEngine';
 import {
+  DEFAULT_STORE_SETTINGS,
+  installOrderAlertAutoUnlock,
+  isOnlineInvoicePaid,
+  startContinuousOrderAlert,
+  stopContinuousOrderAlert,
+} from '../utils/storeHelpers';
+import {
   applyWarehouseStockChange,
   buildDefaultWarehouseForBranch,
   getVariantWarehouseStock,
@@ -39,6 +46,16 @@ import {
   SalesRep,
   SalesRepCommissionScheme,
   Shift,
+  StoreCoupon,
+  StoreCustomerAccount,
+  StoreDeliveryZone,
+  StoreDriver,
+  StoreOffer,
+  StoreOrder,
+  StoreOrderStatus,
+  StorePaymentStatus,
+  StoreSettings,
+  StoreSlide,
   Supplier,
   SyncQueueItem,
   Tenant,
@@ -72,6 +89,7 @@ export type NavTab =
   | 'users'
   | 'settings'
   | 'print_templates'
+  | 'store_admin'
   | 'blueprint';
 
 interface ToastMessage {
@@ -233,6 +251,36 @@ interface PosContextValue {
   resetTenantData: (tenantId: string, targets: string[]) => Promise<void>;
   resolveConflict: (conflictId: string) => void;
   refreshAllTenants: () => Promise<void>;
+
+  // E-Commerce Store State & Actions
+  storeSettings: StoreSettings;
+  storeSlides: StoreSlide[];
+  storeOffers: StoreOffer[];
+  storeCoupons: StoreCoupon[];
+  storeDeliveryZones: StoreDeliveryZone[];
+  storeDrivers: StoreDriver[];
+  storeCustomers: StoreCustomerAccount[];
+  storeOrders: StoreOrder[];
+  updateStoreSettings: (next: StoreSettings) => void;
+  upsertStoreSlide: (slide: StoreSlide) => void;
+  deleteStoreSlide: (id: string) => void;
+  upsertStoreOffer: (offer: StoreOffer) => void;
+  deleteStoreOffer: (id: string) => void;
+  upsertStoreCoupon: (coupon: StoreCoupon) => void;
+  deleteStoreCoupon: (id: string) => void;
+  upsertStoreDeliveryZone: (zone: StoreDeliveryZone) => void;
+  deleteStoreDeliveryZone: (id: string) => void;
+  upsertStoreDriver: (driver: StoreDriver) => void;
+  deleteStoreDriver: (id: string) => void;
+  updateStoreOrderStatus: (orderId: string, status: StoreOrderStatus, driverId?: string) => void;
+  acceptAndCompleteOnlineOrder: (
+    orderId: string,
+    shiftId: string,
+    opts?: { paymentStatus?: StorePaymentStatus; driverId?: string }
+  ) => Invoice | null;
+  markOnlineOrderPaid: (orderId: string) => void;
+  unacceptedNewStoreOrdersCount: number;
+  getAuthHeaders: (extra?: Record<string, string>) => Record<string, string>;
 }
 
 const PosContext = createContext<PosContextValue | null>(null);
@@ -309,6 +357,26 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [conflicts, setConflicts] = useState<ConflictRecord[]>([]);
   const [syncQueueItems, setSyncQueueItems] = useState<SyncQueueItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  // E-Commerce Store state
+  const [storeSettings, setStoreSettings] = useState<StoreSettings>(
+    INITIAL_SEED.storeSettings?.[INITIAL_SEED.tenants[0].id] || { ...DEFAULT_STORE_SETTINGS }
+  );
+  const [storeSlides, setStoreSlides] = useState<StoreSlide[]>(INITIAL_SEED.storeSlides || []);
+  const [storeOffers, setStoreOffers] = useState<StoreOffer[]>(INITIAL_SEED.storeOffers || []);
+  const [storeCoupons, setStoreCoupons] = useState<StoreCoupon[]>(INITIAL_SEED.storeCoupons || []);
+  const [storeDeliveryZones, setStoreDeliveryZones] = useState<StoreDeliveryZone[]>(
+    INITIAL_SEED.storeDeliveryZones || []
+  );
+  const [storeDrivers, setStoreDrivers] = useState<StoreDriver[]>(INITIAL_SEED.storeDrivers || []);
+  const [storeCustomers, setStoreCustomers] = useState<StoreCustomerAccount[]>(
+    INITIAL_SEED.storeCustomers || []
+  );
+  const [storeOrders, setStoreOrders] = useState<StoreOrder[]>(INITIAL_SEED.storeOrders || []);
+  const knownNewOrderIdsRef = useRef<Set<string>>(new Set());
+  const storeOrdersInitializedRef = useRef<boolean>(false);
+  const stateRevisionRef = useRef<number>(0);
+  const clientIdRef = useRef<string>(`cli_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`);
 
   const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
@@ -387,6 +455,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         if (res.ok) {
           const json = await res.json();
+          if (Number.isFinite(Number(json?.revision))) {
+            stateRevisionRef.current = Number(json.revision);
+          }
           const d = json.data;
           if (d.tenant) {
             setTenants((prev) => prev.map((t) => (t.id === d.tenant.id ? d.tenant : t)));
@@ -425,6 +496,19 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setWebhooks(d.webhooks || []);
           setAuditLogs(d.auditLogs || []);
           setConflicts(d.conflicts || []);
+          if (d.storeSettings) setStoreSettings({ ...DEFAULT_STORE_SETTINGS, ...d.storeSettings });
+          if (Array.isArray(d.storeSlides)) setStoreSlides(d.storeSlides);
+          if (Array.isArray(d.storeOffers)) setStoreOffers(d.storeOffers);
+          if (Array.isArray(d.storeCoupons)) setStoreCoupons(d.storeCoupons);
+          if (Array.isArray(d.storeDeliveryZones)) setStoreDeliveryZones(d.storeDeliveryZones);
+          if (Array.isArray(d.storeDrivers)) setStoreDrivers(d.storeDrivers);
+          if (Array.isArray(d.storeCustomers)) setStoreCustomers(d.storeCustomers);
+          if (Array.isArray(d.storeOrders)) {
+            const incomingOrders = d.storeOrders as StoreOrder[];
+            setStoreOrders(incomingOrders);
+            knownNewOrderIdsRef.current = new Set(incomingOrders.map((o) => o.id));
+            storeOrdersInitializedRef.current = true;
+          }
 
           if (loadedBranches.length) {
             setCurrentBranchId((prev) => (loadedBranches.some((b: Branch) => b.id === prev) ? prev : loadedBranches[0].id));
@@ -803,17 +887,31 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [currentTenant]
   );
 
+  const getAuthHeaders = useCallback(
+    (extra?: Record<string, string>): Record<string, string> => {
+      const headers: Record<string, string> = {
+        'X-Tenant-ID': currentTenant.id,
+        ...(extra || {}),
+      };
+      if (currentUserId && sessionIdRef.current) {
+        headers['X-User-ID'] = currentUserId;
+        headers['X-Session-ID'] = sessionIdRef.current;
+      }
+      return headers;
+    },
+    [currentTenant.id, currentUserId]
+  );
+
   const persistSnapshotToServer = useCallback(
     async (partial: Record<string, unknown>) => {
       if (!isOnline) return;
       try {
-        const headers: Record<string, string> = {
+        const headers: Record<string, string> = getAuthHeaders({
           'Content-Type': 'application/json',
-          'X-Tenant-ID': currentTenant.id,
-        };
-        if (sessionRegisteredRef.current && currentUserId && sessionIdRef.current) {
-          headers['X-User-ID'] = currentUserId;
-          headers['X-Session-ID'] = sessionIdRef.current;
+          'X-Client-ID': clientIdRef.current,
+        });
+        if (stateRevisionRef.current > 0) {
+          headers['X-Expected-Revision'] = String(stateRevisionRef.current);
         }
         const res = await fetch('/api/v1/tenant-state', {
           method: 'PUT',
@@ -825,12 +923,20 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (errJson?.code === 'SESSION_REPLACED') {
             forceRemoteLogout(errJson.activeDeviceLabel);
           }
+        } else if (res.ok) {
+          const okJson = await res.json().catch(() => null);
+          if (okJson && Number.isFinite(Number(okJson.revision))) {
+            stateRevisionRef.current = Number(okJson.revision);
+          }
+          if (okJson?.conflictWarning) {
+            notifyToast('info', String(okJson.conflictWarning));
+          }
         }
       } catch {
         // Offline safe
       }
     },
-    [currentTenant.id, currentUserId, forceRemoteLogout, isOnline]
+    [currentTenant.id, currentUserId, forceRemoteLogout, isOnline, notifyToast]
   );
 
   const resetRoleTemplatesAndUsers = useCallback(
@@ -1125,10 +1231,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (ev) => ev.type === 'sale' || ev.type === 'return' || ev.type === 'expense'
       );
 
+      const financialInvoices = linkedInvoices.filter(isOnlineInvoicePaid);
       let calcSales = 0;
       let calcReturns = 0;
       let calcCashNet = 0;
-      for (const inv of linkedInvoices) {
+      for (const inv of financialInvoices) {
         const cashAmt = inv.payments
           .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods) === 'cash')
           .reduce((s, p) => s + p.amount, 0);
@@ -1141,13 +1248,13 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
       const calcExpenses = linkedExpenses.reduce((s, e) => s + e.amount, 0);
-      const useSeedTotalsFallback = linkedInvoices.length === 0 && !hasVoidedInvoices && !hasLiveEvents;
+      const useSeedTotalsFallback = financialInvoices.length === 0 && linkedInvoices.length === 0 && !hasVoidedInvoices && !hasLiveEvents;
       const useSeedExpensesFallback = linkedExpenses.length === 0 && !hasLiveEvents;
 
       const reconciledSales = Number((useSeedTotalsFallback ? target.totalSales : calcSales).toFixed(3));
       const reconciledReturns = Number((useSeedTotalsFallback ? target.totalReturns : calcReturns).toFixed(3));
       const reconciledExpenses = Number((useSeedExpensesFallback ? target.totalExpenses : calcExpenses).toFixed(3));
-      const reconciledCount = useSeedTotalsFallback ? target.invoiceCount : linkedInvoices.length;
+      const reconciledCount = useSeedTotalsFallback ? target.invoiceCount : financialInvoices.length;
       const reconciledExpectedCash = Number(
         (useSeedTotalsFallback && useSeedExpensesFallback
           ? target.expectedCash
@@ -1320,7 +1427,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 'stock.low',
                 applied.newQty < 0 ? 'تنبيه رصيد سالب (بيع بالسالب)' : 'منتج قارب على النفاد',
                 `${prod.name} (${v.name}) أصبح ${applied.newQty} في ${saleWhName || currentBranch.name}`,
-                'inventory_report'
+                'warehouse_report'
               );
             }
             return applied.variant;
@@ -3269,6 +3376,681 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     notifyToast('success', 'تم اعتماد قرار الخادم وإغلاق التعارض.');
   }, [notifyToast]);
 
+  // =========================================================================
+  // E-COMMERCE STORE ACTIONS & REAL-TIME NEW ORDER SOUND NOTIFICATION
+  // =========================================================================
+  useEffect(() => {
+    if (!isOnline || !isLoggedIn || !currentTenant.id) return;
+    let active = true;
+
+    let activeController: AbortController | null = null;
+    const pollStoreOrders = async () => {
+      try {
+        activeController?.abort();
+        const controller = new AbortController();
+        activeController = controller;
+        const res = await fetch('/api/v1/bootstrap', {
+          headers: { 'X-Tenant-ID': currentTenant.id },
+          signal: controller.signal,
+        });
+        if (!res.ok || !active) return;
+        const json = await res.json();
+        if (Number.isFinite(Number(json?.revision))) {
+          stateRevisionRef.current = Number(json.revision);
+        }
+        const incoming = (json?.data?.storeOrders || []) as StoreOrder[];
+        if (!Array.isArray(incoming)) return;
+
+        if (storeOrdersInitializedRef.current) {
+          const freshNew = incoming.filter(
+            (o) => o.status === 'new' && !knownNewOrderIdsRef.current.has(o.id)
+          );
+          if (freshNew.length > 0) {
+            const first = freshNew[0];
+            notifyToast(
+              'info',
+              `طلب جديد من المتجر الإلكتروني (${first.orderNumber}) — ${first.customerName}`
+            );
+            triggerNotification(
+              'store.new_order',
+              `طلب متجر جديد (${first.orderNumber})`,
+              `العميل: ${first.customerName} · فرع ${first.branchName} · ${formatMoney(first.netTotal)}`,
+              'store_admin'
+            );
+          }
+        }
+        knownNewOrderIdsRef.current = new Set(incoming.map((o) => o.id));
+        storeOrdersInitializedRef.current = true;
+        setStoreOrders(incoming);
+      } catch {
+        // ignore transient errors
+      }
+    };
+
+    void pollStoreOrders();
+    const timer = window.setInterval(pollStoreOrders, 30_000);
+
+    let eventSource: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      try {
+        eventSource = new EventSource(`/api/v1/events?tenantId=${encodeURIComponent(currentTenant.id)}`);
+        eventSource.addEventListener('connected', (evt) => {
+          try {
+            const payload = JSON.parse((evt as MessageEvent).data || '{}');
+            if (Number.isFinite(Number(payload?.revision))) {
+              stateRevisionRef.current = Math.max(stateRevisionRef.current, Number(payload.revision));
+            }
+          } catch {
+            // ignore parse errors
+          }
+        });
+        eventSource.addEventListener('store_order.created', () => {
+          void pollStoreOrders();
+        });
+        eventSource.addEventListener('state.updated', (evt) => {
+          try {
+            const payload = JSON.parse((evt as MessageEvent).data || '{}');
+            if (payload?.clientId && payload.clientId === clientIdRef.current) return;
+            const incomingRev = Number(payload?.revision);
+            if (Number.isFinite(incomingRev) && incomingRev > stateRevisionRef.current) {
+              stateRevisionRef.current = incomingRev;
+              if (!Array.isArray(payload?.keys) || payload.keys.includes('storeOrders')) {
+                void pollStoreOrders();
+              }
+            }
+          } catch {
+            // ignore parse errors
+          }
+        });
+      } catch {
+        // Fallback polling stays active if SSE is unavailable
+      }
+    }
+
+    return () => {
+      active = false;
+      activeController?.abort();
+      window.clearInterval(timer);
+      if (eventSource) {
+        eventSource.close();
+      }
+    };
+  }, [currentTenant.id, formatMoney, isLoggedIn, isOnline, notifyToast, triggerNotification]);
+
+  // Pre-unlock both persistent HTMLAudioElement and AudioContext on the very first gesture anywhere
+  useEffect(() => {
+    installOrderAlertAutoUnlock(storeSettings.customAlertSoundDataUrl);
+  }, [storeSettings.customAlertSoundDataUrl]);
+
+  // Continuous distinctive sound alert while any `status === 'new'` online order awaits acceptance
+  const canReceiveOrderAlerts =
+    isSuperAdmin ||
+    currentUser.role === 'tenant_admin' ||
+    can('store.orders') ||
+    can('store.view') ||
+    can('pos.online_orders');
+
+  const unacceptedNewStoreOrdersCount = useMemo(() => {
+    if (!isLoggedIn || !canReceiveOrderAlerts) return 0;
+    return storeOrders.filter((o) => {
+      if (o.status !== 'new') return false;
+      if (isSuperAdmin || currentUser.role === 'tenant_admin') return true;
+      return o.branchId === currentBranch.id;
+    }).length;
+  }, [canReceiveOrderAlerts, currentBranch.id, currentUser.role, isLoggedIn, isSuperAdmin, storeOrders]);
+
+  const hasUnacceptedNewOrder =
+    isLoggedIn && Boolean(storeSettings.soundAlertEnabled) && unacceptedNewStoreOrdersCount > 0;
+
+  useEffect(() => {
+    if (hasUnacceptedNewOrder) {
+      startContinuousOrderAlert(storeSettings.customAlertSoundDataUrl);
+    } else {
+      stopContinuousOrderAlert();
+    }
+  }, [hasUnacceptedNewOrder, storeSettings.customAlertSoundDataUrl]);
+
+  useEffect(() => {
+    return () => {
+      stopContinuousOrderAlert();
+    };
+  }, []);
+
+  const updateStoreSettings = useCallback(
+    (next: StoreSettings) => {
+      setStoreSettings(next);
+      persistSnapshotToServer({
+        storeSettings: { [currentTenant.id]: next },
+      });
+      notifyToast('success', 'تم حفظ إعدادات المتجر الإلكتروني بنجاح.');
+    },
+    [currentTenant.id, notifyToast, persistSnapshotToServer]
+  );
+
+  const upsertStoreSlide = useCallback(
+    (slide: StoreSlide) => {
+      const exists = storeSlides.some((s) => s.id === slide.id);
+      const next = exists
+        ? storeSlides.map((s) => (s.id === slide.id ? slide : s))
+        : [...storeSlides, slide];
+      setStoreSlides(next);
+      persistSnapshotToServer({ storeSlides: next });
+      notifyToast('success', exists ? 'تم تحديث الشريحة.' : 'تمت إضافة شريحة جديدة.');
+    },
+    [notifyToast, persistSnapshotToServer, storeSlides]
+  );
+
+  const deleteStoreSlide = useCallback(
+    (id: string) => {
+      const next = storeSlides.filter((s) => s.id !== id);
+      setStoreSlides(next);
+      persistSnapshotToServer({ storeSlides: next });
+      notifyToast('info', 'تم حذف الشريحة.');
+    },
+    [notifyToast, persistSnapshotToServer, storeSlides]
+  );
+
+  const upsertStoreOffer = useCallback(
+    (offer: StoreOffer) => {
+      const exists = storeOffers.some((o) => o.id === offer.id);
+      const next = exists
+        ? storeOffers.map((o) => (o.id === offer.id ? offer : o))
+        : [offer, ...storeOffers];
+      setStoreOffers(next);
+      persistSnapshotToServer({ storeOffers: next });
+      notifyToast('success', exists ? 'تم تحديث العرض / الكومبو.' : 'تم إضافة العرض / الكومبو وتفعيله.');
+    },
+    [notifyToast, persistSnapshotToServer, storeOffers]
+  );
+
+  const deleteStoreOffer = useCallback(
+    (id: string) => {
+      const next = storeOffers.filter((o) => o.id !== id);
+      setStoreOffers(next);
+      persistSnapshotToServer({ storeOffers: next });
+      notifyToast('info', 'تم حذف العرض.');
+    },
+    [notifyToast, persistSnapshotToServer, storeOffers]
+  );
+
+  const upsertStoreCoupon = useCallback(
+    (coupon: StoreCoupon) => {
+      const exists = storeCoupons.some((c) => c.id === coupon.id);
+      const next = exists
+        ? storeCoupons.map((c) => (c.id === coupon.id ? coupon : c))
+        : [coupon, ...storeCoupons];
+      setStoreCoupons(next);
+      persistSnapshotToServer({ storeCoupons: next });
+      notifyToast('success', exists ? 'تم تحديث كوبون الخصم.' : 'تم إنشاء كوبون الخصم.');
+    },
+    [notifyToast, persistSnapshotToServer, storeCoupons]
+  );
+
+  const deleteStoreCoupon = useCallback(
+    (id: string) => {
+      const next = storeCoupons.filter((c) => c.id !== id);
+      setStoreCoupons(next);
+      persistSnapshotToServer({ storeCoupons: next });
+      notifyToast('info', 'تم حذف الكوبون.');
+    },
+    [notifyToast, persistSnapshotToServer, storeCoupons]
+  );
+
+  const upsertStoreDeliveryZone = useCallback(
+    (zone: StoreDeliveryZone) => {
+      const exists = storeDeliveryZones.some((z) => z.id === zone.id);
+      const next = exists
+        ? storeDeliveryZones.map((z) => (z.id === zone.id ? zone : z))
+        : [...storeDeliveryZones, zone];
+      setStoreDeliveryZones(next);
+      persistSnapshotToServer({ storeDeliveryZones: next });
+      notifyToast('success', exists ? 'تم تحديث منطقة التوصيل.' : 'تمت إضافة منطقة التوصيل.');
+    },
+    [notifyToast, persistSnapshotToServer, storeDeliveryZones]
+  );
+
+  const deleteStoreDeliveryZone = useCallback(
+    (id: string) => {
+      const next = storeDeliveryZones.filter((z) => z.id !== id);
+      setStoreDeliveryZones(next);
+      persistSnapshotToServer({ storeDeliveryZones: next });
+      notifyToast('info', 'تم حذف منطقة التوصيل.');
+    },
+    [notifyToast, persistSnapshotToServer, storeDeliveryZones]
+  );
+
+  const upsertStoreDriver = useCallback(
+    (driver: StoreDriver) => {
+      const exists = storeDrivers.some((d) => d.id === driver.id);
+      const next = exists
+        ? storeDrivers.map((d) => (d.id === driver.id ? driver : d))
+        : [...storeDrivers, driver];
+      setStoreDrivers(next);
+      persistSnapshotToServer({ storeDrivers: next });
+      notifyToast('success', exists ? 'تم تحديث بيانات السائق.' : 'تمت إضافة السائق.');
+    },
+    [notifyToast, persistSnapshotToServer, storeDrivers]
+  );
+
+  const deleteStoreDriver = useCallback(
+    (id: string) => {
+      const next = storeDrivers.filter((d) => d.id !== id);
+      setStoreDrivers(next);
+      persistSnapshotToServer({ storeDrivers: next });
+      notifyToast('info', 'تم حذف السائق.');
+    },
+    [notifyToast, persistSnapshotToServer, storeDrivers]
+  );
+
+  const updateStoreOrderStatus = useCallback(
+    (orderId: string, status: StoreOrderStatus, driverId?: string) => {
+      const driver = driverId ? storeDrivers.find((d) => d.id === driverId) : undefined;
+      let nextDrivers = storeDrivers;
+      const targetOrder = storeOrders.find((o) => o.id === orderId);
+      const nextOrders = storeOrders.map((o) => {
+        if (o.id !== orderId) return o;
+        if (status === 'completed' && o.status !== 'completed' && (driver || o.driverId)) {
+          const dId = driver?.id || o.driverId;
+          nextDrivers = storeDrivers.map((d) =>
+            d.id === dId ? { ...d, totalDelivered: (d.totalDelivered || 0) + 1 } : d
+          );
+        }
+        return {
+          ...o,
+          status,
+          driverId: driver ? driver.id : o.driverId,
+          driverName: driver ? driver.name : o.driverName,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+      setStoreOrders(nextOrders);
+      if (nextDrivers !== storeDrivers) setStoreDrivers(nextDrivers);
+      persistSnapshotToServer({ storeOrders: nextOrders, storeDrivers: nextDrivers });
+      if (targetOrder) {
+        notifyToast('success', `تم تحديث حالة الطلب ${targetOrder.orderNumber}.`);
+      }
+    },
+    [notifyToast, persistSnapshotToServer, storeDrivers, storeOrders]
+  );
+
+  const acceptAndCompleteOnlineOrder = useCallback(
+    (
+      orderId: string,
+      shiftId: string,
+      opts?: { paymentStatus?: StorePaymentStatus; driverId?: string }
+    ): Invoice | null => {
+      if (!isSuperAdmin && !can('pos.online_orders') && !can('store.orders')) {
+        notifyToast('error', 'ليست لديك صلاحية قبول واستلام طلبات المتجر الإلكتروني.');
+        return null;
+      }
+      const order = storeOrders.find((o) => o.id === orderId);
+      if (!order) {
+        notifyToast('error', 'الطلب غير موجود.');
+        return null;
+      }
+      if (order.linkedInvoiceId) {
+        notifyToast('warning', 'تم تحويل هذا الطلب إلى فاتورة في الوردية مسبقاً.');
+        return null;
+      }
+      const shift = shifts.find((s) => s.id === shiftId && s.status === 'open');
+      if (!shift) {
+        notifyToast('error', 'يجب وجود وردية مفتوحة لإدخال طلبات المتجر الإلكتروني إليها.');
+        return null;
+      }
+
+      const defaultWh = resolveDefaultWarehouseForBranch(warehouses, order.branchId);
+      const effectivePayStatus: StorePaymentStatus = opts?.paymentStatus || order.paymentStatus;
+      const driver = opts?.driverId ? storeDrivers.find((d) => d.id === opts.driverId) : undefined;
+
+      // Expand items into real InvoiceItem lines (including combo components for accurate stock & cost)
+      const invoiceItems = order.items.flatMap((it) => {
+        if (it.kind === 'combo' && it.comboItems?.length) {
+          const origTotal = it.comboItems.reduce((s, ci) => s + ci.unitPrice * ci.qty, 0) || 1;
+          const ratio = it.unitPrice / origTotal;
+          return it.comboItems.map((ci) => {
+            const prod = products.find((p) => p.id === ci.productId);
+            const variant = prod?.variants.find((v) => v.id === ci.variantId);
+            const totalQty = ci.qty * it.qty;
+            const unitPrice = Number((ci.unitPrice * ratio).toFixed(currentTenant.settings.decimals));
+            return {
+              productId: ci.productId,
+              variantId: ci.variantId,
+              productName: `${ci.productName} (ضمن ${it.name})`,
+              productNameEn: prod?.nameEn,
+              variantName: ci.variantName,
+              unitName: units.find((u) => u.id === variant?.unitId)?.shortName || '',
+              barcode: variant?.barcode || '',
+              qty: totalQty,
+              unitPrice,
+              cost: variant?.cost || 0,
+              lineTotal: Number((unitPrice * totalQty).toFixed(currentTenant.settings.decimals)),
+            };
+          });
+        }
+        const prod = products.find((p) => p.id === it.productId);
+        const variant = prod?.variants.find((v) => v.id === it.variantId);
+        return [
+          {
+            productId: it.productId || 'online_item',
+            variantId: it.variantId || 'online_var',
+            productName: it.name,
+            productNameEn: prod?.nameEn,
+            variantName: it.variantName || '',
+            unitName: it.unitName || '',
+            barcode: variant?.barcode || '',
+            qty: it.qty,
+            unitPrice: it.unitPrice,
+            cost: variant?.cost || 0,
+            lineTotal: it.lineTotal,
+          },
+        ];
+      });
+
+      // Deduct stock from product warehouse/branch
+      const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
+      const nextProducts = products.map((p) => ({
+        ...p,
+        variants: p.variants.map((v) => {
+          const soldQty = invoiceItems
+            .filter((it) => it.productId === p.id && it.variantId === v.id)
+            .reduce((s, it) => s + it.qty, 0);
+          if (soldQty <= 0) return v;
+          if (defaultWh) {
+            return applyWarehouseStockChange(v, warehouses, order.branchId, defaultWh.id, -soldQty, {
+              allowNegative: allowNeg,
+            }).variant;
+          }
+          return {
+            ...v,
+            stockByBranch: {
+              ...v.stockByBranch,
+              [order.branchId]: Number(((v.stockByBranch?.[order.branchId] || 0) - soldQty).toFixed(3)),
+            },
+          };
+        }),
+      }));
+
+      const pmMatch =
+        (order.paymentMethodId ? paymentMethods.find((pm) => pm.id === order.paymentMethodId) : undefined) ||
+        paymentMethods.find((pm) =>
+          order.paymentMethod === 'cod'
+            ? pm.type === 'cash'
+            : order.paymentMethod === 'knet'
+            ? pm.type === 'knet'
+            : pm.type === 'card'
+        ) ||
+        paymentMethods[0];
+
+      const totalDiscount = Number(
+        (order.offerDiscount + order.cartDiscount + order.couponDiscount).toFixed(
+          currentTenant.settings.decimals
+        )
+      );
+      const invoiceId = `inv_onl_${Date.now().toString(36)}`;
+      const isActuallyPaid = effectivePayStatus === 'paid';
+      const newInvoice: Invoice = {
+        id: invoiceId,
+        uuid: uuidv4(),
+        tenantId: currentTenant.id,
+        branchId: order.branchId,
+        warehouseId: defaultWh?.id,
+        warehouseName: defaultWh?.name,
+        shiftId: shift.id,
+        userId: currentUser.id,
+        userName: currentUser.name,
+        customerId: order.customerId || null,
+        customerName: order.customerName,
+        invoiceNumber: order.orderNumber,
+        type: 'sale',
+        invoiceCategory: isActuallyPaid ? 'cash' : 'cash_under_collection',
+        printFormat: currentTenant.settings.defaultPrintFormat || 'thermal',
+        collectionStatus: isActuallyPaid ? 'collected' : 'pending',
+        collectedAmount: isActuallyPaid ? order.netTotal : 0,
+        status: 'completed',
+        subtotal: order.subtotal,
+        discount: totalDiscount,
+        tax: order.tax,
+        netTotal: order.netTotal,
+        items: invoiceItems,
+        payments: isActuallyPaid
+          ? [
+              {
+                paymentMethodId: pmMatch?.id || `pm_${order.paymentMethod}`,
+                methodName: order.paymentMethodLabel,
+                amount: order.netTotal,
+              },
+            ]
+          : [],
+        isOnlineOrder: true,
+        onlineOrderId: order.id,
+        onlineOrderNumber: order.orderNumber,
+        onlinePaymentStatus: effectivePayStatus,
+        onlinePaymentMethod: order.paymentMethodLabel,
+        deliveryFee: order.deliveryFee,
+        deliveryDriverName: driver?.name || order.driverName,
+        deliveryZoneName: order.zoneName,
+        couponCode: order.couponCode,
+        invoiceNotes: `طلب متجر إلكتروني ${order.orderNumber} (${order.fulfillmentType === 'delivery' ? 'توصيل' : 'استلام من الفرع'})${isActuallyPaid ? '' : ' — غير محتسب مالياً حتى الدفع الفعلي'}`,
+        createdOffline: false,
+        syncStatus: 'synced',
+        deviceId,
+        createdAt: new Date().toISOString(),
+      };
+
+      const isCashReceived = (pmMatch ? pmMatch.type === 'cash' : order.paymentMethod === 'cod') && isActuallyPaid;
+      const nextShifts = shifts.map((s) => {
+        if (s.id !== shift.id) return s;
+        return {
+          ...s,
+          totalSales: isActuallyPaid
+            ? Number((s.totalSales + order.netTotal).toFixed(currentTenant.settings.decimals))
+            : s.totalSales,
+          expectedCash: isCashReceived
+            ? Number((s.expectedCash + order.netTotal).toFixed(currentTenant.settings.decimals))
+            : s.expectedCash,
+          invoiceCount: isActuallyPaid ? s.invoiceCount + 1 : s.invoiceCount,
+          events: [
+            ...s.events,
+            {
+              id: `ev_${Date.now().toString(36)}`,
+              type: 'sale' as const,
+              description: isActuallyPaid
+                ? `طلب أونلاين مدفوع ${order.orderNumber} (${order.paymentMethodLabel})`
+                : `طلب أونلاين قيد الانتظار ${order.orderNumber} (${order.paymentMethodLabel}) — غير محتسب مالياً`,
+              amount: isActuallyPaid ? order.netTotal : 0,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        };
+      });
+
+      const nextOrders = storeOrders.map((o) =>
+        o.id === order.id
+          ? {
+              ...o,
+              status: 'completed' as const,
+              paymentStatus: effectivePayStatus,
+              driverId: driver?.id || o.driverId,
+              driverName: driver?.name || o.driverName,
+              linkedInvoiceId: invoiceId,
+              linkedShiftId: shift.id,
+              acceptedByUserId: currentUser.id,
+              acceptedByUserName: currentUser.name,
+              updatedAt: new Date().toISOString(),
+            }
+          : o
+      );
+
+      let nextDrivers = storeDrivers;
+      if (driver?.id || order.driverId) {
+        const dId = driver?.id || order.driverId;
+        nextDrivers = storeDrivers.map((d) =>
+          d.id === dId ? { ...d, totalDelivered: (d.totalDelivered || 0) + 1 } : d
+        );
+      }
+
+      const nextInvoices = [newInvoice, ...invoices];
+      setProducts(nextProducts);
+      setShifts(nextShifts);
+      setInvoices(nextInvoices);
+      setStoreOrders(nextOrders);
+      if (nextDrivers !== storeDrivers) setStoreDrivers(nextDrivers);
+
+      persistSnapshotToServer({
+        products: nextProducts,
+        shifts: nextShifts,
+        invoices: nextInvoices,
+        storeOrders: nextOrders,
+        storeDrivers: nextDrivers,
+      });
+
+      notifyToast(
+        'success',
+        isActuallyPaid
+          ? `تم قبول وإكمال الطلب ${order.orderNumber} واحتسابه مالياً في ورديتك (${formatMoney(order.netTotal)}).`
+          : `تم تسجيل الطلب ${order.orderNumber} ضمن الطلبات الأونلاين للوردية — لن يُحتسب مالياً إلا عند تأكيد الدفع الفعلي.`
+      );
+      return newInvoice;
+    },
+    [
+      can,
+      currentTenant.id,
+      currentTenant.settings.allowNegativeStock,
+      currentTenant.settings.decimals,
+      currentTenant.settings.defaultPrintFormat,
+      currentUser.id,
+      currentUser.name,
+      deviceId,
+      formatMoney,
+      invoices,
+      isSuperAdmin,
+      notifyToast,
+      paymentMethods,
+      persistSnapshotToServer,
+      products,
+      shifts,
+      storeDrivers,
+      storeOrders,
+      units,
+      warehouses,
+    ]
+  );
+
+  const markOnlineOrderPaid = useCallback(
+    (orderId: string) => {
+      if (!isSuperAdmin && !can('pos.online_orders') && !can('store.orders') && !can('accounting.receipt')) {
+        notifyToast('error', 'ليست لديك صلاحية تأكيد الدفع للطلبات الأونلاين.');
+        return;
+      }
+      const order = storeOrders.find((o) => o.id === orderId);
+      if (!order) {
+        notifyToast('error', 'الطلب غير موجود.');
+        return;
+      }
+      if (order.paymentStatus === 'paid') {
+        notifyToast('info', 'هذا الطلب مؤكد كمدفوع بالفعل.');
+        return;
+      }
+
+      const pmMatch =
+        (order.paymentMethodId ? paymentMethods.find((pm) => pm.id === order.paymentMethodId) : undefined) ||
+        paymentMethods.find((pm) =>
+          order.paymentMethod === 'cod'
+            ? pm.type === 'cash'
+            : order.paymentMethod === 'knet'
+            ? pm.type === 'knet'
+            : pm.type === 'card'
+        ) ||
+        paymentMethods[0];
+      const isCashMethod = pmMatch ? pmMatch.type === 'cash' : order.paymentMethod === 'cod';
+      const nowIso = new Date().toISOString();
+
+      const nextOrders = storeOrders.map((o) =>
+        o.id === orderId
+          ? { ...o, paymentStatus: 'paid' as const, updatedAt: nowIso }
+          : o
+      );
+
+      let linkedInv: Invoice | undefined;
+      const nextInvoices = invoices.map((inv) => {
+        if (inv.id === order.linkedInvoiceId || inv.onlineOrderId === order.id) {
+          linkedInv = inv;
+          return {
+            ...inv,
+            invoiceCategory: 'cash' as const,
+            collectionStatus: 'collected' as const,
+            collectedAmount: inv.netTotal,
+            onlinePaymentStatus: 'paid' as const,
+            payments: [
+              {
+                paymentMethodId: pmMatch?.id || `pm_${order.paymentMethod}`,
+                methodName: order.paymentMethodLabel,
+                amount: inv.netTotal,
+              },
+            ],
+            invoiceNotes: (inv.invoiceNotes || '').replace(' — غير محتسب مالياً حتى الدفع الفعلي', ''),
+          };
+        }
+        return inv;
+      });
+
+      const targetShiftId = linkedInv?.shiftId || order.linkedShiftId;
+      let nextShifts = shifts;
+      if (targetShiftId) {
+        nextShifts = shifts.map((s) => {
+          if (s.id !== targetShiftId) return s;
+          return {
+            ...s,
+            totalSales: Number((s.totalSales + order.netTotal).toFixed(currentTenant.settings.decimals)),
+            expectedCash: isCashMethod
+              ? Number((s.expectedCash + order.netTotal).toFixed(currentTenant.settings.decimals))
+              : s.expectedCash,
+            invoiceCount: s.invoiceCount + 1,
+            events: [
+              ...s.events,
+              {
+                id: `ev_pay_${Date.now().toString(36)}`,
+                type: 'sale' as const,
+                description: `تأكيد دفع طلب أونلاين ${order.orderNumber} (${order.paymentMethodLabel})`,
+                amount: order.netTotal,
+                createdAt: nowIso,
+              },
+            ],
+          };
+        });
+      }
+
+      setStoreOrders(nextOrders);
+      if (linkedInv) setInvoices(nextInvoices);
+      if (nextShifts !== shifts) setShifts(nextShifts);
+
+      persistSnapshotToServer({
+        storeOrders: nextOrders,
+        ...(linkedInv ? { invoices: nextInvoices } : {}),
+        ...(nextShifts !== shifts ? { shifts: nextShifts } : {}),
+      });
+
+      notifyToast(
+        'success',
+        linkedInv
+          ? `تم تأكيد الدفع للطلب ${order.orderNumber} واحتسابه مالياً في الوردية (${formatMoney(order.netTotal)}).`
+          : `تم تحديث حالة الدفع للطلب ${order.orderNumber} إلى مدفوع.`
+      );
+    },
+    [
+      can,
+      currentTenant.settings.decimals,
+      formatMoney,
+      invoices,
+      isSuperAdmin,
+      notifyToast,
+      paymentMethods,
+      persistSnapshotToServer,
+      shifts,
+      storeOrders,
+    ]
+  );
+
   const value: PosContextValue = {
     activeTab,
     setActiveTab,
@@ -3399,6 +4181,30 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     resetTenantData,
     resolveConflict,
     refreshAllTenants,
+    storeSettings,
+    storeSlides,
+    storeOffers,
+    storeCoupons,
+    storeDeliveryZones,
+    storeDrivers,
+    storeCustomers,
+    storeOrders,
+    updateStoreSettings,
+    upsertStoreSlide,
+    deleteStoreSlide,
+    upsertStoreOffer,
+    deleteStoreOffer,
+    upsertStoreCoupon,
+    deleteStoreCoupon,
+    upsertStoreDeliveryZone,
+    deleteStoreDeliveryZone,
+    upsertStoreDriver,
+    deleteStoreDriver,
+    updateStoreOrderStatus,
+    acceptAndCompleteOnlineOrder,
+    markOnlineOrderPaid,
+    unacceptedNewStoreOrdersCount,
+    getAuthHeaders,
   };
 
   return <PosContext.Provider value={value}>{children}</PosContext.Provider>;

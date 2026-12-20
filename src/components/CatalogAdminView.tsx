@@ -16,7 +16,6 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import { exportCsv, usePos } from '../context/PosContext';
 import { Branch, Category, Customer, Product, ProductVariant, Unit } from '../types/pos';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
@@ -26,6 +25,7 @@ import {
   roundQty,
 } from '../utils/warehouseHelpers';
 import { BarcodeSvg } from './BarcodeSvg';
+import { printDocument } from '../utils/print';
 
 type CatalogSubTab = 'products' | 'categories' | 'units' | 'branches' | 'customers';
 
@@ -60,6 +60,7 @@ export const CatalogAdminView: React.FC = () => {
     notifyToast,
     activeSubTab,
     setActiveSubTab,
+    navigateTo,
   } = usePos();
 
   const canCatalog = can('catalog.manage');
@@ -166,6 +167,7 @@ export const CatalogAdminView: React.FC = () => {
   const [branchPhone, setBranchPhone] = useState('');
   const [branchAddress, setBranchAddress] = useState('');
   const [branchIp, setBranchIp] = useState('192.168.1.210');
+  const [branchShowInStore, setBranchShowInStore] = useState(true);
 
   // Customer form (create or edit)
   const [editingCustomerId, setEditingCustomerId] = useState<string | null>(null);
@@ -354,6 +356,8 @@ export const CatalogAdminView: React.FC = () => {
           stockByBranch: initStockByBranch,
           stockByWarehouse: initStockByWh,
           lowStockThreshold: currentTenant.settings.lowStockDefaultThreshold,
+          showInStore: true,
+          isFeatured: false,
         },
       ],
     });
@@ -392,6 +396,8 @@ export const CatalogAdminView: React.FC = () => {
       stockByBranch: initStockByBranch,
       stockByWarehouse: initStockByWh,
       lowStockThreshold: currentTenant.settings.lowStockDefaultThreshold,
+      showInStore: true,
+      isFeatured: false,
     };
     setEditingProduct({ ...editingProduct, variants: [...editingProduct.variants, newVar] });
   };
@@ -432,7 +438,7 @@ export const CatalogAdminView: React.FC = () => {
     );
   };
 
-  const handleDownloadExcelTemplate = () => {
+  const handleDownloadExcelTemplate = async () => {
     const sampleCat1 = categories[0]?.name || 'مشروبات وعصائر';
     const sampleCat2 = categories[1]?.name || sampleCat1;
     const sampleUnit1 = units[0]?.name || 'حبة';
@@ -491,6 +497,7 @@ export const CatalogAdminView: React.FC = () => {
       ...units.map((u) => ({ 'النوع': 'وحدة قياس', 'الاسم المعتمد': u.name, 'الاختصار': u.shortName })),
     ];
 
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     const wsData = XLSX.utils.json_to_sheet(templateRows);
     wsData['!cols'] = [
@@ -534,6 +541,7 @@ export const CatalogAdminView: React.FC = () => {
     setImportError('');
     setImportFileName(file.name);
     try {
+      const XLSX = await import('xlsx');
       const buffer = await file.arrayBuffer();
       const workbook = XLSX.read(buffer, { type: 'array' });
       const firstSheetName = workbook.SheetNames[0];
@@ -940,7 +948,7 @@ export const CatalogAdminView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => printDocument()}
                 className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
               >
                 <Printer className="w-3.5 h-3.5" />
@@ -1434,6 +1442,7 @@ export const CatalogAdminView: React.FC = () => {
                     address: branchAddress.trim() || 'عنوان الفرع',
                     printerIp: branchIp.trim() || '192.168.1.210',
                     active: existing ? existing.active : true,
+                    showInStore: branchShowInStore,
                   };
                   upsertBranch(b);
                   setEditingBranchId(null);
@@ -1441,6 +1450,7 @@ export const CatalogAdminView: React.FC = () => {
                   setBranchCode('');
                   setBranchPhone('');
                   setBranchAddress('');
+                  setBranchShowInStore(true);
                 }}
                 className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 h-fit text-xs no-print"
               >
@@ -1484,6 +1494,20 @@ export const CatalogAdminView: React.FC = () => {
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
                   />
                 </div>
+                <label className="flex items-center gap-2 cursor-pointer font-semibold text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 rounded-lg px-3 py-2">
+                  <input
+                    type="checkbox"
+                    checked={branchShowInStore}
+                    onChange={(e) => setBranchShowInStore(e.target.checked)}
+                    className="accent-teal-700"
+                  />
+                  <span>إظهار الفرع في المتجر الإلكتروني (/store)</span>
+                </label>
+                {!editingBranchId && (
+                  <div className="text-[11px] text-teal-800 dark:text-teal-300 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2">
+                    سيتم تلقائياً إنشاء <strong>مخزن رئيسي افتراضي</strong> لهذا الفرع فور الحفظ.
+                  </div>
+                )}
                 <div className="flex gap-2">
                   <button type="submit" className="flex-1 py-2 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800">
                     {editingBranchId ? 'تحديث الفرع' : 'حفظ الفرع'}
@@ -1497,6 +1521,7 @@ export const CatalogAdminView: React.FC = () => {
                         setBranchCode('');
                         setBranchPhone('');
                         setBranchAddress('');
+                        setBranchShowInStore(true);
                       }}
                       className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700"
                     >
@@ -1526,8 +1551,16 @@ export const CatalogAdminView: React.FC = () => {
                     onClick={() =>
                       exportCsv(
                         `branches-${currentTenant.slug}.csv`,
-                        ['الاسم', 'الرمز', 'الهاتف', 'العنوان', 'IP الطابعة', 'الحالة'],
-                        scopedBranches.map((b) => [b.name, b.code, b.phone, b.address, b.printerIp, b.active ? 'نشط' : 'متوقف'])
+                        ['الاسم', 'الرمز', 'الهاتف', 'العنوان', 'IP الطابعة', 'الحالة', 'الظهور بالمتجر'],
+                        scopedBranches.map((b) => [
+                          b.name,
+                          b.code,
+                          b.phone,
+                          b.address,
+                          b.printerIp,
+                          b.active ? 'نشط' : 'متوقف',
+                          b.showInStore !== false ? 'ظاهر بالمتجر' : 'مخفي عن المتجر',
+                        ])
                       )
                     }
                     className="px-3 py-1.5 rounded-lg bg-teal-700 text-white font-semibold inline-flex items-center gap-1 hover:bg-teal-800"
@@ -1556,55 +1589,86 @@ export const CatalogAdminView: React.FC = () => {
                           <div className="text-slate-500">العنوان: {b.address || '—'}</div>
                           <div className="text-slate-500 font-mono-tabular">IP الطابعة: {b.printerIp}:9100</div>
                         </div>
-                        {isSuperAdmin ? (
+                          <div className="flex flex-col items-end gap-1 shrink-0">
+                            {isSuperAdmin ? (
+                              <button
+                                type="button"
+                                onClick={() => upsertBranch({ ...b, active: !b.active })}
+                                className={`text-[11px] font-bold hover:underline shrink-0 ${
+                                  b.active ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600'
+                                }`}
+                              >
+                                {b.active ? 'نشط' : 'متوقف'}
+                              </button>
+                            ) : (
+                              <span
+                                className={`text-[11px] font-bold shrink-0 ${
+                                  b.active ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600'
+                                }`}
+                              >
+                                {b.active ? 'نشط' : 'متوقف'}
+                              </span>
+                            )}
+                            <span
+                              className={`text-[11px] font-bold px-2 py-0.5 rounded border ${
+                                b.showInStore !== false
+                                  ? 'bg-teal-50 text-teal-700 border-teal-200 dark:bg-teal-950/40 dark:text-teal-300 dark:border-teal-800'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                              }`}
+                            >
+                              {b.showInStore !== false ? 'ظاهر بالمتجر' : 'مخفي عن المتجر'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-950 text-[11px]">
+                          <div>
+                            <span className="text-slate-500">المخازن: </span>
+                            <strong className="tabular-nums text-teal-700 dark:text-teal-400">
+                              {warehouses.filter((w) => w.branchId === b.id).length}
+                            </strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">الأصناف: </span>
+                            <strong className="tabular-nums">{linkedProducts}</strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">ورديات مفتوحة: </span>
+                            <strong className="tabular-nums text-teal-700 dark:text-teal-400">{openShiftsCount}</strong>
+                          </div>
+                        </div>
+
+                        <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 no-print">
+                          {can('warehouse.view') ? (
+                            <button
+                              type="button"
+                              onClick={() => navigateTo('warehouse', 'stock')}
+                              className="text-slate-600 dark:text-slate-300 font-semibold hover:text-teal-700 dark:hover:text-teal-400 hover:underline"
+                            >
+                              أرصدة المخازن ←
+                            </button>
+                          ) : (
+                            <span />
+                          )}
+                          <div className="flex items-center gap-3">
                           <button
                             type="button"
-                            onClick={() => upsertBranch({ ...b, active: !b.active })}
-                            className={`text-[11px] font-bold hover:underline shrink-0 ${
-                              b.active ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600'
-                            }`}
-                          >
-                            {b.active ? 'نشط' : 'متوقف'}
-                          </button>
-                        ) : (
-                          <span
-                            className={`text-[11px] font-bold shrink-0 ${
-                              b.active ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600'
-                            }`}
-                          >
-                            {b.active ? 'نشط' : 'متوقف'}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-950 text-[11px]">
-                        <div>
-                          <span className="text-slate-500">الأصناف المتاحة: </span>
-                          <strong className="tabular-nums">{linkedProducts}</strong>
-                        </div>
-                        <div>
-                          <span className="text-slate-500">ورديات مفتوحة: </span>
-                          <strong className="tabular-nums text-teal-700 dark:text-teal-400">{openShiftsCount}</strong>
-                        </div>
-                      </div>
-
-                      <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-end gap-3 no-print">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingBranchId(b.id);
-                            setBranchName(b.name);
-                            setBranchCode(b.code);
-                            setBranchPhone(b.phone);
-                            setBranchAddress(b.address);
-                            setBranchIp(b.printerIp);
-                          }}
+                            onClick={() => {
+                              setEditingBranchId(b.id);
+                              setBranchName(b.name);
+                              setBranchCode(b.code);
+                              setBranchPhone(b.phone);
+                              setBranchAddress(b.address);
+                              setBranchIp(b.printerIp);
+                              setBranchShowInStore(b.showInStore !== false);
+                            }}
                           className="text-teal-700 dark:text-teal-400 font-semibold hover:underline inline-flex items-center gap-1"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                           <span>تعديل</span>
                         </button>
                         {isSuperAdmin && renderDeleteButton(`br_${b.id}`, () => deleteBranch(b.id))}
+                          </div>
                       </div>
                     </div>
                   );
@@ -1843,7 +1907,7 @@ export const CatalogAdminView: React.FC = () => {
                         <tr key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                           <td className="py-2.5 px-4">
                             <div className="font-bold">{c.name}</div>
-                            {c.address && <div className="text-[10px] text-slate-400">{c.address}</div>}
+                            {c.address && <div className="text-[11px] text-slate-400">{c.address}</div>}
                           </td>
                           <td className="py-2.5 px-4 font-mono-tabular text-slate-600 dark:text-slate-300">
                             {c.accountNumber || '—'}
@@ -1963,7 +2027,7 @@ export const CatalogAdminView: React.FC = () => {
                             <td className="py-2.5 px-3 font-semibold whitespace-nowrap">
                               <div>{v.name}</div>
                               {v.isWeighable && (
-                                <div className="text-[10px] text-teal-700 dark:text-teal-400 font-mono-tabular">
+                                <div className="text-[11px] text-teal-700 dark:text-teal-400 font-mono-tabular">
                                   ميزان إلكتروني · PLU: {v.pluCode || '—'}
                                 </div>
                               )}
@@ -1990,7 +2054,7 @@ export const CatalogAdminView: React.FC = () => {
                                         {b.code}: {qty}
                                       </span>
                                       {brWhs.length > 0 && (
-                                        <div className="flex flex-wrap gap-x-2 text-[10px] text-slate-500 dark:text-slate-400 pr-1.5">
+                                        <div className="flex flex-wrap gap-x-2 text-[11px] text-slate-500 dark:text-slate-400 pr-1.5">
                                           {brWhs.map((w) => {
                                             const wQty = v.stockByWarehouse?.[w.id] ?? (w.isDefault ? qty : 0);
                                             return (
@@ -2031,7 +2095,7 @@ export const CatalogAdminView: React.FC = () => {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  onClick={() => printDocument()}
                   className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
                 >
                   <Printer className="w-3.5 h-3.5" />
@@ -2166,7 +2230,7 @@ export const CatalogAdminView: React.FC = () => {
                               }}
                             />
                             <span>{b.name}</span>
-                            <span className="text-[10px] font-mono-tabular text-slate-400">({b.code})</span>
+                            <span className="text-[11px] font-mono-tabular text-slate-400">({b.code})</span>
                           </label>
                           {branchWhs.length > 0 && (
                             <div className="mt-2 pr-5 space-y-1">
@@ -2199,7 +2263,7 @@ export const CatalogAdminView: React.FC = () => {
                                       />
                                       <span>{w.name}</span>
                                     </span>
-                                    <span className="text-[10px] text-slate-400">
+                                    <span className="text-[11px] text-slate-400">
                                       {WAREHOUSE_TYPE_META[w.type].shortLabel}
                                       {w.isDefault ? ' · افتراضي' : ''}
                                     </span>
@@ -2213,6 +2277,75 @@ export const CatalogAdminView: React.FC = () => {
                     })}
                   </div>
                 </div>
+              </div>
+
+              <div className="space-y-2.5 bg-teal-50/40 dark:bg-teal-950/20 border border-teal-200/80 dark:border-teal-900 rounded-xl p-3">
+                <div className="flex flex-wrap items-center gap-4 font-semibold">
+                  <label className="flex items-center gap-2 cursor-pointer text-teal-900 dark:text-teal-200">
+                    <input
+                      type="checkbox"
+                      className="accent-teal-700"
+                      checked={editingProduct.showInStore !== false}
+                      onChange={(e) => setEditingProduct({ ...editingProduct, showInStore: e.target.checked })}
+                    />
+                    <span>إظهار المنتج في المتجر الإلكتروني (/store)</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-200">
+                    <input
+                      type="checkbox"
+                      className="accent-amber-600"
+                      checked={Boolean(editingProduct.isFeatured)}
+                      onChange={(e) => setEditingProduct({ ...editingProduct, isFeatured: e.target.checked })}
+                    />
+                    <span>منتج مميز في المتجر</span>
+                  </label>
+                </div>
+                {editingProduct.showInStore !== false && (
+                  <div className="space-y-2">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                        فروع ظهور المنتج في المتجر (اتركه فارغاً ليتبع فروع المنتج الأساسية)
+                      </label>
+                      <div className="flex flex-wrap gap-2">
+                        {scopedBranches.map((b) => {
+                          const storeBranches = editingProduct.storeBranchIds || [];
+                          const checked = storeBranches.includes(b.id);
+                          return (
+                            <label
+                              key={b.id}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                className="accent-teal-700"
+                                checked={checked}
+                                onChange={() => {
+                                  const next = checked
+                                    ? storeBranches.filter((x) => x !== b.id)
+                                    : [...storeBranches, b.id];
+                                  setEditingProduct({ ...editingProduct, storeBranchIds: next });
+                                }}
+                              />
+                              <span>{b.name}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                        وصف المنتج للمتجر الإلكتروني (اختياري)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={editingProduct.description || ''}
+                        onChange={(e) => setEditingProduct({ ...editingProduct, description: e.target.value })}
+                        placeholder="تفاصيل المنتج ومميزاته التي تظهر للعملاء في صفحة المنتج..."
+                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
@@ -2308,7 +2441,7 @@ export const CatalogAdminView: React.FC = () => {
                     {/* Stock per warehouse (grouped by branch) + low stock threshold */}
                     <div className="space-y-2 pt-1">
                       <div className="w-44">
-                        <label className="block text-[10px] text-slate-400 mb-0.5">حد تنبيه النفاد (لكل مخزن)</label>
+                        <label className="block text-[11px] text-slate-400 mb-0.5">حد تنبيه النفاد (لكل مخزن)</label>
                         <input
                           type="number"
                           min="0"
@@ -2332,7 +2465,7 @@ export const CatalogAdminView: React.FC = () => {
                                 key={b.id}
                                 className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-2 space-y-1.5"
                               >
-                                <div className="flex items-center justify-between text-[10px] font-bold text-slate-700 dark:text-slate-300">
+                                <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 dark:text-slate-300">
                                   <span>{b.name}</span>
                                   <span className="font-mono-tabular text-teal-700 dark:text-teal-400">
                                     إجمالي الفرع: {branchTotal}
@@ -2344,7 +2477,7 @@ export const CatalogAdminView: React.FC = () => {
                                       v.stockByWarehouse?.[w.id] ?? (w.isDefault ? v.stockByBranch[b.id] ?? 0 : 0);
                                     return (
                                       <div key={w.id}>
-                                        <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5 truncate" title={w.name}>
+                                        <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5 truncate" title={w.name}>
                                           {w.name}
                                         </label>
                                         <input
@@ -2409,7 +2542,7 @@ export const CatalogAdminView: React.FC = () => {
                         <span>صنف وزن (يدعم الميزان الإلكتروني)</span>
                       </label>
                       <div>
-                        <label className="block text-[10px] text-slate-400 mb-0.5">رمز الميزان PLU (5 أرقام لباركود الميزان)</label>
+                        <label className="block text-[11px] text-slate-400 mb-0.5">رمز الميزان PLU (5 أرقام لباركود الميزان)</label>
                         <input
                           type="text"
                           maxLength={5}
@@ -2425,9 +2558,39 @@ export const CatalogAdminView: React.FC = () => {
                           className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono-tabular disabled:opacity-50"
                         />
                       </div>
-                      <div className="text-[10px] text-slate-500">
+                      <div className="text-[11px] text-slate-500">
                         عند تفعيل الميزان يتم بيع هذا التباين بالكيلوغرام مع دعم قراءة الميزان المباشرة وملصقات الوزن.
                       </div>
+                    </div>
+
+                    {/* Variant Store Visibility & Featured */}
+                    <div className="flex flex-wrap items-center gap-4 bg-teal-50/70 dark:bg-teal-950/30 p-2 rounded-lg border border-teal-200 dark:border-teal-800 text-[11px]">
+                      <label className="flex items-center gap-2 cursor-pointer font-semibold text-teal-900 dark:text-teal-200">
+                        <input
+                          type="checkbox"
+                          checked={v.showInStore !== false}
+                          onChange={(e) => {
+                            const next = [...editingProduct.variants];
+                            next[idx] = { ...v, showInStore: e.target.checked };
+                            setEditingProduct({ ...editingProduct, variants: next });
+                          }}
+                          className="accent-teal-700"
+                        />
+                        <span>إظهار التباين في المتجر الإلكتروني</span>
+                      </label>
+                      <label className="flex items-center gap-2 cursor-pointer font-semibold text-amber-800 dark:text-amber-300">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(v.isFeatured)}
+                          onChange={(e) => {
+                            const next = [...editingProduct.variants];
+                            next[idx] = { ...v, isFeatured: e.target.checked };
+                            setEditingProduct({ ...editingProduct, variants: next });
+                          }}
+                          className="accent-amber-600"
+                        />
+                        <span>تباين مميز في المتجر</span>
+                      </label>
                     </div>
 
                     <div className="flex items-center justify-between gap-4 pt-1">

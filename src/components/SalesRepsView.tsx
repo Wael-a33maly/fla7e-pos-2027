@@ -55,6 +55,7 @@ import {
 import { BarcodeSvg } from './BarcodeSvg';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { InvoicePrintDocument } from './InvoicePrintDocument';
+import { printDocument } from '../utils/print';
 
 type SalesRepSubTab =
   | 'sales_reps_dashboard'
@@ -1069,7 +1070,7 @@ export const SalesRepsView: React.FC = () => {
           )}
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={() => printDocument()}
             className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <Printer className="w-3.5 h-3.5" />
@@ -1535,7 +1536,7 @@ export const SalesRepsView: React.FC = () => {
                         <div className="font-bold text-indigo-700 dark:text-indigo-400">
                           {formatMoney(r.commissionEstimate)}
                         </div>
-                        <div className="text-[10px] text-slate-400">
+                        <div className="text-[11px] text-slate-400">
                           {r.commissionSchemeName
                             ? `${r.matchedTierLabel || ''}${
                                 r.salesCommissionRate > 0 || r.collectionCommissionRate > 0 || r.fixedBonusAmount > 0
@@ -1667,7 +1668,7 @@ export const SalesRepsView: React.FC = () => {
                                 ))}
                               </select>
                               {linkedScheme && (
-                                <div className="text-[10px] text-slate-400">
+                                <div className="text-[11px] text-slate-400">
                                   {linkedScheme.tiers.length} نطاقات · {stats?.matchedTierLabel || ''}
                                 </div>
                               )}
@@ -1678,7 +1679,7 @@ export const SalesRepsView: React.FC = () => {
                                 <Layers className="w-3 h-3" />
                                 <span>{linkedScheme.name}</span>
                               </span>
-                              <div className="text-[10px] text-slate-400 mt-0.5">
+                              <div className="text-[11px] text-slate-400 mt-0.5">
                                 {linkedScheme.tiers.length} نطاقات · {stats?.matchedTierLabel || ''}
                               </div>
                             </div>
@@ -1990,7 +1991,7 @@ export const SalesRepsView: React.FC = () => {
                     <label className="block mb-1 font-semibold text-slate-500 flex items-center justify-between gap-1">
                       <span>الفواتير النقدية</span>
                       {!simItemsSet.has('cash_invoices') && (
-                        <span className="text-[10px] text-slate-400">(مستبعد)</span>
+                        <span className="text-[11px] text-slate-400">(مستبعد)</span>
                       )}
                     </label>
                     <input
@@ -2010,7 +2011,7 @@ export const SalesRepsView: React.FC = () => {
                     <label className="block mb-1 font-semibold text-slate-500 flex items-center justify-between gap-1">
                       <span>متحصلات الآجل</span>
                       {!simItemsSet.has('credit_collections') && (
-                        <span className="text-[10px] text-slate-400">(مستبعد)</span>
+                        <span className="text-[11px] text-slate-400">(مستبعد)</span>
                       )}
                     </label>
                     <input
@@ -2031,7 +2032,7 @@ export const SalesRepsView: React.FC = () => {
                       <label className="block mb-1 font-semibold text-slate-500 text-[11px] flex items-center justify-between gap-1">
                         <span>تحت التحصيل</span>
                         {!simItemsSet.has('under_collection_receipts') && (
-                          <span className="text-[9px] text-slate-400">مستبعد</span>
+                          <span className="text-[11px] text-slate-400">مستبعد</span>
                         )}
                       </label>
                       <input
@@ -2051,7 +2052,7 @@ export const SalesRepsView: React.FC = () => {
                       <label className="block mb-1 font-semibold text-slate-500 text-[11px] flex items-center justify-between gap-1">
                         <span>قبض أخرى</span>
                         {!simItemsSet.has('other_receipt_vouchers') && (
-                          <span className="text-[9px] text-slate-400">مستبعد</span>
+                          <span className="text-[11px] text-slate-400">مستبعد</span>
                         )}
                       </label>
                       <input
@@ -2225,7 +2226,7 @@ export const SalesRepsView: React.FC = () => {
                         <tr key={r.salesRepId} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                           <td className="py-2.5 px-3">
                             <div className="font-bold">{r.name}</div>
-                            <div className="text-[10px] font-mono-tabular text-slate-400">{r.code}</div>
+                            <div className="text-[11px] font-mono-tabular text-slate-400">{r.code}</div>
                           </td>
                           <td className="py-2.5 px-3">
                             {r.commissionSchemeName ? (
@@ -2241,7 +2242,7 @@ export const SalesRepsView: React.FC = () => {
                           </td>
                           <td className="py-2.5 px-3 tabular-nums font-bold text-emerald-700 dark:text-emerald-400">
                             <div>{formatMoney(r.collectionBase)}</div>
-                            <div className="text-[10px] font-normal text-slate-400">
+                            <div className="text-[11px] font-normal text-slate-400">
                               نقدي {formatMoney(r.cashSales)} · آجل {formatMoney(r.creditCollections)}
                               {r.underCollectionReceipts > 0 ? ` · تحت التحصيل ${formatMoney(r.underCollectionReceipts)}` : ''}
                             </div>
@@ -2251,7 +2252,7 @@ export const SalesRepsView: React.FC = () => {
                             {r.salesCommissionRate > 0 ? (
                               <>
                                 {formatMoney(r.salesCommissionEstimate)}
-                                <span className="text-[10px] text-slate-400 mr-1">({r.salesCommissionRate}%)</span>
+                                <span className="text-[11px] text-slate-400 mr-1">({r.salesCommissionRate}%)</span>
                               </>
                             ) : (
                               <span className="text-slate-400">—</span>
@@ -2261,7 +2262,7 @@ export const SalesRepsView: React.FC = () => {
                             {r.collectionCommissionRate > 0 ? (
                               <>
                                 {formatMoney(r.collectionCommissionEstimate)}
-                                <span className="text-[10px] text-slate-400 mr-1">({r.collectionCommissionRate}%)</span>
+                                <span className="text-[11px] text-slate-400 mr-1">({r.collectionCommissionRate}%)</span>
                               </>
                             ) : (
                               <span className="text-slate-400">—</span>
@@ -2947,7 +2948,7 @@ export const SalesRepsView: React.FC = () => {
                         تعديل الشرائح
                       </button>
                     </div>
-                    <div className="text-[10px] text-sky-700 dark:text-sky-300 font-semibold">
+                    <div className="text-[11px] text-sky-700 dark:text-sky-300 font-semibold">
                       أساس التحصيل: {formatSchemeCollectionSummary(chosenScheme)}
                     </div>
                     <div className="space-y-1 text-[11px] text-slate-700 dark:text-slate-300">
@@ -3571,7 +3572,7 @@ export const SalesRepsView: React.FC = () => {
             <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 no-print">
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => printDocument()}
                 className="flex-1 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-teal-800"
               >
                 <Printer className="w-3.5 h-3.5" />
@@ -3651,7 +3652,7 @@ export const SalesRepsView: React.FC = () => {
             <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2 no-print">
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => printDocument()}
                 className="px-4 py-2 rounded-lg bg-teal-700 text-white font-semibold inline-flex items-center gap-1.5"
               >
                 <Printer className="w-4 h-4" />

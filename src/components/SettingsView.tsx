@@ -1,9 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Building2,
+  CheckCircle2,
   CreditCard,
+  DatabaseBackup,
   Download,
   FileText,
+  History,
   ImagePlus,
   KeyRound,
   Loader2,
@@ -11,10 +15,13 @@ import {
   PackageCheck,
   Plus,
   Printer,
+  RefreshCw,
   Rocket,
   Save,
+  Search,
   ShieldCheck,
   Trash2,
+  Upload,
   Users,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
@@ -77,6 +84,7 @@ export const SettingsView: React.FC = () => {
     isSuperAdmin,
     navigateTo,
     activeSubTab,
+    getAuthHeaders,
   } = usePos();
 
   const canCompany = isSuperAdmin || can('settings.company') || can('settings.manage');
@@ -123,6 +131,28 @@ export const SettingsView: React.FC = () => {
     nodeVersion?: string;
   } | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const backupVerifyInputRef = useRef<HTMLInputElement | null>(null);
+  const [backupLoading, setBackupLoading] = useState(false);
+  const [verifyingBackup, setVerifyingBackup] = useState(false);
+  const [backupVerifyResult, setBackupVerifyResult] = useState<{
+    valid: boolean;
+    checksumMatch: boolean;
+    message: string;
+    createdAt?: string | null;
+    counts?: Record<string, number>;
+  } | null>(null);
+  const [serverAuditLogs, setServerAuditLogs] = useState<
+    Array<{
+      id: string;
+      action: string;
+      entity: string;
+      userName: string;
+      details?: string;
+      createdAt: string;
+    }>
+  >([]);
+  const [auditQuery, setAuditQuery] = useState('');
+  const [auditLoading, setAuditLoading] = useState(false);
 
   const currentMargins: PrintPageMargins = {
     top: form.printMargins?.top ?? DEFAULT_MARGINS.top,
@@ -162,11 +192,106 @@ export const SettingsView: React.FC = () => {
     });
   }, []);
 
+  const loadAuditLogs = async (queryText = auditQuery) => {
+    setAuditLoading(true);
+    try {
+      const params = new URLSearchParams({ limit: '40' });
+      if (queryText.trim()) params.set('q', queryText.trim());
+      const res = await fetch(`/api/v1/audit-logs?${params.toString()}`, {
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        setServerAuditLogs(Array.isArray(json?.data) ? json.data : []);
+      }
+    } catch {
+      notifyToast('error', 'تعذر تحميل سجل التدقيق من الخادم.');
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'security') {
+      void loadAuditLogs('');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, currentTenant.id]);
+
+  const handleDownloadBackup = async () => {
+    setBackupLoading(true);
+    try {
+      const res = await fetch('/api/v1/admin/backup', {
+        headers: getAuthHeaders(),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.message || 'تعذر تصدير النسخة الاحتياطية.');
+      }
+      const json = await res.json();
+      const blob = new Blob([JSON.stringify(json, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `a33maly-backup-${currentTenant.id}-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      notifyToast('success', 'تم تحميل النسخة الاحتياطية بصمة SHA-256 بنجاح.');
+    } catch (e) {
+      notifyToast('error', e instanceof Error ? e.message : 'تعذر تحميل النسخة الاحتياطية.');
+    } finally {
+      setBackupLoading(false);
+    }
+  };
+
+  const handleVerifyBackupFile = async (file: File) => {
+    setVerifyingBackup(true);
+    setBackupVerifyResult(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await fetch('/api/v1/admin/backup/verify', {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(parsed),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setBackupVerifyResult({
+          valid: false,
+          checksumMatch: false,
+          message: json?.message || 'ملف النسخة الاحتياطية غير صالح.',
+        });
+        return;
+      }
+      setBackupVerifyResult({
+        valid: Boolean(json.valid),
+        checksumMatch: Boolean(json.checksumMatch),
+        message: String(json.message || ''),
+        createdAt: json.createdAt || null,
+        counts: json.counts || undefined,
+      });
+    } catch {
+      setBackupVerifyResult({
+        valid: false,
+        checksumMatch: false,
+        message: 'تعذر قراءة الملف كملف JSON صالح.',
+      });
+    } finally {
+      setVerifyingBackup(false);
+      if (backupVerifyInputRef.current) backupVerifyInputRef.current.value = '';
+    }
+  };
+
   const handleDownloadHostingPackage = async () => {
     try {
       setDownloadingPkg(true);
       notifyToast('info', 'جاري بناء وتحديث حزمة التطبيق وقاعدة البيانات للاستضافة...');
-      const res = await fetch('/api/v1/hosting/package.zip');
+      const res = await fetch('/api/v1/hosting/package.zip', {
+        headers: getAuthHeaders(),
+      });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err?.message || 'تعذر تنزيل حزمة الاستضافة.');
@@ -495,7 +620,7 @@ export const SettingsView: React.FC = () => {
                 )}
               </div>
 
-              <div className="text-[10px] text-slate-400 border-t border-slate-200 dark:border-slate-800 pt-2 flex items-center justify-between">
+              <div className="text-[11px] text-slate-400 border-t border-slate-200 dark:border-slate-800 pt-2 flex items-center justify-between">
                 <span>الصيغ: PNG, JPG, SVG, WebP</span>
                 <span className="tabular-nums">512×512 PNG</span>
               </div>
@@ -727,7 +852,7 @@ export const SettingsView: React.FC = () => {
                 paddingLeft: `${Math.max(4, currentMargins.left * 1.4)}px`,
               }}
             >
-              <div className="flex-1 border border-dashed border-teal-500 bg-teal-50/40 rounded-sm p-2.5 flex flex-col justify-between text-[9px] text-slate-600">
+              <div className="flex-1 border border-dashed border-teal-500 bg-teal-50/40 rounded-sm p-2.5 flex flex-col justify-between text-[11px] text-slate-600">
                 <div className="flex items-center justify-between border-b border-slate-200 pb-1.5">
                   <div className="w-10 h-2 bg-slate-300 rounded" />
                   <div className="w-5 h-5 rounded-full bg-teal-600/30 border border-teal-600/40" />
@@ -750,19 +875,19 @@ export const SettingsView: React.FC = () => {
 
             <div className="grid grid-cols-4 gap-2 w-full text-center text-[11px] tabular-nums">
               <div className="rounded-lg bg-slate-50 dark:bg-slate-800/70 py-1.5">
-                <div className="text-slate-400 text-[10px]">أعلى</div>
+                <div className="text-slate-400 text-[11px]">أعلى</div>
                 <div className="font-bold">{currentMargins.top} مم</div>
               </div>
               <div className="rounded-lg bg-slate-50 dark:bg-slate-800/70 py-1.5">
-                <div className="text-slate-400 text-[10px]">أسفل</div>
+                <div className="text-slate-400 text-[11px]">أسفل</div>
                 <div className="font-bold">{currentMargins.bottom} مم</div>
               </div>
               <div className="rounded-lg bg-slate-50 dark:bg-slate-800/70 py-1.5">
-                <div className="text-slate-400 text-[10px]">يمين</div>
+                <div className="text-slate-400 text-[11px]">يمين</div>
                 <div className="font-bold">{currentMargins.right} مم</div>
               </div>
               <div className="rounded-lg bg-slate-50 dark:bg-slate-800/70 py-1.5">
-                <div className="text-slate-400 text-[10px]">يسار</div>
+                <div className="text-slate-400 text-[11px]">يسار</div>
                 <div className="font-bold">{currentMargins.left} مم</div>
               </div>
             </div>
@@ -979,6 +1104,14 @@ export const SettingsView: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
+                onClick={() => navigateTo('blueprint')}
+                className="px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-bold flex items-center gap-2"
+              >
+                <FileText className="w-4 h-4 text-slate-500" />
+                <span>معمارية النظام (للمطورين)</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setShowSetupWizard(true)}
                 className="px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-bold flex items-center gap-2"
               >
@@ -1017,43 +1150,191 @@ export const SettingsView: React.FC = () => {
               </div>
             </div>
           </div>
+
+          <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                  <DatabaseBackup className="w-5 h-5" />
+                </div>
+                <div>
+                  <h4 className="font-black text-sm text-slate-900 dark:text-slate-100">
+                    النسخ الاحتياطي والتحقق من سلامة البيانات
+                  </h4>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    صدّر بيانات الشركة بصيغة JSON موقّعة ببصمة SHA-256، أو تحقّق من سلامة أي ملف نسخة احتياطية قبل الاستعادة.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={backupVerifyInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void handleVerifyBackupFile(f);
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={verifyingBackup}
+                  onClick={() => backupVerifyInputRef.current?.click()}
+                  className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-bold flex items-center gap-2 disabled:opacity-60"
+                >
+                  {verifyingBackup ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                  <span>التحقق من ملف نسخة</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={backupLoading}
+                  onClick={handleDownloadBackup}
+                  className="px-4 py-2.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white font-bold flex items-center gap-2 disabled:opacity-60"
+                >
+                  {backupLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                  <span>تحميل نسخة احتياطية (.JSON)</span>
+                </button>
+              </div>
+            </div>
+
+            {backupVerifyResult && (
+              <div
+                className={`p-4 rounded-xl border text-xs space-y-2 ${
+                  backupVerifyResult.valid
+                    ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300'
+                    : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-bold">
+                  {backupVerifyResult.valid ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{backupVerifyResult.message}</span>
+                </div>
+                {backupVerifyResult.counts && (
+                  <div className="flex flex-wrap gap-3 text-[11px] tabular-nums">
+                    <span>الفروع: {backupVerifyResult.counts.branches ?? 0}</span>
+                    <span>المنتجات: {backupVerifyResult.counts.products ?? 0}</span>
+                    <span>العملاء: {backupVerifyResult.counts.customers ?? 0}</span>
+                    <span>الفواتير: {backupVerifyResult.counts.invoices ?? 0}</span>
+                    <span>الورديات: {backupVerifyResult.counts.shifts ?? 0}</span>
+                    <span>طلبات المتجر: {backupVerifyResult.counts.storeOrders ?? 0}</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
       {/* TAB 5: Security & Access */}
       {activeTab === 'security' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-xs">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
-            <div className="flex items-center gap-2 font-bold text-sm">
-              <KeyRound className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-              <span>سياسة الدخول بالرمز السريع (PIN)</span>
+        <div className="space-y-5 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+              <div className="flex items-center gap-2 font-bold text-sm">
+                <KeyRound className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                <span>سياسة الدخول بالرمز السريع (PIN)</span>
+              </div>
+              <ul className="space-y-2 text-slate-600 dark:text-slate-300 leading-relaxed list-disc pr-4">
+                <li>الدخول إلى النظام يتم حصراً عبر الرمز السريع الذي اختاره المستخدم (بدون إظهار الرموز على شاشة الدخول).</li>
+                <li>قفل مؤقت تلقائي لمدة دقيقتين بعد 5 محاولات خاطئة متتالية لحماية الحسابات.</li>
+                <li>إرسال تنبيه فوري لقسم الإشعارات عند تكرار محاولات الدخول الخاطئة.</li>
+                <li>جلسة نشطة واحدة فقط لكل مستخدم لمنع استخدام الحساب على جهازين في الوقت نفسه.</li>
+              </ul>
             </div>
-            <ul className="space-y-2 text-slate-600 dark:text-slate-300 leading-relaxed list-disc pr-4">
-              <li>الدخول إلى النظام يتم حصراً عبر الرمز السريع الذي اختاره المستخدم (بدون إظهار الرموز على شاشة الدخول).</li>
-              <li>قفل مؤقت تلقائي لمدة دقيقتين بعد 5 محاولات خاطئة متتالية لحماية الحسابات.</li>
-              <li>إرسال تنبيه فوري لقسم الإشعارات عند تكرار محاولات الدخول الخاطئة.</li>
-              <li>جلسة نشطة واحدة فقط لكل مستخدم لمنع استخدام الحساب على جهازين في الوقت نفسه.</li>
-            </ul>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between gap-4">
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 font-bold text-sm">
+                  <Lock className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                  <span>الفصل بين المستخدمين والصلاحيات</span>
+                </div>
+                <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                  يتم عزل معاملات وفواتير وورديات ومصروفات كل مستخدم عن غيره تلقائياً، كما يمكن التحكم الدقيق في أكثر من 50 صلاحية فردية لكل مستخدم وقالب دور.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigateTo('users')}
+                className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-teal-700 dark:hover:bg-teal-800 text-white font-bold flex items-center justify-center gap-2"
+              >
+                <Users className="w-4 h-4" />
+                <span>إدارة المستخدمين وتفاصيل الصلاحيات</span>
+              </button>
+            </div>
           </div>
 
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between gap-4">
-            <div className="space-y-2">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 font-bold text-sm">
-                <Lock className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                <span>الفصل بين المستخدمين والصلاحيات</span>
+                <History className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                <span>سجل التدقيق والعمليات (Audit Log)</span>
               </div>
-              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                يتم عزل معاملات وفواتير وورديات ومصروفات كل مستخدم عن غيره تلقائياً، كما يمكن التحكم الدقيق في أكثر من 50 صلاحية فردية لكل مستخدم وقالب دور.
-              </p>
+              <div className="flex items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    aria-label="البحث في سجل التدقيق"
+                    value={auditQuery}
+                    onChange={(e) => setAuditQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void loadAuditLogs(auditQuery);
+                    }}
+                    placeholder="ابحث بالعملية أو المستخدم..."
+                    className="pl-3 pr-8 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs w-52 focus:outline-none focus:ring-2 focus:ring-teal-500/30"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadAuditLogs(auditQuery)}
+                  disabled={auditLoading}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-bold flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
+                  <span>تحديث</span>
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => navigateTo('users')}
-              className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-teal-700 dark:hover:bg-teal-800 text-white font-bold flex items-center justify-center gap-2"
-            >
-              <Users className="w-4 h-4" />
-              <span>إدارة المستخدمين وتفاصيل الصلاحيات</span>
-            </button>
+
+            {serverAuditLogs.length === 0 ? (
+              <div className="py-8 text-center text-slate-500 dark:text-slate-400 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+                {auditLoading ? 'جارٍ تحميل السجل...' : 'لا توجد سجلات تدقيق مطابقة حالياً.'}
+              </div>
+            ) : (
+              <div className="overflow-auto max-h-[420px] border border-slate-200 dark:border-slate-800 rounded-xl">
+                <table className="w-full text-right text-xs">
+                  <thead className="sticky-thead bg-slate-50 dark:bg-slate-950 text-slate-500 dark:text-slate-400">
+                    <tr>
+                      <th className="py-2.5 px-3 font-semibold">الوقت</th>
+                      <th className="py-2.5 px-3 font-semibold">المستخدم</th>
+                      <th className="py-2.5 px-3 font-semibold">العملية</th>
+                      <th className="py-2.5 px-3 font-semibold">التفاصيل</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {serverAuditLogs.map((entry) => (
+                      <tr key={entry.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="py-2 px-3 whitespace-nowrap tabular-nums text-slate-500">
+                          {formatDateTimeEn(entry.createdAt)}
+                        </td>
+                        <td className="py-2 px-3 font-semibold whitespace-nowrap">{entry.userName}</td>
+                        <td className="py-2 px-3 font-mono-tabular whitespace-nowrap text-teal-700 dark:text-teal-400">
+                          {entry.action}
+                        </td>
+                        <td className="py-2 px-3 text-slate-600 dark:text-slate-300">
+                          {entry.details || entry.entity}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Download, Printer, Search } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
 import { formatDateTimeEn } from '../utils/formatters';
+import { printDocument } from '../utils/print';
 
 export const SalesProductVariantReportView: React.FC = () => {
   const {
@@ -173,16 +174,10 @@ export const SalesProductVariantReportView: React.FC = () => {
             مبيعات المنتجات والتباينات
           </button>
           <button
-            onClick={() => setActiveTab('inventory_report')}
-            className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
-          >
-            المخزني وتنبيهات النفاد
-          </button>
-          <button
             onClick={() => setActiveTab('warehouse_report')}
             className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
           >
-            تقارير المخازن
+            تقارير المخازن وتنبيهات النفاد
           </button>
         </div>
       </div>
@@ -250,7 +245,7 @@ export const SalesProductVariantReportView: React.FC = () => {
           </div>
           <div className="flex items-center gap-2">
             <button
-              onClick={() => window.print()}
+              onClick={() => printDocument()}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
             >
               <Printer className="w-3.5 h-3.5" />

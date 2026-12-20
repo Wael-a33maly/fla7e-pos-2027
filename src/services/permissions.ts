@@ -20,6 +20,7 @@ export const ALL_PERMISSIONS: { key: PermissionKey; label: string; group: string
   { key: 'pos.hold', label: 'تعليق واسترجاع الفواتير', group: 'نقطة البيع' },
   { key: 'pos.scale', label: 'استخدام الميزان الإلكتروني', group: 'نقطة البيع' },
   { key: 'pos.print_format_switch', label: 'تبديل مقاس الطباعة (حراري / A4 / Letter)', group: 'نقطة البيع' },
+  { key: 'pos.online_orders', label: 'استلام وقبول طلبات المتجر الإلكتروني داخل الوردية', group: 'نقطة البيع' },
 
   // الورديات
   { key: 'shift.open', label: 'فتح وردية', group: 'الورديات' },
@@ -64,6 +65,15 @@ export const ALL_PERMISSIONS: { key: PermissionKey; label: string; group: string
   { key: 'sales_reps.view', label: 'عرض لوحة وتقارير المناديب وحركة التحصيل', group: 'المناديب والتحصيل' },
   { key: 'sales_reps.manage', label: 'إضافة وتعديل وحذف المناديب وتعيينهم للعملاء', group: 'المناديب والتحصيل' },
   { key: 'sales_reps.commissions', label: 'إدارة شرائح وحسابات عمولات المناديب', group: 'المناديب والتحصيل' },
+
+  // المتجر الإلكتروني
+  { key: 'store.view', label: 'الدخول إلى لوحة المتجر الإلكتروني', group: 'المتجر الإلكتروني' },
+  { key: 'store.manage', label: 'الإدارة الكاملة للمتجر الإلكتروني', group: 'المتجر الإلكتروني' },
+  { key: 'store.orders', label: 'متابعة وتجهيز وتحديث حالات طلبات المتجر', group: 'المتجر الإلكتروني' },
+  { key: 'store.offers', label: 'إنشاء وتعديل العروض والخصومات والكومبو والسلايدر', group: 'المتجر الإلكتروني' },
+  { key: 'store.delivery', label: 'إدارة مناطق التوصيل والرسوم والسائقين والكوبونات', group: 'المتجر الإلكتروني' },
+  { key: 'store.reports', label: 'عرض وتصدير تقارير المتجر الإلكتروني', group: 'المتجر الإلكتروني' },
+  { key: 'store.settings', label: 'ضبط إعدادات المتجر وإظهاره أو إخفائه للمستخدمين', group: 'المتجر الإلكتروني' },
 
   // المشتريات
   { key: 'purchases.manage', label: 'إدارة فواتير المشتريات', group: 'المشتريات' },
@@ -116,6 +126,7 @@ export const ROLE_PERMISSIONS: Record<RoleKey, PermissionKey[]> = {
     'pos.hold',
     'pos.scale',
     'pos.print_format_switch',
+    'pos.online_orders',
     'shift.open',
     'shift.close',
     'shift.view_all',
@@ -148,6 +159,13 @@ export const ROLE_PERMISSIONS: Record<RoleKey, PermissionKey[]> = {
     'sales_reps.view',
     'sales_reps.manage',
     'sales_reps.commissions',
+    'store.view',
+    'store.manage',
+    'store.orders',
+    'store.offers',
+    'store.delivery',
+    'store.reports',
+    'store.settings',
     'purchases.manage',
     'purchases.delete',
     'expenses.manage',
@@ -175,6 +193,7 @@ export const ROLE_PERMISSIONS: Record<RoleKey, PermissionKey[]> = {
     'pos.return',
     'pos.hold',
     'pos.scale',
+    'pos.online_orders',
     'shift.open',
     'shift.close',
     'invoice.view',

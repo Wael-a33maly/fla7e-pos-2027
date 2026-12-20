@@ -174,7 +174,8 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
               <tr key={i} className="border-b border-slate-100">
                 <td className="py-1.5">
                   <div>
-                    {it.productName} ({it.variantName})
+                    {it.productName}
+                    {it.variantName ? <span className="font-semibold"> ({it.variantName})</span> : null}
                   </div>
                   {tpl.showBarcodeColumn && it.barcode && (
                     <div className="text-[9px] text-slate-400 font-mono-tabular">{it.barcode}</div>

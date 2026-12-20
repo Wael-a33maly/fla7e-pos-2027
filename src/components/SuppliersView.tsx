@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
+import { printDocument } from '../utils/print';
 
 type SuppliersSubTab = 'directory' | 'create' | 'statement';
 
@@ -354,7 +355,7 @@ export const SuppliersView: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => window.print()}
+                    onClick={() => printDocument()}
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
                     <Printer className="w-3.5 h-3.5" />
@@ -791,7 +792,7 @@ export const SuppliersView: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => window.print()}
+                    onClick={() => printDocument()}
                     className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-700 text-white font-semibold inline-flex items-center gap-1"
                   >
                     <Printer className="w-3.5 h-3.5" />

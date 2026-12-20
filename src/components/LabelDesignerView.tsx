@@ -17,6 +17,7 @@ import {
   LabelTemplate,
 } from '../types/pos';
 import { BarcodeSvg } from './BarcodeSvg';
+import { printDocument } from '../utils/print';
 
 const SCALE_PX_PER_MM = 7;
 const CARD_PREVIEW_SCALE = 4.2;
@@ -786,7 +787,7 @@ export const LabelDesignerView: React.FC = () => {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  onClick={() => printDocument()}
                   className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800"
                 >
                   <Printer className="w-4 h-4" />

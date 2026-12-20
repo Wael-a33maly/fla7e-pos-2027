@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bell,
   CheckCheck,
@@ -9,6 +9,8 @@ import {
   RefreshCw,
   Sun,
   UserCircle,
+  Volume2,
+  VolumeX,
   Wifi,
   WifiOff,
   X,
@@ -17,6 +19,8 @@ import { usePos } from '../context/PosContext';
 import { ROLE_LABELS } from '../services/permissions';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { formatTimeEn } from '../utils/formatters';
+import { isOrderAlertAudioReady, unlockOrderAlertAudio } from '../utils/storeHelpers';
+import { Modal } from './ui/SharedUi';
 
 interface TopStatusBarProps {
   onToggleMobileMenu: () => void;
@@ -44,11 +48,23 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({ onToggleMobileMenu }
     logout,
     swUpdateAvailable,
     applySwUpdate,
+    storeSettings,
+    notifyToast,
   } = usePos();
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showNotifs, setShowNotifs] = useState(false);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [audioReady, setAudioReady] = useState(() => isOrderAlertAudioReady());
+
+  useEffect(() => {
+    if (!showNotifs) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowNotifs(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showNotifs]);
 
   const scopedNotifications = notifications.filter(
     (n) => isSuperAdmin || !n.branchId || n.branchId === 'all' || n.branchId === currentBranch.id
@@ -120,6 +136,27 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({ onToggleMobileMenu }
             <span className="hidden sm:inline">{isOnline ? 'متصل' : simulatedOffline ? 'أوفلاين (محاكاة)' : 'غير متصل'}</span>
           </button>
 
+          {/* Store Order Sound Readiness Toggle */}
+          {storeSettings.soundAlertEnabled && (
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await unlockOrderAlertAudio(storeSettings.customAlertSoundDataUrl);
+                setAudioReady(ok || isOrderAlertAudioReady());
+                if (ok) notifyToast('success', 'تم تفعيل واختبار صوت تنبيهات طلبات المتجر بنجاح.');
+              }}
+              title={audioReady ? 'صوت تنبيهات طلبات المتجر مفعّل وجاهز' : 'اضغط لتفعيل واختبار صوت تنبيهات طلبات المتجر'}
+              className={`hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+                audioReady
+                  ? 'border-teal-200 bg-teal-50 text-teal-800 dark:border-teal-800/60 dark:bg-teal-950/40 dark:text-teal-300'
+                  : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 hover:bg-amber-50 hover:border-amber-300'
+              }`}
+            >
+              {audioReady ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              <span>{audioReady ? 'الصوت جاهز' : 'تفعيل الصوت'}</span>
+            </button>
+          )}
+
           {/* Pending Sync Queue */}
           {syncQueueItems.length > 0 && (
             <button
@@ -161,19 +198,24 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({ onToggleMobileMenu }
             >
               <Bell className="w-4 h-4" />
               {unreadCount > 0 && (
-                <span className="absolute -top-1 -left-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                <span className="absolute -top-1 -left-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
                   {unreadCount}
                 </span>
               )}
             </button>
 
             {showNotifs && (
-              <div className="fixed inset-x-3 top-16 sm:absolute sm:inset-x-auto sm:left-0 sm:top-auto sm:mt-2 w-auto sm:w-96 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-lg z-50 overflow-hidden">
+              <div
+                role="dialog"
+                aria-label="مركز الإشعارات"
+                className="fixed inset-x-3 top-16 sm:absolute sm:inset-x-auto sm:left-0 sm:top-auto sm:mt-2 w-auto sm:w-96 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-lg z-50 overflow-hidden"
+              >
                 <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
                   <span className="text-sm font-bold text-slate-900 dark:text-slate-100">مركز الإشعارات</span>
                   <div className="flex items-center gap-2">
                     {unreadCount > 0 && (
                       <button
+                        type="button"
                         onClick={markAllNotificationsRead}
                         className="text-xs text-teal-700 dark:text-teal-400 hover:underline flex items-center gap-1"
                       >
@@ -181,7 +223,12 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({ onToggleMobileMenu }
                         تحديد كمقروء
                       </button>
                     )}
-                    <button onClick={() => setShowNotifs(false)} className="text-slate-400 hover:text-slate-600">
+                    <button
+                      type="button"
+                      onClick={() => setShowNotifs(false)}
+                      aria-label="إغلاق مركز الإشعارات"
+                      className="text-slate-400 hover:text-slate-600"
+                    >
                       <X className="w-4 h-4" />
                     </button>
                   </div>
@@ -251,23 +298,26 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({ onToggleMobileMenu }
         </div>
       </header>
 
-      {showIOSGuide && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-sm rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6">
-            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">تثبيت التطبيق على iPhone / iPad</h3>
-            <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              1. اضغط على زر <strong>مشاركة (Share)</strong> في شريط Safari.<br />
-              2. اختر <strong>إضافة إلى الشاشة الرئيسية (Add to Home Screen)</strong>.
-            </p>
-            <button
-              onClick={() => setShowIOSGuide(false)}
-              className="mt-4 w-full rounded-lg bg-teal-700 text-white py-2 text-sm font-semibold hover:bg-teal-800"
-            >
-              إغلاق
-            </button>
-          </div>
-        </div>
-      )}
+      <Modal
+        open={showIOSGuide}
+        onClose={() => setShowIOSGuide(false)}
+        title="تثبيت التطبيق على iPhone / iPad"
+        maxWidthClass="max-w-sm"
+        footer={
+          <button
+            type="button"
+            onClick={() => setShowIOSGuide(false)}
+            className="w-full rounded-lg bg-teal-700 text-white py-2 text-sm font-semibold hover:bg-teal-800"
+          >
+            إغلاق
+          </button>
+        }
+      >
+        <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+          1. اضغط على زر <strong>مشاركة (Share)</strong> في شريط Safari.<br />
+          2. اختر <strong>إضافة إلى الشاشة الرئيسية (Add to Home Screen)</strong>.
+        </p>
+      </Modal>
     </>
   );
 };

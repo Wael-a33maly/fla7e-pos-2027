@@ -227,7 +227,7 @@ export const NotificationsPushView: React.FC = () => {
                     <div className="min-w-0">
                       <div className="font-bold text-slate-900 dark:text-slate-100">{n.title}</div>
                       <div className="text-slate-600 dark:text-slate-400 mt-0.5 leading-relaxed">{n.body}</div>
-                      <div className="text-[10px] text-slate-400 mt-1 tabular-nums flex items-center gap-2">
+                      <div className="text-[11px] text-slate-400 mt-1 tabular-nums flex items-center gap-2">
                         <span>{formatDateTimeEn(n.createdAt)}</span>
                         {n.deepLinkView && n.deepLinkView !== 'notifications' && (
                           <button

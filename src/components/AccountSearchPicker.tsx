@@ -179,7 +179,7 @@ export const AccountSearchPicker: React.FC<AccountSearchPickerProps> = ({
         <div className="flex items-center justify-between gap-2 mb-1">
           {label ? <label className="font-semibold text-slate-700 dark:text-slate-300">{label}</label> : <span />}
           {selectedAccount && !hideBalanceLabel && (
-            <span className="text-[10px] text-slate-500 tabular-nums">
+            <span className="text-[11px] text-slate-500 tabular-nums">
               الرصيد: <strong className="text-slate-700 dark:text-slate-200">{formatMoney(selectedAccount.balance)}</strong>
             </span>
           )}
@@ -210,12 +210,12 @@ export const AccountSearchPicker: React.FC<AccountSearchPickerProps> = ({
                 {selectedAccount.name}
               </span>
               {selectedAccount.isGroup && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
+                <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
                   تجميعي
                 </span>
               )}
               <span
-                className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${TYPE_META[selectedAccount.type].chipClass}`}
+                className={`text-[11px] px-1.5 py-0.5 rounded border shrink-0 ${TYPE_META[selectedAccount.type].chipClass}`}
               >
                 {TYPE_META[selectedAccount.type].label}
               </span>
@@ -241,7 +241,7 @@ export const AccountSearchPicker: React.FC<AccountSearchPickerProps> = ({
         )}
       </div>
 
-      {helperText && <p className="text-[10px] text-slate-400 mt-1">{helperText}</p>}
+      {helperText && <p className="text-[11px] text-slate-400 mt-1">{helperText}</p>}
 
       {/* Dropdown Search & Quick-Add Panel */}
       {open && (
@@ -288,7 +288,7 @@ export const AccountSearchPicker: React.FC<AccountSearchPickerProps> = ({
                       key={key}
                       type="button"
                       onClick={() => setTypeFilter(key)}
-                      className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold border transition-colors ${
                         typeFilter === key
                           ? 'bg-teal-700 text-white border-teal-700'
                           : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -358,17 +358,17 @@ export const AccountSearchPicker: React.FC<AccountSearchPickerProps> = ({
                             {acc.name}
                           </span>
                           {acc.isGroup && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 shrink-0">
+                            <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 shrink-0">
                               تجميعي
                             </span>
                           )}
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-[10px] tabular-nums text-slate-500">
+                          <span className="text-[11px] tabular-nums text-slate-500">
                             {formatMoney(acc.balance)}
                           </span>
                           <span
-                            className={`text-[10px] px-1.5 py-0.5 rounded border ${TYPE_META[acc.type].chipClass}`}
+                            className={`text-[11px] px-1.5 py-0.5 rounded border ${TYPE_META[acc.type].chipClass}`}
                           >
                             {TYPE_META[acc.type].label}
                           </span>
@@ -383,7 +383,7 @@ export const AccountSearchPicker: React.FC<AccountSearchPickerProps> = ({
               {/* Footer Quick-Add CTA */}
               {onCreateAccount && (
                 <div className="p-2 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/80 flex items-center justify-between">
-                  <span className="text-[10px] text-slate-500">
+                  <span className="text-[11px] text-slate-500">
                     {filteredAccounts.length} حساب متاح من الشجرة
                   </span>
                   <button

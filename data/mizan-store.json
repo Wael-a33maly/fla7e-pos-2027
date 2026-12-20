@@ -35,7 +35,9 @@
           "28",
           "29"
         ],
-        "offlineSingleInvoiceNumber": false
+        "offlineSingleInvoiceNumber": false,
+        "defaultPrintFormat": "thermal",
+        "invoiceSystemMode": "thermal_only"
       },
       "createdAt": "2025-02-01T08:00:00.000Z"
     }
@@ -224,7 +226,13 @@
             "br_nakheel_hawalli": 32,
             "br_nakheel_farwaniya": 18
           },
-          "lowStockThreshold": 15
+          "lowStockThreshold": 15,
+          "stockByWarehouse": {
+            "wh_slm_main": 64,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 32,
+            "wh_frw_main": 18
+          }
         },
         {
           "id": "var_olive_ctn",
@@ -239,8 +247,19 @@
             "br_nakheel_hawalli": 6,
             "br_nakheel_farwaniya": 4
           },
-          "lowStockThreshold": 5
+          "lowStockThreshold": 5,
+          "stockByWarehouse": {
+            "wh_slm_main": 14,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 6,
+            "wh_frw_main": 4
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main",
+        "wh_frw_main"
       ]
     },
     {
@@ -265,10 +284,21 @@
           "price": 0.95,
           "stockByBranch": {
             "br_nakheel_salmiya": 28,
-            "br_nakheel_hawalli": 9
+            "br_nakheel_hawalli": 9,
+            "br_nakheel_farwaniya": 0
           },
-          "lowStockThreshold": 12
+          "lowStockThreshold": 12,
+          "stockByWarehouse": {
+            "wh_slm_main": 28,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 9,
+            "wh_frw_main": 0
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main"
       ]
     },
     {
@@ -297,7 +327,13 @@
             "br_nakheel_hawalli": 85,
             "br_nakheel_farwaniya": 50
           },
-          "lowStockThreshold": 25
+          "lowStockThreshold": 25,
+          "stockByWarehouse": {
+            "wh_slm_main": 140,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 85,
+            "wh_frw_main": 50
+          }
         },
         {
           "id": "var_milk_2l",
@@ -312,8 +348,19 @@
             "br_nakheel_hawalli": 42,
             "br_nakheel_farwaniya": 20
           },
-          "lowStockThreshold": 15
+          "lowStockThreshold": 15,
+          "stockByWarehouse": {
+            "wh_slm_main": 75,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 42,
+            "wh_frw_main": 20
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main",
+        "wh_frw_main"
       ]
     },
     {
@@ -342,8 +389,19 @@
             "br_nakheel_hawalli": 19,
             "br_nakheel_farwaniya": 8
           },
-          "lowStockThreshold": 12
+          "lowStockThreshold": 12,
+          "stockByWarehouse": {
+            "wh_slm_main": 52,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 19,
+            "wh_frw_main": 8
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main",
+        "wh_frw_main"
       ]
     },
     {
@@ -368,10 +426,21 @@
           "price": 3.95,
           "stockByBranch": {
             "br_nakheel_salmiya": 38,
-            "br_nakheel_hawalli": 11
+            "br_nakheel_hawalli": 11,
+            "br_nakheel_farwaniya": 0
           },
-          "lowStockThreshold": 12
+          "lowStockThreshold": 12,
+          "stockByWarehouse": {
+            "wh_slm_main": 38,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 11,
+            "wh_frw_main": 0
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main"
       ]
     },
     {
@@ -400,7 +469,13 @@
             "br_nakheel_hawalli": 48,
             "br_nakheel_farwaniya": 31
           },
-          "lowStockThreshold": 20
+          "lowStockThreshold": 20,
+          "stockByWarehouse": {
+            "wh_slm_main": 92,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 48,
+            "wh_frw_main": 31
+          }
         },
         {
           "id": "var_rice_10kg",
@@ -415,8 +490,19 @@
             "br_nakheel_hawalli": 22,
             "br_nakheel_farwaniya": 14
           },
-          "lowStockThreshold": 10
+          "lowStockThreshold": 10,
+          "stockByWarehouse": {
+            "wh_slm_main": 40,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 22,
+            "wh_frw_main": 14
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main",
+        "wh_frw_main"
       ]
     },
     {
@@ -445,8 +531,19 @@
             "br_nakheel_hawalli": 29,
             "br_nakheel_farwaniya": 17
           },
-          "lowStockThreshold": 12
+          "lowStockThreshold": 12,
+          "stockByWarehouse": {
+            "wh_slm_main": 46,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 29,
+            "wh_frw_main": 17
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main",
+        "wh_frw_main"
       ]
     },
     {
@@ -471,10 +568,21 @@
           "price": 1.35,
           "stockByBranch": {
             "br_nakheel_salmiya": 8,
-            "br_nakheel_hawalli": 19
+            "br_nakheel_hawalli": 19,
+            "br_nakheel_farwaniya": 0
           },
-          "lowStockThreshold": 12
+          "lowStockThreshold": 12,
+          "stockByWarehouse": {
+            "wh_slm_main": 8,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 19,
+            "wh_frw_main": 0
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main"
       ]
     },
     {
@@ -505,8 +613,19 @@
             "br_nakheel_hawalli": 25,
             "br_nakheel_farwaniya": 15
           },
-          "lowStockThreshold": 10
+          "lowStockThreshold": 10,
+          "stockByWarehouse": {
+            "wh_slm_main": 42.5,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 25,
+            "wh_frw_main": 15
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main",
+        "wh_frw_main"
       ]
     },
     {
@@ -537,8 +656,19 @@
             "br_nakheel_hawalli": 50,
             "br_nakheel_farwaniya": 30
           },
-          "lowStockThreshold": 15
+          "lowStockThreshold": 15,
+          "stockByWarehouse": {
+            "wh_slm_main": 85,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 50,
+            "wh_frw_main": 30
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main",
+        "wh_frw_main"
       ]
     },
     {
@@ -569,8 +699,19 @@
             "br_nakheel_hawalli": 18,
             "br_nakheel_farwaniya": 12
           },
-          "lowStockThreshold": 8
+          "lowStockThreshold": 8,
+          "stockByWarehouse": {
+            "wh_slm_main": 28,
+            "wh_slm_pos": 0,
+            "wh_hwl_main": 18,
+            "wh_frw_main": 12
+          }
         }
+      ],
+      "warehouseIds": [
+        "wh_slm_main",
+        "wh_hwl_main",
+        "wh_frw_main"
       ]
     }
   ],
@@ -1539,6 +1680,16 @@
   ],
   "auditLogs": [
     {
+      "id": "aud_mxvmxztz_jw4t",
+      "tenantId": "tenant_nakheel",
+      "userId": "system",
+      "userName": "النظام",
+      "action": "backup.export",
+      "entity": "backup",
+      "details": "[tenant_nakheel] تصدير نسخة احتياطية (11 منتج، 3 فاتورة، 0 طلب متجر)",
+      "createdAt": "2026-12-20T09:20:16.295Z"
+    },
+    {
       "id": "aud_1",
       "tenantId": "tenant_nakheel",
       "userId": "usr_nakheel_mgr",
@@ -1558,5 +1709,349 @@
       "deviceLabel": "Chrome · POS-WEB-2KLU26",
       "loginAt": "2026-12-14T11:16:42.766Z"
     }
-  }
+  },
+  "warehouses": [
+    {
+      "id": "wh_slm_main",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "code": "WH-SLM-01",
+      "name": "المخزن الرئيسي - السالمية",
+      "nameEn": "Main Warehouse - Salmiya",
+      "type": "main",
+      "isDefault": true,
+      "address": "شارع سالم المبارك، الدور الأرضي",
+      "keeperName": "سعد المطيري",
+      "phone": "+965 2571 0011",
+      "active": true,
+      "createdAt": "2025-02-01T08:00:00.000Z"
+    },
+    {
+      "id": "wh_slm_pos",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "code": "WH-SLM-02",
+      "name": "صالة العرض والكاشير - السالمية",
+      "nameEn": "Showroom / POS - Salmiya",
+      "type": "pos",
+      "isDefault": false,
+      "address": "صالة البيع الرئيسية - السالمية",
+      "keeperName": "أحمد الشمري",
+      "phone": "+965 2571 0012",
+      "active": true,
+      "createdAt": "2025-02-01T08:00:00.000Z"
+    },
+    {
+      "id": "wh_hwl_main",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_hawalli",
+      "code": "WH-HWL-01",
+      "name": "المخزن الرئيسي - حولي",
+      "nameEn": "Main Warehouse - Hawalli",
+      "type": "main",
+      "isDefault": true,
+      "address": "شارع بيروت، مجمع النور",
+      "keeperName": "مريم العنزي",
+      "phone": "+965 2261 4490",
+      "active": true,
+      "createdAt": "2025-02-01T08:00:00.000Z"
+    },
+    {
+      "id": "wh_frw_main",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_farwaniya",
+      "code": "WH-FRW-01",
+      "name": "المخزن الرئيسي - الفروانية",
+      "nameEn": "Main Warehouse - Farwaniya",
+      "type": "main",
+      "isDefault": true,
+      "address": "شارع حبيب مناور",
+      "keeperName": "سعد المطيري",
+      "phone": "+965 2472 8810",
+      "active": true,
+      "createdAt": "2025-02-01T08:00:00.000Z"
+    }
+  ],
+  "salesReps": [
+    {
+      "id": "rep_1",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "code": "REP-01",
+      "name": "طارق الخالدي",
+      "nameEn": "Tareq Al-Khaldi",
+      "phone": "99112233",
+      "commissionRate": 2.5,
+      "commissionSchemeId": "scheme_standard",
+      "active": true,
+      "createdAt": "2026-12-10T09:16:28.042Z"
+    },
+    {
+      "id": "rep_2",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_hawalli",
+      "code": "REP-02",
+      "name": "خالد المري",
+      "nameEn": "Khaled Al-Marri",
+      "phone": "99445566",
+      "commissionRate": 2,
+      "commissionSchemeId": "scheme_standard",
+      "active": true,
+      "createdAt": "2026-12-12T01:16:28.042Z"
+    },
+    {
+      "id": "rep_3",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_farwaniya",
+      "code": "REP-03",
+      "name": "وليد العنزي",
+      "nameEn": "Waleed Al-Enezi",
+      "phone": "99778899",
+      "commissionRate": 2,
+      "commissionSchemeId": "scheme_collections_focus",
+      "active": true,
+      "createdAt": "2026-12-14T03:16:28.042Z"
+    }
+  ],
+  "storeSettings": {
+    "tenant_nakheel": {
+      "enabled": true,
+      "storeTitle": "",
+      "contactPhone": "+965 2200 1100",
+      "whatsappNumber": "96522001100",
+      "contactEmail": "",
+      "welcomeTitle": "تسوق احتياجاتك بسهولة من أقرب فرع",
+      "welcomeSubtitle": "توصيل سريع لنفس اليوم وعروض كومبو حصرية ومحدثة مباشرة من مخزون الفروع.",
+      "allowGuestCheckout": true,
+      "allowDelivery": true,
+      "allowPickup": true,
+      "minOrderAmount": 0,
+      "freeDeliveryThreshold": 25,
+      "cartDiscountPercent": 0,
+      "cartDiscountMinSubtotal": 50,
+      "soundAlertEnabled": true,
+      "footerNote": "جميع الأسعار شاملة الضريبة المطبّقة وحسب التوفر في الفرع المختار.",
+      "instagramUrl": "",
+      "twitterUrl": "",
+      "socialLinks": {
+        "facebook": {
+          "enabled": false,
+          "url": ""
+        },
+        "tiktok": {
+          "enabled": false,
+          "url": ""
+        },
+        "snapchat": {
+          "enabled": false,
+          "url": ""
+        },
+        "instagram": {
+          "enabled": false,
+          "url": ""
+        }
+      },
+      "paymentMethods": {
+        "cod": true,
+        "cardOnDelivery": true,
+        "knet": true,
+        "bankTransfer": false
+      }
+    }
+  },
+  "storeSlides": [
+    {
+      "id": "slide_tenant_nakheel_1",
+      "tenantId": "tenant_nakheel",
+      "title": "منتجات طازجة تصلك من أقرب فرع",
+      "subtitle": "تصفح تشكيلة الفرع المتاحة لحظة بلحظة مع أسعار محدثة وتوصيل موثوق.",
+      "ctaLabel": "تصفح المنتجات",
+      "ctaTarget": "catalog",
+      "imageUrl": "/store/hero-fresh.jpg",
+      "active": true,
+      "sortOrder": 1
+    },
+    {
+      "id": "slide_tenant_nakheel_2",
+      "tenantId": "tenant_nakheel",
+      "title": "باقات الكومبو والخصومات الحصرية",
+      "subtitle": "وفر أكثر مع مجموعات التوفير المجهزة بعناية لاحتياجاتك اليومية.",
+      "ctaLabel": "شاهد العروض",
+      "ctaTarget": "offers",
+      "imageUrl": "/store/hero-combo.jpg",
+      "active": true,
+      "sortOrder": 2
+    },
+    {
+      "id": "slide_tenant_nakheel_3",
+      "tenantId": "tenant_nakheel",
+      "title": "توصيل سريع ومرن لباب منزلك",
+      "subtitle": "اختر منطقتك واعرف رسوم التوصيل ووقت الوصول قبل تأكيد الطلب.",
+      "ctaLabel": "الأكثر مبيعاً",
+      "ctaTarget": "bestsellers",
+      "imageUrl": "/store/hero-delivery.jpg",
+      "active": true,
+      "sortOrder": 3
+    }
+  ],
+  "storeOffers": [
+    {
+      "id": "off_combo_family",
+      "tenantId": "tenant_nakheel",
+      "type": "combo",
+      "title": "باقة التوفير المميزة",
+      "description": "احصل على زيت زيتون بكر ممتاز عضوي + خبز ساور دو فرنسي طازج معاً بسعر خاص مخفض.",
+      "imageUrl": "/store/combo-card.jpg",
+      "comboItems": [
+        {
+          "productId": "prd_olive_oil",
+          "variantId": "var_olive_750",
+          "productName": "زيت زيتون بكر ممتاز عضوي",
+          "variantName": "زجاجة 750 مل",
+          "qty": 1,
+          "unitPrice": 3.25
+        },
+        {
+          "productId": "prd_artisan_bread",
+          "variantId": "var_bread_600",
+          "productName": "خبز ساور دو فرنسي طازج",
+          "variantName": "رغيف 600 جم",
+          "qty": 1,
+          "unitPrice": 0.95
+        }
+      ],
+      "comboPrice": 3.57,
+      "branchIds": [
+        "all"
+      ],
+      "showInStore": true,
+      "showInPos": true,
+      "active": true,
+      "createdAt": "2026-12-19T09:16:28.042Z"
+    },
+    {
+      "id": "off_disc_featured",
+      "tenantId": "tenant_nakheel",
+      "type": "discount",
+      "title": "خصم خاص 15% على مختارات اليوم",
+      "description": "خصم فوري على زيت زيتون بكر ممتاز عضوي لفترة محدودة داخل المتجر ونقطة البيع.",
+      "imageUrl": "/store/hero-fresh.jpg",
+      "discountType": "percent",
+      "discountValue": 15,
+      "productIds": [
+        "prd_olive_oil"
+      ],
+      "branchIds": [
+        "all"
+      ],
+      "showInStore": true,
+      "showInPos": true,
+      "active": true,
+      "createdAt": "2026-12-19T21:16:28.042Z"
+    }
+  ],
+  "storeCoupons": [
+    {
+      "id": "cpn_welcome10",
+      "tenantId": "tenant_nakheel",
+      "code": "WELCOME10",
+      "title": "خصم ترحيبي 10% على أول طلب",
+      "discountType": "percent",
+      "value": 10,
+      "minOrderAmount": 5,
+      "maxDiscountAmount": 10,
+      "maxUses": 500,
+      "usedCount": 0,
+      "active": true,
+      "createdAt": "2026-12-18T09:16:28.042Z"
+    }
+  ],
+  "storeDeliveryZones": [
+    {
+      "id": "zone_br_nakheel_salmiya_near",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "name": "المنطقة القريبة (داخل المدينة)",
+      "fee": 1,
+      "estimatedMinutes": 35,
+      "minOrderAmount": 0,
+      "active": true
+    },
+    {
+      "id": "zone_br_nakheel_salmiya_outer",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "name": "الضواحي والأحياء المحيطة",
+      "fee": 2,
+      "estimatedMinutes": 60,
+      "minOrderAmount": 5,
+      "active": true
+    },
+    {
+      "id": "zone_br_nakheel_hawalli_near",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_hawalli",
+      "name": "المناطق المجاورة للفرع",
+      "fee": 1,
+      "estimatedMinutes": 35,
+      "minOrderAmount": 0,
+      "active": true
+    },
+    {
+      "id": "zone_br_nakheel_hawalli_outer",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_hawalli",
+      "name": "المناطق الخارجية",
+      "fee": 2,
+      "estimatedMinutes": 60,
+      "minOrderAmount": 5,
+      "active": true
+    },
+    {
+      "id": "zone_br_nakheel_farwaniya_near",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_farwaniya",
+      "name": "المناطق المجاورة للفرع",
+      "fee": 1,
+      "estimatedMinutes": 35,
+      "minOrderAmount": 0,
+      "active": true
+    },
+    {
+      "id": "zone_br_nakheel_farwaniya_outer",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_farwaniya",
+      "name": "المناطق الخارجية",
+      "fee": 2,
+      "estimatedMinutes": 60,
+      "minOrderAmount": 5,
+      "active": true
+    }
+  ],
+  "storeDrivers": [
+    {
+      "id": "drv_1",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "name": "خالد السبيعي",
+      "phone": "99112233",
+      "vehicleInfo": "سيارة توصيل #1",
+      "active": true,
+      "totalDelivered": 14,
+      "createdAt": "2026-12-12T01:16:28.042Z"
+    },
+    {
+      "id": "drv_2",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_hawalli",
+      "name": "يوسف المطيري",
+      "phone": "99445566",
+      "vehicleInfo": "دراجة توصيل سريعة #2",
+      "active": true,
+      "totalDelivered": 9,
+      "createdAt": "2026-12-14T03:16:28.042Z"
+    }
+  ],
+  "storeCustomers": [],
+  "storeOrders": []
 }

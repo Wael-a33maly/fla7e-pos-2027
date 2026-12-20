@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  BadgePercent,
   Barcode,
   Calculator,
+  Camera,
   Check,
   Clock,
   CreditCard,
   FileSpreadsheet,
+  Gift,
   Info,
   LayoutDashboard,
   Lock,
@@ -20,6 +23,7 @@ import {
   RotateCcw,
   Scale,
   Search,
+  ShoppingBag,
   ShoppingCart,
   Tag,
   Trash2,
@@ -45,17 +49,73 @@ import {
   Product,
   ProductVariant,
   Shift,
+  StoreOffer,
+  StorePaymentStatus,
 } from '../types/pos';
 import { formatDateTimeEn, formatTimeEn } from '../utils/formatters';
+import {
+  getComboOriginalTotal,
+  isOfferActiveNow,
+  STORE_ORDER_STATUS_LABELS,
+  STORE_PAYMENT_STATUS_LABELS,
+} from '../utils/storeHelpers';
 import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
 import { InvoicePrintDocument } from './InvoicePrintDocument';
 import { ZReportModal } from './ZReportModal';
+import { printDocument } from '../utils/print';
+import { CameraBarcodeModal } from './CameraBarcodeModal';
+import { evaluateSafeArithmetic, getNextSequentialInvoiceNumber } from '../utils/safeMath';
+import {
+  buildScopedStorageKey,
+  readStorageJson,
+  removeStorageKey,
+  writeStorageJson,
+} from '../utils/storage';
+
+interface PersistedCartDraft {
+  items: Array<{ productId: string; variantId: string; qty: number }>;
+  discountInput: string;
+  discountMode: 'amount' | 'percent';
+}
+
+interface AppliedOfferEntry {
+  id: string;
+  offerId: string;
+  productIds: string[];
+  amount: number;
+}
 
 interface CartLine {
   product: Product;
   variant: ProductVariant;
   qty: number;
 }
+
+const PosTooltip: React.FC<{
+  label: string;
+  shortcut: string;
+  align?: 'center' | 'right' | 'left';
+}> = ({ label, shortcut, align = 'center' }) => {
+  const alignClass =
+    align === 'right'
+      ? 'right-0'
+      : align === 'left'
+      ? 'left-0'
+      : 'left-1/2 -translate-x-1/2';
+  return (
+    <span
+      className={`pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full ${alignClass} mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg inline-flex items-center gap-1.5`}
+    >
+      <span>{label}</span>
+      <kbd
+        dir="ltr"
+        className="px-1.5 py-0.5 rounded bg-white/15 dark:bg-slate-900/15 border border-white/25 dark:border-slate-900/20 font-mono-tabular text-[11px] leading-none font-bold"
+      >
+        {shortcut}
+      </kbd>
+    </span>
+  );
+};
 
 export const PosTerminalView: React.FC = () => {
   const {
@@ -88,7 +148,34 @@ export const PosTerminalView: React.FC = () => {
     addExpenseCategory,
     notifyToast,
     setActiveTab,
+    isSuperAdmin,
+    storeOrders,
+    storeOffers,
+    storeDrivers,
+    acceptAndCompleteOnlineOrder,
   } = usePos();
+
+  const [showOnlineOrdersModal, setShowOnlineOrdersModal] = useState(false);
+  const [onlineOrderPayStatus, setOnlineOrderPayStatus] = useState<Record<string, StorePaymentStatus>>({});
+  const [onlineOrderDriverId, setOnlineOrderDriverId] = useState<Record<string, string>>({});
+
+  const canHandleOnlineOrders = isSuperAdmin || can('pos.online_orders');
+  const pendingBranchOnlineOrders = useMemo(
+    () =>
+      storeOrders.filter(
+        (o) =>
+          o.branchId === currentBranch.id &&
+          !o.linkedInvoiceId &&
+          o.status !== 'cancelled' &&
+          o.status !== 'completed'
+      ),
+    [storeOrders, currentBranch.id]
+  );
+
+  const posActiveOffers = useMemo(
+    () => storeOffers.filter((o) => o.showInPos && isOfferActiveNow(o, currentBranch.id)),
+    [storeOffers, currentBranch.id]
+  );
 
   const barcodeInputRef = useRef<HTMLInputElement | null>(null);
   const [barcodeQuery, setBarcodeQuery] = useState('');
@@ -96,6 +183,21 @@ export const PosTerminalView: React.FC = () => {
   const [cart, setCart] = useState<CartLine[]>([]);
   const [discountMode, setDiscountMode] = useState<'amount' | 'percent'>('amount');
   const [discountInput, setDiscountInput] = useState<string>('');
+  const [isSubmittingSale, setIsSubmittingSale] = useState(false);
+  const [lastCompletedSale, setLastCompletedSale] = useState<{ invoice: Invoice; changeDue: number } | null>(null);
+  const [appliedOfferEntries, setAppliedOfferEntries] = useState<AppliedOfferEntry[]>([]);
+  const [clearedCartSnapshot, setClearedCartSnapshot] = useState<{
+    cart: CartLine[];
+    discountInput: string;
+    discountMode: 'amount' | 'percent';
+    appliedOfferEntries: AppliedOfferEntry[];
+  } | null>(null);
+  const undoClearTimerRef = useRef<number | null>(null);
+  const cartDraftHydratedKeyRef = useRef<string>('');
+  const cartDraftKey = useMemo(
+    () => buildScopedStorageKey('pos_cart_draft', currentTenant.id, `${currentUser.id}_${currentBranch.id}`),
+    [currentBranch.id, currentTenant.id, currentUser.id]
+  );
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>(
     () =>
@@ -162,6 +264,10 @@ export const PosTerminalView: React.FC = () => {
   const [openingCashInput, setOpeningCashInput] = useState('0');
   const [zReportMode, setZReportMode] = useState<'view' | 'close' | null>(null);
   const [showCheckoutModal, setShowCheckoutModal] = useState(false);
+  const [showCameraScanner, setShowCameraScanner] = useState(false);
+  const [lastAddedVariantId, setLastAddedVariantId] = useState<string | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const cartItemRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [showCalculator, setShowCalculator] = useState(false);
   const [calcExpr, setCalcExpr] = useState('');
   const [showRecentInvoices, setShowRecentInvoices] = useState(false);
@@ -218,6 +324,81 @@ export const PosTerminalView: React.FC = () => {
   const branchProducts = useMemo(() => {
     return products.filter((p) => p.active && p.branchIds.includes(currentBranch.id));
   }, [currentBranch.id, products]);
+
+  // Hydrate active POS cart draft from scoped localStorage per tenant/user/branch
+  useEffect(() => {
+    if (cartDraftHydratedKeyRef.current === cartDraftKey) return;
+    if (branchProducts.length === 0) return;
+    cartDraftHydratedKeyRef.current = cartDraftKey;
+    const saved = readStorageJson<PersistedCartDraft | null>(cartDraftKey, null);
+    if (!saved || !Array.isArray(saved.items) || saved.items.length === 0) {
+      setCart([]);
+      setDiscountInput('');
+      setDiscountMode('amount');
+      setAppliedOfferEntries([]);
+      return;
+    }
+    const hydrated: CartLine[] = [];
+    for (const item of saved.items) {
+      const prod = branchProducts.find((p) => p.id === item.productId);
+      const variant = prod?.variants.find((v) => v.id === item.variantId);
+      if (prod && variant && Number(item.qty) > 0) {
+        hydrated.push({ product: prod, variant, qty: Number(item.qty) });
+      }
+    }
+    setCart(hydrated);
+    setDiscountMode(saved.discountMode === 'percent' ? 'percent' : 'amount');
+    setDiscountInput(typeof saved.discountInput === 'string' ? saved.discountInput : '');
+    setAppliedOfferEntries([]);
+  }, [branchProducts, cartDraftKey]);
+
+  // Auto-save active cart draft whenever cart or discount changes
+  useEffect(() => {
+    if (cartDraftHydratedKeyRef.current !== cartDraftKey) return;
+    if (cart.length === 0) {
+      removeStorageKey(cartDraftKey);
+      return;
+    }
+    writeStorageJson<PersistedCartDraft>(cartDraftKey, {
+      items: cart.map((l) => ({ productId: l.product.id, variantId: l.variant.id, qty: l.qty })),
+      discountInput,
+      discountMode,
+    });
+  }, [cart, cartDraftKey, discountInput, discountMode]);
+
+  // Automatically remove stuck offer/combo discounts when linked items leave the cart
+  useEffect(() => {
+    if (appliedOfferEntries.length === 0) return;
+    if (cart.length === 0) {
+      setAppliedOfferEntries([]);
+      setDiscountInput('');
+      setDiscountMode('amount');
+      return;
+    }
+    const cartProductIds = new Set(cart.map((l) => l.product.id));
+    const removed = appliedOfferEntries.filter(
+      (entry) => !entry.productIds.some((pid) => cartProductIds.has(pid))
+    );
+    if (removed.length === 0) return;
+    const removedAmount = removed.reduce((sum, e) => sum + e.amount, 0);
+    setAppliedOfferEntries((prev) =>
+      prev.filter((entry) => entry.productIds.some((pid) => cartProductIds.has(pid)))
+    );
+    setDiscountInput((prev) => {
+      const currentVal = parseFloat(prev) || 0;
+      const nextVal = Math.max(0, Number((currentVal - removedAmount).toFixed(currentTenant.settings.decimals)));
+      return nextVal > 0 ? String(nextVal) : '';
+    });
+  }, [appliedOfferEntries, cart, currentTenant.settings.decimals]);
+
+  // Cleanup undo timer on unmount
+  useEffect(() => {
+    return () => {
+      if (undoClearTimerRef.current !== null) {
+        window.clearTimeout(undoClearTimerRef.current);
+      }
+    };
+  }, []);
 
   // Parent & active subcategory tabs logic
   const parentCategories = useMemo(() => categories.filter((c) => !c.parentId), [categories]);
@@ -276,6 +457,7 @@ export const PosTerminalView: React.FC = () => {
 
     if (!normalized) {
       setDiscountInput('');
+      setAppliedOfferEntries([]);
       return;
     }
 
@@ -481,7 +663,33 @@ export const PosTerminalView: React.FC = () => {
       }
       return [...prev, { product, variant, qty: qtyToAdd }];
     });
+
+    // Trigger soft flash highlight & smooth auto-scroll inside the cart panel
+    setLastAddedVariantId(variant.id);
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+    }
+    flashTimerRef.current = window.setTimeout(() => {
+      setLastAddedVariantId((cur) => (cur === variant.id ? null : cur));
+      flashTimerRef.current = null;
+    }, 1800);
   };
+
+  useEffect(() => {
+    if (!lastAddedVariantId) return;
+    const el = cartItemRefs.current[lastAddedVariantId];
+    if (el) {
+      el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, [lastAddedVariantId, cart.length]);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, []);
 
   const parseScaleBarcode = (code: string): { product: Product; variant: ProductVariant; weightKg: number } | null => {
     if (!/^\d{13}$/.test(code)) return null;
@@ -507,17 +715,16 @@ export const PosTerminalView: React.FC = () => {
     return null;
   };
 
-  const handleBarcodeSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const code = barcodeQuery.trim();
-    if (!code) return;
+  const lookupAndAddBarcode = (rawCode: string): boolean => {
+    const code = rawCode.trim();
+    if (!code) return false;
 
     // 1. Check EAN-13 Scale Barcode (PP IIIII WWWWW C)
     const scaleMatch = parseScaleBarcode(code);
     if (scaleMatch) {
       if (!canScale) {
         notifyToast('error', 'ليس لديك صلاحية استخدام باركود الميزان الإلكتروني.');
-        return;
+        return false;
       }
       addToCart(scaleMatch.product, scaleMatch.variant, scaleMatch.weightKg);
       updateScaleWeight(scaleMatch.weightKg);
@@ -525,8 +732,7 @@ export const PosTerminalView: React.FC = () => {
         'success',
         `تمت قراءة الميزان: ${scaleMatch.product.name} (${scaleMatch.weightKg.toFixed(3)} كجم)`
       );
-      setBarcodeQuery('');
-      return;
+      return true;
     }
 
     // 2. Standard Barcode / SKU / PLU Lookup
@@ -539,11 +745,20 @@ export const PosTerminalView: React.FC = () => {
       );
       if (v) {
         addToCart(p, v);
-        setBarcodeQuery('');
-        return;
+        notifyToast('success', `تمت إضافة: ${p.name}`);
+        return true;
       }
     }
     notifyToast('warning', `لم يتم العثور على باركود "${code}" في هذا الفرع.`);
+    return false;
+  };
+
+  const handleBarcodeSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const matched = lookupAndAddBarcode(barcodeQuery);
+    if (matched) {
+      setBarcodeQuery('');
+    }
   };
 
   const effectiveCategory: InvoiceCategory = isMultiInvoiceMode ? invoiceCategory : 'cash';
@@ -573,6 +788,7 @@ export const PosTerminalView: React.FC = () => {
   };
 
   const handleCheckout = async () => {
+    if (isSubmittingSale) return;
     if (!activeShift) {
       notifyToast('error', 'لا يمكن البيع قبل فتح وردية.');
       return;
@@ -634,53 +850,66 @@ export const PosTerminalView: React.FC = () => {
     const effectiveRepId = selectedSalesRepId || cust?.salesRepId || '';
     const repObj = effectiveRepId ? salesReps.find((r) => r.id === effectiveRepId) : undefined;
     const branchPrefix = currentBranch.code.split('-')[0];
-    const seqNum = Math.floor(1000 + Math.random() * 9000);
     const isDualOffline = !isOnline && !currentTenant.settings.offlineSingleInvoiceNumber;
-    const invNum = `${isDualOffline ? 'OFF' : 'INV'}-${branchPrefix}-${seqNum}`;
+    const existingBranchNums = invoices
+      .filter((i) => i.branchId === currentBranch.id)
+      .flatMap((i) => [i.invoiceNumber, i.offlineInvoiceNumber || ''])
+      .filter(Boolean);
+    const invNum = getNextSequentialInvoiceNumber(branchPrefix, existingBranchNums, isDualOffline);
+    const savedChangeDue = changeDue;
 
-    const created = await completeInvoice({
-      branchId: currentBranch.id,
-      warehouseId: activeWarehouse?.id,
-      warehouseName: activeWarehouse?.name,
-      shiftId: activeShift.id,
-      userId: currentUser.id,
-      userName: currentUser.name,
-      customerId: cust?.id || null,
-      customerName: cust?.name || null,
-      salesRepId: repObj?.id || (effectiveRepId || undefined),
-      salesRepName: repObj?.name || cust?.salesRepName || undefined,
-      invoiceNumber: invNum,
-      ...(isDualOffline ? { offlineInvoiceNumber: invNum } : {}),
-      type: 'sale',
-      invoiceCategory: effectiveCategory,
-      printFormat: effectivePrintFormat,
-      collectionStatus: effectiveCategory === 'cash' ? 'collected' : 'pending',
-      collectedAmount: effectiveCategory === 'cash' ? netTotal : 0,
-      collectedAt: effectiveCategory === 'cash' ? new Date().toISOString() : undefined,
-      dueDate: effectiveCategory === 'credit' && creditDueDate ? creditDueDate : undefined,
-      invoiceNotes: invoiceNotes.trim() || undefined,
-      invoiceNotesEn: invoiceNotesEn.trim() || undefined,
-      status: 'completed',
-      subtotal,
-      discount: effectiveDiscount,
-      tax,
-      netTotal,
-      items,
-      payments,
-    });
+    setIsSubmittingSale(true);
+    try {
+      const created = await completeInvoice({
+        branchId: currentBranch.id,
+        warehouseId: activeWarehouse?.id,
+        warehouseName: activeWarehouse?.name,
+        shiftId: activeShift.id,
+        userId: currentUser.id,
+        userName: currentUser.name,
+        customerId: cust?.id || null,
+        customerName: cust?.name || null,
+        salesRepId: repObj?.id || (effectiveRepId || undefined),
+        salesRepName: repObj?.name || cust?.salesRepName || undefined,
+        invoiceNumber: invNum,
+        ...(isDualOffline ? { offlineInvoiceNumber: invNum } : {}),
+        type: 'sale',
+        invoiceCategory: effectiveCategory,
+        printFormat: effectivePrintFormat,
+        collectionStatus: effectiveCategory === 'cash' ? 'collected' : 'pending',
+        collectedAmount: effectiveCategory === 'cash' ? netTotal : 0,
+        collectedAt: effectiveCategory === 'cash' ? new Date().toISOString() : undefined,
+        dueDate: effectiveCategory === 'credit' && creditDueDate ? creditDueDate : undefined,
+        invoiceNotes: invoiceNotes.trim() || undefined,
+        invoiceNotesEn: invoiceNotesEn.trim() || undefined,
+        status: 'completed',
+        subtotal,
+        discount: effectiveDiscount,
+        tax,
+        netTotal,
+        items,
+        payments,
+      });
 
-    if (created) {
-      setShowCheckoutModal(false);
-      setReceiptInvoice(created);
-      setCart([]);
-      setDiscountInput('');
-      setDiscountMode('amount');
-      setSelectedCustomerId('');
-      setSelectedSalesRepId('');
-      setInvoiceCategory('cash');
-      setCreditDueDate('');
-      setInvoiceNotes('');
-      setInvoiceNotesEn('');
+      if (created) {
+        setShowCheckoutModal(false);
+        setReceiptInvoice(created);
+        setLastCompletedSale({ invoice: created, changeDue: savedChangeDue });
+        setCart([]);
+        setAppliedOfferEntries([]);
+        setClearedCartSnapshot(null);
+        setDiscountInput('');
+        setDiscountMode('amount');
+        setSelectedCustomerId('');
+        setSelectedSalesRepId('');
+        setInvoiceCategory('cash');
+        setCreditDueDate('');
+        setInvoiceNotes('');
+        setInvoiceNotesEn('');
+        removeStorageKey(cartDraftKey);
+      }
+    } finally {
+      setIsSubmittingSale(false);
     }
   };
 
@@ -716,9 +945,267 @@ export const PosTerminalView: React.FC = () => {
       payments: [],
     });
     setCart([]);
+    setAppliedOfferEntries([]);
     setDiscountInput('');
     setDiscountMode('amount');
+    removeStorageKey(cartDraftKey);
   };
+
+  const handleClearCartWithUndo = () => {
+    if (cart.length === 0) return;
+    setClearedCartSnapshot({
+      cart,
+      discountInput,
+      discountMode,
+      appliedOfferEntries,
+    });
+    setCart([]);
+    setAppliedOfferEntries([]);
+    setDiscountInput('');
+    setDiscountMode('amount');
+    removeStorageKey(cartDraftKey);
+    if (undoClearTimerRef.current !== null) {
+      window.clearTimeout(undoClearTimerRef.current);
+    }
+    undoClearTimerRef.current = window.setTimeout(() => {
+      setClearedCartSnapshot(null);
+      undoClearTimerRef.current = null;
+    }, 6000);
+  };
+
+  const handleUndoClearCart = () => {
+    if (!clearedCartSnapshot) return;
+    if (undoClearTimerRef.current !== null) {
+      window.clearTimeout(undoClearTimerRef.current);
+      undoClearTimerRef.current = null;
+    }
+    setCart(clearedCartSnapshot.cart);
+    setDiscountMode(clearedCartSnapshot.discountMode);
+    setDiscountInput(clearedCartSnapshot.discountInput);
+    setAppliedOfferEntries(clearedCartSnapshot.appliedOfferEntries);
+    setClearedCartSnapshot(null);
+  };
+
+  const heldInvoices = invoices.filter(
+    (i) => i.branchId === currentBranch.id && i.status === 'held' && canAccessRecord(i)
+  );
+  const recentBranchInvoices = invoices
+    .filter((i) => i.branchId === currentBranch.id && i.status === 'completed' && canAccessRecord(i))
+    .slice(0, 12);
+  const latestReprintableInvoice = lastCompletedSale?.invoice || recentBranchInvoices[0] || null;
+  const latestChangeDue =
+    lastCompletedSale && latestReprintableInvoice?.id === lastCompletedSale.invoice.id
+      ? lastCompletedSale.changeDue
+      : 0;
+
+  const handleReprintLastInvoice = () => {
+    if (!latestReprintableInvoice) {
+      notifyToast('warning', 'لا توجد فاتورة مكتملة لإعادة طباعتها في هذا الفرع.');
+      return;
+    }
+    setReceiptInvoice(latestReprintableInvoice);
+  };
+
+  // Global cashier keyboard shortcuts matching every POS icon button (uses e.code so Alt shortcuts work on Arabic & English layouts)
+  const shortcutsRef = useRef({
+    hasActiveModal: false,
+    hasActiveShift: false,
+    canHold: false,
+    canExpenses: false,
+    canCloseShift: false,
+    canReturn: false,
+    canOnlineOrders: false,
+    canScale: false,
+    cartLength: 0,
+    openCheckoutModal,
+    handleHoldCurrentCart,
+    handleClearCartWithUndo,
+    handleReprintLastInvoice,
+    toggleFullscreen: () => {},
+    goDashboard: () => {},
+    closeActiveModal: () => {},
+  });
+  shortcutsRef.current = {
+    hasActiveModal: Boolean(
+      showCheckoutModal ||
+        showCameraScanner ||
+        showCalculator ||
+        showRecentInvoices ||
+        showHeldInvoices ||
+        showReturnModal ||
+        showAddCustomer ||
+        showCustomerDisplay ||
+        showExpenseModal ||
+        showOnlineOrdersModal ||
+        receiptInvoice ||
+        confirmDeleteExpId ||
+        showQuickExpCat ||
+        zReportMode ||
+        inspectingShift
+    ),
+    hasActiveShift: Boolean(activeShift),
+    canHold: can('pos.hold'),
+    canExpenses: can('expenses.manage'),
+    canCloseShift: can('shift.close'),
+    canReturn: can('pos.return'),
+    canOnlineOrders: canHandleOnlineOrders,
+    canScale,
+    cartLength: cart.length,
+    openCheckoutModal,
+    handleHoldCurrentCart,
+    handleClearCartWithUndo,
+    handleReprintLastInvoice,
+    toggleFullscreen: () => {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(() => {});
+        setIsFullscreen(true);
+      } else {
+        document.exitFullscreen().catch(() => {});
+        setIsFullscreen(false);
+      }
+    },
+    goDashboard: () => setActiveTab('dashboard'),
+    closeActiveModal: () => {
+      if (showQuickExpCat) return setShowQuickExpCat(false);
+      if (confirmDeleteExpId) return setConfirmDeleteExpId(null);
+      if (showCheckoutModal) return setShowCheckoutModal(false);
+      if (showCameraScanner) return setShowCameraScanner(false);
+      if (showCalculator) return setShowCalculator(false);
+      if (showRecentInvoices) return setShowRecentInvoices(false);
+      if (showHeldInvoices) return setShowHeldInvoices(false);
+      if (showReturnModal) return setShowReturnModal(false);
+      if (showAddCustomer) return setShowAddCustomer(false);
+      if (showCustomerDisplay) return setShowCustomerDisplay(false);
+      if (showExpenseModal) return setShowExpenseModal(false);
+      if (showOnlineOrdersModal) return setShowOnlineOrdersModal(false);
+      if (receiptInvoice) return setReceiptInvoice(null);
+      if (zReportMode) return setZReportMode(null);
+      if (inspectingShift) return setInspectingShift(null);
+    },
+  };
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      const s = shortcutsRef.current;
+      if (e.key === 'Escape' && s.hasActiveModal) {
+        e.preventDefault();
+        s.closeActiveModal();
+        return;
+      }
+
+      if (!s.hasActiveShift) return;
+
+      // Single Function Keys
+      if (e.key === 'F2') {
+        e.preventDefault();
+        barcodeInputRef.current?.focus();
+        barcodeInputRef.current?.select();
+        return;
+      }
+      if (e.key === 'F4' && !s.hasActiveModal && s.cartLength > 0) {
+        e.preventDefault();
+        s.openCheckoutModal();
+        return;
+      }
+      if (e.key === 'F6' && !s.hasActiveModal) {
+        e.preventDefault();
+        setShowRecentInvoices((prev) => !prev);
+        return;
+      }
+      if (e.key === 'F7' && s.canReturn && !s.hasActiveModal) {
+        e.preventDefault();
+        setShowReturnModal((prev) => !prev);
+        return;
+      }
+      if (e.key === 'F8' && !s.hasActiveModal && s.canHold && s.cartLength > 0) {
+        e.preventDefault();
+        s.handleHoldCurrentCart();
+        return;
+      }
+      if (e.key === 'F9' && s.canHold && !s.hasActiveModal) {
+        e.preventDefault();
+        setShowHeldInvoices((prev) => !prev);
+        return;
+      }
+      if (e.key === 'F10' && s.canScale && !s.hasActiveModal) {
+        e.preventDefault();
+        setShowScalePanel((prev) => !prev);
+        return;
+      }
+
+      // Alt + Key combos (using e.code to remain layout-independent across Arabic/English)
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      if (s.hasActiveModal && e.code !== 'KeyF') return;
+
+      switch (e.code) {
+        case 'KeyD':
+          e.preventDefault();
+          s.goDashboard();
+          break;
+        case 'KeyZ':
+          e.preventDefault();
+          setZReportMode('view');
+          break;
+        case 'KeyE':
+          if (s.canExpenses) {
+            e.preventDefault();
+            setShowExpenseModal(true);
+          }
+          break;
+        case 'KeyL':
+          if (s.canCloseShift) {
+            e.preventDefault();
+            setZReportMode('close');
+          }
+          break;
+        case 'KeyO':
+          if (s.canOnlineOrders) {
+            e.preventDefault();
+            setShowOnlineOrdersModal(true);
+          }
+          break;
+        case 'KeyC':
+          e.preventDefault();
+          setShowCalculator(true);
+          break;
+        case 'KeyS':
+          e.preventDefault();
+          setShowCustomerDisplay(true);
+          break;
+        case 'KeyF':
+          e.preventDefault();
+          s.toggleFullscreen();
+          break;
+        case 'KeyN':
+          e.preventDefault();
+          setShowAddCustomer(true);
+          break;
+        case 'KeyB':
+          e.preventDefault();
+          setShowCameraScanner((prev) => !prev);
+          break;
+        case 'KeyP':
+          e.preventDefault();
+          s.handleReprintLastInvoice();
+          break;
+        case 'Delete':
+          if (s.cartLength > 0) {
+            e.preventDefault();
+            s.handleClearCartWithUndo();
+          }
+          break;
+      }
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
 
   const handleResumeHeld = (invId: string) => {
     const held = resumeHeldInvoice(invId);
@@ -818,13 +1305,6 @@ export const PosTerminalView: React.FC = () => {
     }
   };
 
-  const heldInvoices = invoices.filter(
-    (i) => i.branchId === currentBranch.id && i.status === 'held' && canAccessRecord(i)
-  );
-  const recentBranchInvoices = invoices
-    .filter((i) => i.branchId === currentBranch.id && i.status === 'completed' && canAccessRecord(i))
-    .slice(0, 12);
-
   // Strict Business Rule: Cannot sell without an open shift! (Sidebar is hidden here too)
   if (!activeShift) {
     return (
@@ -870,7 +1350,7 @@ export const PosTerminalView: React.FC = () => {
                       <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                         <Users className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 shrink-0" />
                         <span className="truncate">{other.userName}</span>
-                        <span className="text-[10px] font-normal text-slate-500 tabular-nums">
+                        <span className="text-[11px] font-normal text-slate-500 tabular-nums">
                           (فتحت {formatTimeEn(other.openedAt)})
                         </span>
                       </div>
@@ -963,14 +1443,12 @@ export const PosTerminalView: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveTab('dashboard')}
-            title="لوحة التحكم"
+            title="لوحة التحكم (Alt+D)"
             aria-label="لوحة التحكم"
             className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg bg-slate-900 dark:bg-slate-800 text-white hover:bg-slate-800 dark:hover:bg-slate-700 transition-colors"
           >
             <LayoutDashboard className="w-4 h-4" />
-            <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full right-0 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-              لوحة التحكم
-            </span>
+            <PosTooltip label="لوحة التحكم" shortcut="Alt+D" align="right" />
           </button>
 
           <span className="h-5 w-px bg-slate-200 dark:bg-slate-700 mx-1 hidden sm:inline-block" />
@@ -978,33 +1456,32 @@ export const PosTerminalView: React.FC = () => {
           <button
             type="button"
             onClick={() => setZReportMode('view')}
-            title="تفاصيل الوردية (Z-Report)"
+            title="تفاصيل الوردية (Z-Report) (Alt+Z)"
             aria-label="تفاصيل الوردية (Z-Report)"
             className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
           >
             <FileSpreadsheet className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-            <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-              تفاصيل الوردية (Z-Report)
-            </span>
+            <PosTooltip label="تفاصيل الوردية (Z-Report)" shortcut="Alt+Z" />
           </button>
 
           {can('expenses.manage') && (
             <button
               type="button"
               onClick={() => setShowExpenseModal(true)}
-              title={`مصروف وردية${activeShiftExpenses.length > 0 ? ` (${activeShiftExpenses.length})` : ''}`}
+              title={`مصروف وردية${activeShiftExpenses.length > 0 ? ` (${activeShiftExpenses.length})` : ''} (Alt+E)`}
               aria-label={`مصروف وردية${activeShiftExpenses.length > 0 ? ` (${activeShiftExpenses.length})` : ''}`}
               className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 transition-colors tabular-nums"
             >
               <Wallet className="w-4 h-4" />
               {activeShiftExpenses.length > 0 && (
-                <span className="absolute -top-1.5 -left-1.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[10px] font-bold flex items-center justify-center leading-none">
+                <span className="absolute -top-1.5 -left-1.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[11px] font-bold flex items-center justify-center leading-none">
                   {activeShiftExpenses.length}
                 </span>
               )}
-              <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-                مصروف وردية{activeShiftExpenses.length > 0 ? ` (${activeShiftExpenses.length})` : ''}
-              </span>
+              <PosTooltip
+                label={`مصروف وردية${activeShiftExpenses.length > 0 ? ` (${activeShiftExpenses.length})` : ''}`}
+                shortcut="Alt+E"
+              />
             </button>
           )}
 
@@ -1012,42 +1489,59 @@ export const PosTerminalView: React.FC = () => {
             <button
               type="button"
               onClick={() => setZReportMode('close')}
-              title="إغلاق الوردية"
+              title="إغلاق الوردية (Alt+L)"
               aria-label="إغلاق الوردية"
               className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
             >
               <Lock className="w-4 h-4" />
-              <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-                إغلاق الوردية
-              </span>
+              <PosTooltip label="إغلاق الوردية" shortcut="Alt+L" />
             </button>
           )}
 
           <button
             type="button"
             onClick={() => setShowRecentInvoices(true)}
-            title="آخر الفواتير"
+            title="آخر الفواتير (F6)"
             aria-label="آخر الفواتير"
             className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
           >
             <Receipt className="w-4 h-4" />
-            <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-              آخر الفواتير
-            </span>
+            <PosTooltip label="آخر الفواتير" shortcut="F6" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleReprintLastInvoice}
+            disabled={!latestReprintableInvoice}
+            title={
+              latestReprintableInvoice
+                ? `إعادة طباعة آخر فاتورة: ${latestReprintableInvoice.invoiceNumber} — ${formatMoney(latestReprintableInvoice.netTotal)}${latestChangeDue > 0 ? ` · الباقي: ${formatMoney(latestChangeDue)}` : ''} (Alt+P)`
+                : 'إعادة طباعة آخر فاتورة (Alt+P)'
+            }
+            aria-label="إعادة طباعة آخر فاتورة"
+            className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+          >
+            <Printer className="w-4 h-4" />
+            <PosTooltip
+              label={
+                latestReprintableInvoice
+                  ? `إعادة طباعة ${latestReprintableInvoice.invoiceNumber} (${formatMoney(latestReprintableInvoice.netTotal)})${latestChangeDue > 0 ? ` · باقي ${formatMoney(latestChangeDue)}` : ''}`
+                  : 'إعادة طباعة آخر فاتورة'
+              }
+              shortcut="Alt+P"
+            />
           </button>
 
           {can('pos.return') && (
             <button
               type="button"
               onClick={() => setShowReturnModal(true)}
-              title="مرتجعات"
+              title="مرتجعات (F7)"
               aria-label="مرتجعات"
               className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
             >
               <RotateCcw className="w-4 h-4" />
-              <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-                مرتجعات
-              </span>
+              <PosTooltip label="مرتجعات" shortcut="F7" />
             </button>
           )}
 
@@ -1055,19 +1549,35 @@ export const PosTerminalView: React.FC = () => {
             <button
               type="button"
               onClick={() => setShowHeldInvoices(true)}
-              title={`المعلّقة (${heldInvoices.length})`}
+              title={`المعلّقة (${heldInvoices.length}) (F9)`}
               aria-label={`المعلّقة (${heldInvoices.length})`}
               className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors tabular-nums"
             >
               <PauseCircle className="w-4 h-4" />
               {heldInvoices.length > 0 && (
-                <span className="absolute -top-1.5 -left-1.5 min-w-[16px] h-4 px-1 rounded-full bg-teal-700 text-white text-[10px] font-bold flex items-center justify-center leading-none">
+                <span className="absolute -top-1.5 -left-1.5 min-w-[16px] h-4 px-1 rounded-full bg-teal-700 text-white text-[11px] font-bold flex items-center justify-center leading-none">
                   {heldInvoices.length}
                 </span>
               )}
-              <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-                المعلّقة ({heldInvoices.length})
-              </span>
+              <PosTooltip label={`المعلّقة (${heldInvoices.length})`} shortcut="F9" />
+            </button>
+          )}
+
+          {canHandleOnlineOrders && (
+            <button
+              type="button"
+              onClick={() => setShowOnlineOrdersModal(true)}
+              title={`طلبات الأونلاين (${pendingBranchOnlineOrders.length}) (Alt+O)`}
+              aria-label={`طلبات الأونلاين (${pendingBranchOnlineOrders.length})`}
+              className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-teal-50 dark:hover:bg-teal-950/40 hover:border-teal-500 transition-colors tabular-nums"
+            >
+              <ShoppingBag className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+              {pendingBranchOnlineOrders.length > 0 && (
+                <span className="absolute -top-1.5 -left-1.5 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[11px] font-bold flex items-center justify-center leading-none">
+                  {pendingBranchOnlineOrders.length}
+                </span>
+              )}
+              <PosTooltip label={`طلبات أونلاين (${pendingBranchOnlineOrders.length})`} shortcut="Alt+O" />
             </button>
           )}
 
@@ -1075,7 +1585,7 @@ export const PosTerminalView: React.FC = () => {
             <button
               type="button"
               onClick={() => setShowScalePanel((v) => !v)}
-              title={`الميزان${scaleWeight > 0 ? ` (${scaleWeight.toFixed(3)} كجم)` : ''}`}
+              title={`الميزان${scaleWeight > 0 ? ` (${scaleWeight.toFixed(3)} كجم)` : ''} (F10)`}
               aria-label={`الميزان${scaleWeight > 0 ? ` (${scaleWeight.toFixed(3)} كجم)` : ''}`}
               className={`relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border transition-colors tabular-nums ${
                 showScalePanel || scaleWeight > 0
@@ -1087,36 +1597,33 @@ export const PosTerminalView: React.FC = () => {
               {scaleWeight > 0 && (
                 <span className="absolute -top-1 -left-1 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-slate-900" />
               )}
-              <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-                الميزان{scaleWeight > 0 ? ` (${scaleWeight.toFixed(3)} كجم)` : ''}
-              </span>
+              <PosTooltip
+                label={`الميزان${scaleWeight > 0 ? ` (${scaleWeight.toFixed(3)} كجم)` : ''}`}
+                shortcut="F10"
+              />
             </button>
           )}
 
           <button
             type="button"
             onClick={() => setShowCalculator(true)}
-            title="حاسبة"
+            title="حاسبة (Alt+C)"
             aria-label="حاسبة"
             className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
           >
             <Calculator className="w-4 h-4" />
-            <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-              حاسبة
-            </span>
+            <PosTooltip label="حاسبة" shortcut="Alt+C" />
           </button>
 
           <button
             type="button"
             onClick={() => setShowCustomerDisplay(true)}
-            title="شاشة العميل"
+            title="شاشة العميل (Alt+S)"
             aria-label="شاشة العميل"
             className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
           >
             <Monitor className="w-4 h-4" />
-            <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full left-1/2 -translate-x-1/2 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-              شاشة العميل
-            </span>
+            <PosTooltip label="شاشة العميل" shortcut="Alt+S" />
           </button>
         </div>
 
@@ -1136,14 +1643,12 @@ export const PosTerminalView: React.FC = () => {
           <button
             type="button"
             onClick={toggleFullscreen}
-            title={isFullscreen ? 'إنهاء الملء' : 'ملء الشاشة'}
+            title={`${isFullscreen ? 'إنهاء الملء' : 'ملء الشاشة'} (Alt+F)`}
             aria-label={isFullscreen ? 'إنهاء الملء' : 'ملء الشاشة'}
             className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
           >
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-            <span className="pointer-events-none opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 group-focus-visible:opacity-100 group-focus-visible:translate-y-0 transition-all duration-150 absolute top-full left-0 mt-1.5 z-50 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold whitespace-nowrap shadow-lg">
-              {isFullscreen ? 'إنهاء الملء' : 'ملء الشاشة'}
-            </span>
+            <PosTooltip label={isFullscreen ? 'إنهاء الملء' : 'ملء الشاشة'} shortcut="Alt+F" align="left" />
           </button>
         </div>
       </div>
@@ -1160,7 +1665,7 @@ export const PosTerminalView: React.FC = () => {
                 <div className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                   <span>شاشة الميزان الإلكتروني</span>
                   {scaleSerialConnected && (
-                    <span className="text-[10px] text-emerald-700 dark:text-emerald-400 font-bold">● متصل</span>
+                    <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-bold">● متصل</span>
                   )}
                 </div>
                 <div className="text-[11px] text-slate-500">
@@ -1242,7 +1747,7 @@ export const PosTerminalView: React.FC = () => {
                 type="text"
                 value={barcodeQuery}
                 onChange={(e) => setBarcodeQuery(e.target.value)}
-                placeholder="امسح الباركود أو باركود الميزان (20...) أو ابحث بالاسم / SKU / PLU..."
+                placeholder="امسح الباركود أو باركود الميزان (20...) أو ابحث بالاسم / SKU / PLU... (F2)"
                 className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 pr-10 pl-24 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600 shadow-xs"
               />
               {barcodeQuery && (
@@ -1262,6 +1767,17 @@ export const PosTerminalView: React.FC = () => {
                 <span>مسح</span>
               </button>
             </form>
+            <button
+              type="button"
+              onClick={() => setShowCameraScanner(true)}
+              title="مسح باركود بالكاميرا (Alt+B)"
+              aria-label="مسح باركود بالكاميرا"
+              className="relative group inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold shadow-xs shrink-0 transition-colors"
+            >
+              <Camera className="w-4 h-4" />
+              <span className="sm:hidden md:inline">كاميرا</span>
+              <PosTooltip label="مسح باركود بالكاميرا" shortcut="Alt+B" />
+            </button>
             {branchWarehouses.length > 0 && (
               <select
                 value={activeWarehouse?.id || ''}
@@ -1290,6 +1806,17 @@ export const PosTerminalView: React.FC = () => {
                 }`}
               >
                 جميع المنتجات ({branchProducts.length})
+              </button>
+              <button
+                onClick={() => setSelectedCategoryId('__offers__')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap transition-colors inline-flex items-center gap-1.5 ${
+                  selectedCategoryId === '__offers__'
+                    ? 'bg-rose-600 text-white shadow-xs'
+                    : 'text-rose-700 dark:text-rose-400 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60'
+                }`}
+              >
+                <BadgePercent className="w-3.5 h-3.5" />
+                <span>العروض والخصومات ({posActiveOffers.length})</span>
               </button>
               {parentCategories.map((parent) => {
                 const isParentActive = activeParentId === parent.id;
@@ -1338,8 +1865,129 @@ export const PosTerminalView: React.FC = () => {
             )}
           </div>
 
-          {/* Product Cards Grid */}
-          {filteredProducts.length === 0 ? (
+          {/* Product Cards Grid OR Offers & Combos Cards */}
+          {selectedCategoryId === '__offers__' ? (
+            posActiveOffers.length === 0 ? (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center text-xs text-slate-500">
+                لا توجد عروض أو باقات كومبو نشطة لهذا الفرع حالياً. يمكنك إنشاؤها من تبويب المتجر الإلكتروني ← العروض والكومبو.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+                {posActiveOffers.map((offer: StoreOffer) => {
+                  const isCombo = offer.type === 'combo';
+                  const origTotal = isCombo ? getComboOriginalTotal(offer) : 0;
+                  const comboSavings = isCombo ? Math.max(0, origTotal - Number(offer.comboPrice || 0)) : 0;
+                  const handleApplyOffer = () => {
+                    if (isCombo && offer.comboItems?.length) {
+                      let added = 0;
+                      const addedProdIds: string[] = [];
+                      for (const ci of offer.comboItems) {
+                        const prod = products.find((p) => p.id === ci.productId);
+                        const variant = prod?.variants.find((v) => v.id === ci.variantId) || prod?.variants[0];
+                        if (prod && variant) {
+                          addToCart(prod, variant, ci.qty);
+                          addedProdIds.push(prod.id);
+                          added += 1;
+                        }
+                      }
+                      if (added > 0 && comboSavings > 0) {
+                        const roundedAmt = Number(comboSavings.toFixed(currentTenant.settings.decimals));
+                        setDiscountMode('amount');
+                        setDiscountInput((prev) => {
+                          const prevDisc = parseFloat(prev) || 0;
+                          return String(Number((prevDisc + roundedAmt).toFixed(currentTenant.settings.decimals)));
+                        });
+                        setAppliedOfferEntries((prev) => [
+                          ...prev,
+                          {
+                            id: `${offer.id}_${Date.now()}`,
+                            offerId: offer.id,
+                            productIds: addedProdIds,
+                            amount: roundedAmt,
+                          },
+                        ]);
+                        notifyToast('success', `تمت إضافة باقة "${offer.title}" مع خصم ${formatMoney(roundedAmt)}`);
+                      }
+                    } else {
+                      const targetProducts = products.filter(
+                        (p) =>
+                          (offer.productIds || []).includes(p.id) ||
+                          Boolean(offer.categoryId && offer.categoryId === p.categoryId)
+                      );
+                      const firstProd = targetProducts[0];
+                      const firstVar = firstProd?.variants[0];
+                      if (!firstProd || !firstVar) {
+                        notifyToast('warning', 'لا توجد منتجات مرتبطة بهذا العرض.');
+                        return;
+                      }
+                      addToCart(firstProd, firstVar, 1);
+                      const dVal = Number(offer.discountValue || 0);
+                      if (dVal > 0) {
+                        const amt = offer.discountType === 'fixed' ? dVal : (firstVar.price * dVal) / 100;
+                        const roundedAmt = Number(amt.toFixed(currentTenant.settings.decimals));
+                        setDiscountMode('amount');
+                        setDiscountInput((prev) => {
+                          const prevDisc = parseFloat(prev) || 0;
+                          return String(Number((prevDisc + roundedAmt).toFixed(currentTenant.settings.decimals)));
+                        });
+                        setAppliedOfferEntries((prev) => [
+                          ...prev,
+                          {
+                            id: `${offer.id}_${Date.now()}`,
+                            offerId: offer.id,
+                            productIds: [firstProd.id],
+                            amount: roundedAmt,
+                          },
+                        ]);
+                        notifyToast('success', `تمت إضافة العرض "${offer.title}" مع خصم ${formatMoney(roundedAmt)}`);
+                      }
+                    }
+                  };
+
+                  return (
+                    <button
+                      key={offer.id}
+                      type="button"
+                      onClick={handleApplyOffer}
+                      className="group text-right bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-rose-500 overflow-hidden shadow-xs hover:shadow-md transition-all flex"
+                    >
+                      <div className="w-24 sm:w-28 shrink-0 bg-slate-100 dark:bg-slate-800 relative">
+                        <img
+                          src={offer.imageUrl || (isCombo ? '/store/combo-card.jpg' : '/store/hero-combo.jpg')}
+                          alt={offer.title}
+                          className="w-full h-full object-cover"
+                        />
+                        <span className={`absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded text-[11px] font-bold flex items-center gap-0.5 ${isCombo ? 'bg-amber-400 text-slate-950' : 'bg-rose-600 text-white'}`}>
+                          {isCombo ? <Gift className="w-2.5 h-2.5" /> : <BadgePercent className="w-2.5 h-2.5" />}
+                          {isCombo ? 'كومبو' : offer.discountType === 'fixed' ? `-${formatMoney(offer.discountValue || 0)}` : `-${offer.discountValue || 0}%`}
+                        </span>
+                      </div>
+                      <div className="p-3 flex-1 flex flex-col justify-between min-w-0">
+                        <div>
+                          <div className="text-xs font-extrabold text-slate-900 dark:text-white line-clamp-1">{offer.title}</div>
+                          <div className="text-[11px] text-slate-500 line-clamp-2 mt-0.5">
+                            {offer.description || (isCombo ? (offer.comboItems || []).map((ci) => `${ci.qty}× ${ci.productName}`).join(' · ') : '')}
+                          </div>
+                        </div>
+                        <div className="mt-2 flex items-center justify-between gap-2 text-xs">
+                          {isCombo ? (
+                            <span className="font-extrabold text-teal-700 dark:text-teal-400 tabular-nums">
+                              {formatMoney(offer.comboPrice || 0)}
+                              {comboSavings > 0 && (
+                                <span className="mr-1.5 text-[11px] text-slate-400 line-through font-normal">{formatMoney(origTotal)}</span>
+                              )}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] font-bold text-rose-600">اضغط للإضافة للسلة</span>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )
+          ) : filteredProducts.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center text-xs text-slate-500">
               لا توجد أصناف مطابقة للبحث أو الفئة المختارة.
             </div>
@@ -1360,12 +2008,12 @@ export const PosTerminalView: React.FC = () => {
                       }`}
                     >
                       {inCartQty > 0 && (
-                        <span className="absolute top-1 left-1 z-10 min-w-[20px] h-5 px-1 rounded bg-teal-700 text-white text-[10px] font-bold flex items-center justify-center tabular-nums shadow">
+                        <span className="absolute top-1 left-1 z-10 min-w-[20px] h-5 px-1 rounded bg-teal-700 text-white text-[11px] font-bold flex items-center justify-center tabular-nums shadow">
                           {inCartQty}
                         </span>
                       )}
                       {variant.isWeighable && (
-                        <span className="absolute top-1 right-1 z-10 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[9px] font-bold inline-flex items-center gap-0.5">
+                        <span className="absolute top-1 right-1 z-10 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[11px] font-bold inline-flex items-center gap-0.5">
                           <Scale className="w-2.5 h-2.5 text-teal-400" />
                           <span>ميزان</span>
                         </span>
@@ -1379,7 +2027,7 @@ export const PosTerminalView: React.FC = () => {
                             className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
                           />
                         ) : (
-                          <div className="w-full h-full flex items-center justify-center text-slate-400 text-[10px] font-semibold px-1.5 text-center leading-tight">
+                          <div className="w-full h-full flex items-center justify-center text-slate-400 text-[11px] font-semibold px-1.5 text-center leading-tight">
                             {product.name}
                           </div>
                         )}
@@ -1388,7 +2036,7 @@ export const PosTerminalView: React.FC = () => {
                         <div className="text-[11px] font-bold text-slate-900 dark:text-slate-100 line-clamp-1 leading-tight">
                           {product.name}
                         </div>
-                        <div className="text-[10px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-1">
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-1">
                           <span className="truncate">{variant.name}</span>
                           <span
                             className={`tabular-nums shrink-0 ${
@@ -1408,7 +2056,7 @@ export const PosTerminalView: React.FC = () => {
                           <span className="text-xs font-bold text-teal-700 dark:text-teal-400 tabular-nums">
                             {formatMoney(variant.price)}
                           </span>
-                          <span className="text-[9px] font-mono-tabular text-slate-400">
+                          <span className="text-[11px] font-mono-tabular text-slate-400">
                             {variant.pluCode ? `PLU ${variant.pluCode}` : variant.barcode.slice(-4)}
                           </span>
                         </div>
@@ -1445,23 +2093,25 @@ export const PosTerminalView: React.FC = () => {
                 ))}
               </select>
               <button
+                type="button"
                 onClick={() => setShowAddCustomer(true)}
-                title="إضافة عميل سريع"
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                title="إضافة عميل سريع (Alt+N)"
+                aria-label="إضافة عميل سريع"
+                className="relative group p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <UserPlus className="w-3.5 h-3.5" />
+                <PosTooltip label="إضافة عميل سريع" shortcut="Alt+N" align="left" />
               </button>
               {cart.length > 0 && (
                 <button
-                  onClick={() => {
-                    setCart([]);
-                    setDiscountInput('');
-                    setDiscountMode('amount');
-                  }}
-                  title="إفراغ السلة"
-                  className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                  type="button"
+                  onClick={handleClearCartWithUndo}
+                  title="إفراغ السلة (Alt+Delete)"
+                  aria-label="إفراغ السلة"
+                  className="relative group p-1.5 rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
+                  <PosTooltip label="إفراغ السلة" shortcut="Alt+Del" align="left" />
                 </button>
               )}
             </div>
@@ -1470,9 +2120,21 @@ export const PosTerminalView: React.FC = () => {
           {/* Cart Items */}
           <div className="min-h-[220px] max-h-[380px] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
             {cart.length === 0 ? (
-              <div className="p-12 text-center text-xs text-slate-500 space-y-2">
+              <div className="p-10 text-center text-xs text-slate-500 space-y-3">
                 <ShoppingCart className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-700" />
                 <div>امسح باركوداً أو اضغط على أي صنف لإضافته إلى الفاتورة.</div>
+                {clearedCartSnapshot && (
+                  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200">
+                    <span>تم إفراغ السلة ({clearedCartSnapshot.cart.length} أصناف).</span>
+                    <button
+                      type="button"
+                      onClick={handleUndoClearCart}
+                      className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold transition-colors"
+                    >
+                      تراجع
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               cart.map((line) => {
@@ -1480,8 +2142,36 @@ export const PosTerminalView: React.FC = () => {
                 const step = line.variant.isWeighable ? 0.25 : 1;
                 const branchStock = getVariantWarehouseStock(line.variant, activeWarehouse?.id, currentBranch.id, warehouses);
                 const projectedAfterSale = Number((branchStock - line.qty).toFixed(3));
+                const isLowAfterSale =
+                  projectedAfterSale >= 0 &&
+                  projectedAfterSale <= Math.max(0, line.variant.lowStockThreshold || 0);
+                const isHighlighted = lastAddedVariantId === line.variant.id;
                 return (
-                  <div key={line.variant.id} className="p-3 flex items-center justify-between gap-2 text-xs hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                  <div
+                    key={line.variant.id}
+                    ref={(el) => {
+                      cartItemRefs.current[line.variant.id] = el;
+                    }}
+                    className={`p-3 flex items-center justify-between gap-2 text-xs transition-all duration-500 ${
+                      isHighlighted
+                        ? 'bg-teal-50/95 dark:bg-teal-950/50 ring-2 ring-inset ring-teal-500/80'
+                        : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
+                    }`}
+                  >
+                    <div className="w-10 h-10 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 shrink-0 flex items-center justify-center">
+                      {line.product.imageUrl ? (
+                        <img
+                          src={line.product.imageUrl}
+                          alt={line.product.name}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                          {line.product.name.slice(0, 2)}
+                        </span>
+                      )}
+                    </div>
                     <div className="min-w-0 flex-1">
                       <div className="font-bold text-slate-900 dark:text-slate-100 truncate flex items-center gap-1">
                         {line.variant.isWeighable && <Scale className="w-3 h-3 text-teal-600 shrink-0" />}
@@ -1491,10 +2181,18 @@ export const PosTerminalView: React.FC = () => {
                         <span>
                           {line.variant.name} · {unitName} · {formatMoney(line.variant.price)}
                         </span>
-                        {projectedAfterSale < 0 && (
-                          <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[10px] font-bold">
+                        {projectedAfterSale < 0 ? (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[11px] font-bold">
                             بيع بالسالب (سيصبح {projectedAfterSale})
                           </span>
+                        ) : (
+                          isLowAfterSale && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[11px] font-bold">
+                              {projectedAfterSale === 0
+                                ? 'سينفد المخزون بعد البيع'
+                                : `قرب النفاد (متبقي ${projectedAfterSale})`}
+                            </span>
+                          )
                         )}
                       </div>
                     </div>
@@ -1627,6 +2325,7 @@ export const PosTerminalView: React.FC = () => {
               <span className="flex items-center gap-2">
                 <CreditCard className="w-5 h-5" />
                 <span>إنهاء الفاتورة والدفع</span>
+                <kbd className="hidden sm:inline-block text-[11px] font-mono-tabular px-1.5 py-0.5 rounded bg-white/15 border border-white/25">F4</kbd>
               </span>
               <span className="tabular-nums font-bold">{formatMoney(netTotal)}</span>
             </button>
@@ -1636,10 +2335,11 @@ export const PosTerminalView: React.FC = () => {
                 <button
                   onClick={handleHoldCurrentCart}
                   disabled={cart.length === 0}
+                  title="تعليق الفاتورة (F8)"
                   className="py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 flex items-center justify-center gap-1.5"
                 >
                   <PauseCircle className="w-3.5 h-3.5" />
-                  <span>تعليق الفاتورة</span>
+                  <span>تعليق (F8)</span>
                 </button>
               )}
               <button
@@ -1656,7 +2356,15 @@ export const PosTerminalView: React.FC = () => {
 
       {/* Dedicated Checkout & Payment Popup Modal */}
       {showCheckoutModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-2.5 sm:p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="إنهاء الفاتورة وتحصيل الدفع"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isSubmittingSale) setShowCheckoutModal(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-2.5 sm:p-4"
+        >
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-lg max-h-[92dvh] flex flex-col overflow-hidden shadow-xl">
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div>
@@ -1666,6 +2374,8 @@ export const PosTerminalView: React.FC = () => {
                 </div>
               </div>
               <button
+                type="button"
+                aria-label="إغلاق نافذة الدفع"
                 onClick={() => setShowCheckoutModal(false)}
                 className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
@@ -1790,7 +2500,7 @@ export const PosTerminalView: React.FC = () => {
                         }`}
                       >
                         <div className="font-bold text-xs">{opt.label}</div>
-                        <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">{opt.desc}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{opt.desc}</div>
                       </button>
                     ))}
                   </div>
@@ -2048,9 +2758,33 @@ export const PosTerminalView: React.FC = () => {
                           className="w-32 text-left rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-sm font-bold tabular-nums"
                         />
                       </div>
-                      <div className="flex items-center justify-between pt-1 border-t border-slate-200 dark:border-slate-800">
-                        <span className="text-slate-500">الباقي للعميل (Change)</span>
-                        <span className="text-base font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                      {/* Quick Cash Denomination Buttons */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCashTendered(cashAllocated.toFixed(currentTenant.settings.decimals))
+                          }
+                          className="px-2.5 py-1 rounded-lg border border-teal-300 dark:border-teal-700 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 text-[11px] font-bold hover:bg-teal-100 dark:hover:bg-teal-900/50 transition-colors"
+                        >
+                          مطابق
+                        </button>
+                        {[1, 5, 10, 20, 50].map((denom) => (
+                          <button
+                            key={denom}
+                            type="button"
+                            onClick={() =>
+                              setCashTendered(denom.toFixed(currentTenant.settings.decimals))
+                            }
+                            className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold tabular-nums hover:border-teal-500 hover:bg-teal-50/50 dark:hover:bg-teal-950/30 transition-colors"
+                          >
+                            {denom}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex items-center justify-between pt-1.5 border-t border-slate-200 dark:border-slate-800">
+                        <span className="text-slate-600 dark:text-slate-300 font-semibold">الباقي للعميل (Change)</span>
+                        <span className="text-lg font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums">
                           {formatMoney(changeDue)}
                         </span>
                       </div>
@@ -2095,6 +2829,7 @@ export const PosTerminalView: React.FC = () => {
                 type="button"
                 onClick={handleCheckout}
                 disabled={
+                  isSubmittingSale ||
                   (effectiveCategory === 'cash' && Math.abs(totalPaid - netTotal) > 0.01) ||
                   (effectiveCategory === 'credit' && !selectedCustomerId)
                 }
@@ -2102,7 +2837,9 @@ export const PosTerminalView: React.FC = () => {
               >
                 <Check className="w-4 h-4" />
                 <span>
-                  {effectiveCategory === 'credit'
+                  {isSubmittingSale
+                    ? 'جاري إصدار الفاتورة...'
+                    : effectiveCategory === 'credit'
                     ? 'اعتماد الفاتورة الآجلة وطباعة A4'
                     : effectiveCategory === 'cash_under_collection'
                     ? 'إصدار تحت التحصيل وطباعة A4'
@@ -2187,7 +2924,7 @@ export const PosTerminalView: React.FC = () => {
             </div>
             <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 no-print">
               <button
-                onClick={() => window.print()}
+                onClick={() => printDocument()}
                 className="flex-1 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 flex items-center justify-center gap-1.5"
               >
                 <Printer className="w-3.5 h-3.5" />
@@ -2289,11 +3026,25 @@ export const PosTerminalView: React.FC = () => {
 
       {/* Calculator Modal */}
       {showCalculator && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="آلة حاسبة سريعة"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowCalculator(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-72 p-4 space-y-3">
             <div className="flex justify-between items-center">
               <span className="text-sm font-bold">آلة حاسبة سريعة</span>
-              <button onClick={() => setShowCalculator(false)}><X className="w-4 h-4" /></button>
+              <button
+                type="button"
+                aria-label="إغلاق الآلة الحاسبة"
+                onClick={() => setShowCalculator(false)}
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
             <div className="p-3 rounded-lg bg-slate-100 dark:bg-slate-950 text-left font-mono-tabular text-lg font-bold min-h-[48px]">
               {calcExpr || '0'}
@@ -2302,9 +3053,10 @@ export const PosTerminalView: React.FC = () => {
               {['7', '8', '9', '/', '4', '5', '6', '*', '1', '2', '3', '-', '0', '.', 'C', '+'].map((btn) => (
                 <button
                   key={btn}
+                  type="button"
                   onClick={() => {
                     if (btn === 'C') setCalcExpr('');
-                    else setCalcExpr((prev) => prev + btn);
+                    else setCalcExpr((prev) => (prev === 'خطأ' ? btn : prev + btn));
                   }}
                   className="py-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700"
                 >
@@ -2312,14 +3064,10 @@ export const PosTerminalView: React.FC = () => {
                 </button>
               ))}
               <button
+                type="button"
                 onClick={() => {
-                  try {
-                    const sanitized = calcExpr.replace(/[^0-9+\-*/.]/g, '');
-                    const res = Function(`"use strict"; return (${sanitized})`)();
-                    setCalcExpr(String(res));
-                  } catch {
-                    setCalcExpr('خطأ');
-                  }
+                  const res = evaluateSafeArithmetic(calcExpr);
+                  setCalcExpr(res === null ? 'خطأ' : String(res));
                 }}
                 className="col-span-4 py-2.5 rounded-lg bg-teal-700 text-white hover:bg-teal-800"
               >
@@ -2332,11 +3080,19 @@ export const PosTerminalView: React.FC = () => {
 
       {/* Recent Invoices Modal */}
       {showRecentInvoices && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="آخر الفواتير"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowRecentInvoices(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-lg p-5 space-y-3">
             <div className="flex justify-between items-center">
               <h3 className="font-bold text-sm">آخر الفواتير في {currentBranch.name}</h3>
-              <button onClick={() => setShowRecentInvoices(false)}><X className="w-4 h-4" /></button>
+              <button type="button" aria-label="إغلاق آخر الفواتير" onClick={() => setShowRecentInvoices(false)}><X className="w-4 h-4" /></button>
             </div>
             <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 text-xs">
               {recentBranchInvoices.map((inv) => (
@@ -2345,7 +3101,7 @@ export const PosTerminalView: React.FC = () => {
                     <div className="font-bold font-mono-tabular flex items-center gap-1.5 flex-wrap">
                       <span>{inv.invoiceNumber}</span>
                       {inv.offlineInvoiceNumber && inv.offlineInvoiceNumber !== inv.invoiceNumber && (
-                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60">
+                        <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60">
                           أوفلاين: {inv.offlineInvoiceNumber}
                         </span>
                       )}
@@ -2373,11 +3129,19 @@ export const PosTerminalView: React.FC = () => {
 
       {/* Held Invoices Modal */}
       {showHeldInvoices && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="الفواتير المعلّقة"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowHeldInvoices(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-md p-5 space-y-3">
             <div className="flex justify-between items-center">
               <h3 className="font-bold text-sm">الفواتير المعلّقة</h3>
-              <button onClick={() => setShowHeldInvoices(false)}><X className="w-4 h-4" /></button>
+              <button type="button" aria-label="إغلاق الفواتير المعلّقة" onClick={() => setShowHeldInvoices(false)}><X className="w-4 h-4" /></button>
             </div>
             {heldInvoices.length === 0 ? (
               <div className="py-6 text-center text-xs text-slate-500">لا توجد فواتير معلّقة.</div>
@@ -2405,11 +3169,19 @@ export const PosTerminalView: React.FC = () => {
 
       {/* Returns Modal */}
       {showReturnModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="إصدار مرتجع من فاتورة"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowReturnModal(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-md p-5 space-y-4">
             <div className="flex justify-between items-center">
               <h3 className="font-bold text-sm">إصدار مرتجع من فاتورة</h3>
-              <button onClick={() => setShowReturnModal(false)}><X className="w-4 h-4" /></button>
+              <button type="button" aria-label="إغلاق نافذة المرتجع" onClick={() => setShowReturnModal(false)}><X className="w-4 h-4" /></button>
             </div>
             <select
               value={returnInvoiceId}
@@ -2438,7 +3210,15 @@ export const PosTerminalView: React.FC = () => {
 
       {/* Second Customer Display Simulation */}
       {showCustomerDisplay && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="شاشة العميل المباشرة"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowCustomerDisplay(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4"
+        >
           <div className="bg-slate-900 text-white border border-slate-700 rounded-2xl w-full max-w-2xl p-6 space-y-5">
             <div className="flex items-center justify-between border-b border-slate-800 pb-4">
               <div className="flex items-center gap-3">
@@ -2454,7 +3234,12 @@ export const PosTerminalView: React.FC = () => {
                   <div className="text-xs text-slate-400">شاشة العميل المباشرة · {currentBranch.name}</div>
                 </div>
               </div>
-              <button onClick={() => setShowCustomerDisplay(false)} className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700">
+              <button
+                type="button"
+                aria-label="إغلاق شاشة العميل"
+                onClick={() => setShowCustomerDisplay(false)}
+                className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -2698,6 +3483,142 @@ export const PosTerminalView: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Online Store Orders Acceptance Modal */}
+      {showOnlineOrdersModal && canHandleOnlineOrders && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-3xl max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="font-extrabold text-sm sm:text-base text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <ShoppingBag className="w-5 h-5 text-teal-700" />
+                  <span>طلبات المتجر الإلكتروني — {currentBranch.name}</span>
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  عند قبول وإكمال أي طلب يتم إنشاء فاتورة رسمية وخصم المخزون وإدراجها في ورديتك المفتوحة الحالية.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowOnlineOrdersModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-3">
+              {pendingBranchOnlineOrders.length === 0 ? (
+                <div className="py-12 text-center text-xs text-slate-400 space-y-2">
+                  <ShoppingBag className="w-8 h-8 mx-auto text-slate-300" />
+                  <p>لا توجد طلبات أونلاين جديدة أو معلّقة لهذا الفرع حالياً.</p>
+                </div>
+              ) : (
+                pendingBranchOnlineOrders.map((o) => {
+                  const chosenStatus: StorePaymentStatus = onlineOrderPayStatus[o.id] || o.paymentStatus;
+                  const chosenDriver = onlineOrderDriverId[o.id] ?? o.driverId ?? '';
+                  const branchDrivers = storeDrivers.filter((d) => d.active && d.branchId === currentBranch.id);
+                  return (
+                    <div key={o.id} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-3 bg-slate-50/50 dark:bg-slate-950/40">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-extrabold text-sm text-teal-700">{o.orderNumber}</span>
+                            <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800">
+                              {STORE_ORDER_STATUS_LABELS[o.status]}
+                            </span>
+                          </div>
+                          <div className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                            <strong>{o.customerName}</strong> · <span className="tabular-nums">{o.customerPhone}</span> · {o.fulfillmentType === 'pickup' ? 'استلام من الفرع' : o.zoneName || 'توصيل'}
+                          </div>
+                          {o.address && <div className="text-[11px] text-slate-400 mt-0.5">{o.address}</div>}
+                        </div>
+                        <div className="text-left">
+                          <div className="text-base font-extrabold text-teal-700 dark:text-teal-400 tabular-nums">{formatMoney(o.netTotal)}</div>
+                          <div className="text-[11px] text-slate-500">{o.paymentMethodLabel}</div>
+                        </div>
+                      </div>
+
+                      <div className="bg-white dark:bg-slate-900 rounded-lg border border-slate-200/80 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                        {o.items.map((it, idx) => (
+                          <div key={idx} className="px-3 py-1.5 flex justify-between gap-2">
+                            <span>{it.qty} × <strong>{it.name}</strong>{it.variantName ? ` (${it.variantName})` : ''}</span>
+                            <span className="tabular-nums font-bold">{formatMoney(it.lineTotal)}</span>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <select
+                            value={chosenStatus}
+                            onChange={(e) =>
+                              setOnlineOrderPayStatus((prev) => ({ ...prev, [o.id]: e.target.value as StorePaymentStatus }))
+                            }
+                            className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+                          >
+                            <option value="paid">{STORE_PAYMENT_STATUS_LABELS.paid}</option>
+                            <option value="cod">{STORE_PAYMENT_STATUS_LABELS.cod}</option>
+                            <option value="pending">{STORE_PAYMENT_STATUS_LABELS.pending}</option>
+                          </select>
+                          {o.fulfillmentType === 'delivery' && branchDrivers.length > 0 && (
+                            <select
+                              value={chosenDriver}
+                              onChange={(e) =>
+                                setOnlineOrderDriverId((prev) => ({ ...prev, [o.id]: e.target.value }))
+                              }
+                              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                            >
+                              <option value="">بدون سائق</option>
+                              {branchDrivers.map((d) => (
+                                <option key={d.id} value={d.id}>{d.name}</option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const inv = acceptAndCompleteOnlineOrder(o.id, activeShift.id, {
+                              paymentStatus: chosenStatus,
+                              driverId: chosenDriver || undefined,
+                            });
+                            if (inv) {
+                              notifyToast(
+                                'success',
+                                chosenStatus === 'paid'
+                                  ? `تم قبول وإكمال الطلب ${o.orderNumber} واحتسابه مالياً في ورديتك (${inv.invoiceNumber})`
+                                  : `تم تسجيل الطلب ${o.orderNumber} بالطلبات الأونلاين للوردية — لن يُحتسب مالياً إلا عند الدفع الفعلي.`
+                              );
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold shadow-xs"
+                        >
+                          <Check className="w-4 h-4" />
+                          <span>{chosenStatus === 'paid' ? 'قبول واحتساب بالوردية' : 'إدراج كطلب أونلاين بالوردية'}</span>
+                        </button>
+                      </div>
+                      {chosenStatus !== 'paid' && (
+                        <div className="text-[11px] font-semibold text-amber-700 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-lg px-2.5 py-1.5">
+                          سيظهر الطلب في بند الطلبات الأونلاين للوردية، ولن يُحتسب مالياً أو بالدرج إلا عند تأكيد الدفع الفعلي.
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cross-Browser Camera Barcode Scanner Modal */}
+      {showCameraScanner && (
+        <CameraBarcodeModal
+          onClose={() => setShowCameraScanner(false)}
+          onScan={(code) => lookupAndAddBarcode(code)}
+        />
       )}
     </div>
   );

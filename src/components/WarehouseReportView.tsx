@@ -16,6 +16,7 @@ import {
   getVariantWarehouseStock,
   roundQty,
 } from '../utils/warehouseHelpers';
+import { printDocument } from '../utils/print';
 
 type ReportSubTab = 'summary' | 'items' | 'transfers' | 'alerts';
 
@@ -567,6 +568,28 @@ export const WarehouseReportView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs">
+            <button
+              type="button"
+              onClick={() => setActiveTab('reports')}
+              className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
+            >
+              المالية والمخزنية
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('sales_report')}
+              className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
+            >
+              مبيعات المنتجات والتباينات
+            </button>
+            <button
+              type="button"
+              className="px-3 py-1.5 rounded-md font-semibold bg-white dark:bg-slate-900 shadow-sm"
+            >
+              تقارير المخازن وتنبيهات النفاد
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => {
@@ -579,7 +602,7 @@ export const WarehouseReportView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={() => printDocument()}
             className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold inline-flex items-center gap-1"
           >
             <Printer className="w-3.5 h-3.5" />
@@ -616,7 +639,7 @@ export const WarehouseReportView: React.FC = () => {
               <span>{t.label}</span>
               {t.badge !== undefined && t.badge > 0 && (
                 <span
-                  className={`px-1.5 py-0.5 rounded text-[10px] tabular-nums font-bold ${
+                  className={`px-1.5 py-0.5 rounded text-[11px] tabular-nums font-bold ${
                     active ? 'bg-white/20 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                   }`}
                 >
@@ -788,8 +811,8 @@ export const WarehouseReportView: React.FC = () => {
                         <td className="py-2.5 px-3 whitespace-nowrap">
                           <div className="font-bold text-slate-900 dark:text-slate-100">{r.warehouse.name}</div>
                           <div className="flex items-center gap-1.5 mt-0.5">
-                            <span className="font-mono-tabular text-[10px] text-slate-400">{r.warehouse.code}</span>
-                            <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${meta.badgeClass}`}>
+                            <span className="font-mono-tabular text-[11px] text-slate-400">{r.warehouse.code}</span>
+                            <span className={`px-1.5 py-0.5 rounded border text-[11px] font-semibold ${meta.badgeClass}`}>
                               {meta.shortLabel}
                             </span>
                           </div>
@@ -904,7 +927,7 @@ export const WarehouseReportView: React.FC = () => {
                     <tr key={r.key} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                       <td className="py-2.5 px-3 whitespace-nowrap">
                         <div className="font-semibold text-slate-800 dark:text-slate-200">{r.warehouseName}</div>
-                        <div className="text-[10px] text-slate-400">{r.branchName}</div>
+                        <div className="text-[11px] text-slate-400">{r.branchName}</div>
                       </td>
                       <td className="py-2.5 px-3">
                         <div className="font-bold text-slate-900 dark:text-slate-100">{r.productName}</div>
@@ -997,13 +1020,13 @@ export const WarehouseReportView: React.FC = () => {
                           </td>
                           <td className="py-2.5 px-3">
                             <div className="font-semibold">{w.warehouseName || 'المخزن الافتراضي'}</div>
-                            <div className="text-[10px] text-slate-400">{srcBr}</div>
+                            <div className="text-[11px] text-slate-400">{srcBr}</div>
                           </td>
                           <td className="py-2.5 px-3">
                             <div className="font-semibold text-indigo-700 dark:text-indigo-400">
                               {w.targetWarehouseName || 'المخزن الافتراضي'}
                             </div>
-                            <div className="text-[10px] text-slate-400">{tgtBr}</div>
+                            <div className="text-[11px] text-slate-400">{tgtBr}</div>
                           </td>
                           <td className="py-2.5 px-3 text-[11px] max-w-[260px]">
                             {w.items
@@ -1060,7 +1083,7 @@ export const WarehouseReportView: React.FC = () => {
                       <tr key={r.key} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                         <td className="py-2.5 px-3">
                           <div className="font-semibold">{r.warehouseName}</div>
-                          <div className="text-[10px] text-slate-400">{r.branchName}</div>
+                          <div className="text-[11px] text-slate-400">{r.branchName}</div>
                         </td>
                         <td className="py-2.5 px-3">
                           <div className="font-bold">{r.productName}</div>
@@ -1073,7 +1096,7 @@ export const WarehouseReportView: React.FC = () => {
                         <td className="py-2.5 px-3 tabular-nums font-semibold">{formatMoney(shortage * r.unitCost)}</td>
                         <td className="py-2.5 px-3">
                           <span
-                            className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
+                            className={`px-2 py-0.5 rounded border text-[11px] font-bold ${
                               r.status === 'negative'
                                 ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800'
                                 : r.status === 'out'

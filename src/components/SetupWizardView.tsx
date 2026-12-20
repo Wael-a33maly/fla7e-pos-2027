@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatDateTimeEn } from '../utils/formatters';
+import { readStorageString } from '../utils/storage';
 
 export interface InstallStatusPayload {
   installed: boolean;
@@ -160,9 +161,16 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
     setDbTesting(true);
     setDbTestResult(null);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const uid = readStorageString('mizan_current_user_id');
+      const sid = readStorageString('mizan_session_id');
+      if (uid && sid) {
+        headers['X-User-ID'] = uid;
+        headers['X-Session-ID'] = sid;
+      }
       const res = await fetch('/api/v1/install/test-db', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           driver: dbDriver,
           host: dbHost,
@@ -214,9 +222,16 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
 
     setInstalling(true);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const uid = readStorageString('mizan_current_user_id');
+      const sid = readStorageString('mizan_session_id');
+      if (uid && sid) {
+        headers['X-User-ID'] = uid;
+        headers['X-Session-ID'] = sid;
+      }
       const res = await fetch('/api/v1/install/complete', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           db: {
             driver: dbDriver,
@@ -449,7 +464,7 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
                         }`}
                       >
                         <div className="font-bold">{drv.label}</div>
-                        <div className="text-[10px] text-slate-500 mt-0.5">{drv.sub}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">{drv.sub}</div>
                       </button>
                     ))}
                   </div>

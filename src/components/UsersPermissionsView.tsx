@@ -269,7 +269,7 @@ export const UsersPermissionsView: React.FC = () => {
           >
             <Layers className="w-4 h-4" />
             <span>قوالب الصلاحيات والأدوار ({roleTemplates.length})</span>
-            <span className="bg-amber-400 text-amber-950 text-[10px] px-1.5 py-0.5 rounded font-extrabold">
+            <span className="bg-amber-400 text-amber-950 text-[11px] px-1.5 py-0.5 rounded font-extrabold">
               Super Admin
             </span>
           </button>
@@ -300,7 +300,7 @@ export const UsersPermissionsView: React.FC = () => {
                         <div className="text-slate-500 mt-0.5 font-mono-tabular">{u.email}</div>
                       </div>
                       <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                        className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
                           u.active
                             ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
                             : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
@@ -408,11 +408,11 @@ export const UsersPermissionsView: React.FC = () => {
                         <div className="flex items-center gap-2">
                           <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100">{tpl.name}</h3>
                           {tpl.isSystem ? (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                            <span className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
                               افتراضي
                             </span>
                           ) : (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-teal-100 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300">
+                            <span className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-teal-100 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300">
                               مخصص
                             </span>
                           )}
@@ -446,14 +446,14 @@ export const UsersPermissionsView: React.FC = () => {
                           return (
                             <span
                               key={permKey}
-                              className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] text-slate-700 dark:text-slate-300 font-medium"
+                              className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] text-slate-700 dark:text-slate-300 font-medium"
                             >
                               {permObj?.label || permKey}
                             </span>
                           );
                         })}
                         {tpl.permissions.length > 8 && (
-                          <span className="px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-950/40 text-[10px] text-teal-700 dark:text-teal-400 font-bold">
+                          <span className="px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-950/40 text-[11px] text-teal-700 dark:text-teal-400 font-bold">
                             +{tpl.permissions.length - 8} صلاحية أخرى
                           </span>
                         )}
@@ -589,7 +589,7 @@ export const UsersPermissionsView: React.FC = () => {
                                   <span className="font-semibold text-slate-900 dark:text-slate-100 block">
                                     {perm.label}
                                   </span>
-                                  <span className="text-[10px] text-slate-400 font-mono-tabular">{perm.key}</span>
+                                  <span className="text-[11px] text-slate-400 font-mono-tabular">{perm.key}</span>
                                 </div>
                                 <input
                                   type="checkbox"
@@ -718,7 +718,7 @@ export const UsersPermissionsView: React.FC = () => {
                   />
                   {editingUser.pinCode &&
                     users.some((u) => u.id !== editingUser.id && u.pinCode === editingUser.pinCode) && (
-                      <p className="text-[10px] text-amber-600 dark:text-amber-400 mt-1 font-semibold">
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1 font-semibold">
                         تنبيه: هذا الرمز مستخدم لموظف آخر؛ يُفضّل اختيار رمز فريد لكل مستخدم.
                       </p>
                     )}
@@ -765,7 +765,7 @@ export const UsersPermissionsView: React.FC = () => {
                       >
                         <Layers className="w-3 h-3 text-teal-700" />
                         <span>{tpl.name}</span>
-                        <span className="text-[10px] text-slate-400 tabular-nums">({tpl.permissions.length})</span>
+                        <span className="text-[11px] text-slate-400 tabular-nums">({tpl.permissions.length})</span>
                       </button>
                     ))}
                 </div>
@@ -842,7 +842,7 @@ export const UsersPermissionsView: React.FC = () => {
                                 : Array.from(new Set([...currentPerms, ...groupKeys]));
                               setEditingUser({ ...editingUser, customPermissions: next });
                             }}
-                            className="text-[10px] font-bold text-teal-700 dark:text-teal-400 hover:underline"
+                            className="text-[11px] font-bold text-teal-700 dark:text-teal-400 hover:underline"
                           >
                             {allGroupChecked ? 'إلغاء المجموعة' : 'تحديد المجموعة'}
                           </button>
@@ -863,7 +863,7 @@ export const UsersPermissionsView: React.FC = () => {
                                   <span className="font-semibold block text-slate-900 dark:text-slate-100 truncate">
                                     {perm.label}
                                   </span>
-                                  <span className="block text-[10px] text-slate-400 font-mono-tabular">
+                                  <span className="block text-[11px] text-slate-400 font-mono-tabular">
                                     {perm.key}
                                   </span>
                                 </div>

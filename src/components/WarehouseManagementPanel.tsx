@@ -1,12 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
-  Building2,
   Check,
   Edit3,
   MapPin,
   Phone,
   Plus,
-  Printer,
   Search,
   Star,
   Store,
@@ -16,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
-import { Branch, Warehouse, WarehouseType } from '../types/pos';
+import { Warehouse, WarehouseType } from '../types/pos';
 import {
   WAREHOUSE_TYPE_META,
   getVariantWarehouseStock,
@@ -24,14 +22,12 @@ import {
 } from '../utils/warehouseHelpers';
 
 interface WarehouseManagementPanelProps {
-  mode: 'warehouses' | 'branches';
   onOpenWarehouseStock?: (branchId: string, warehouseId?: string) => void;
 }
 
 const WAREHOUSE_TYPES: WarehouseType[] = ['main', 'pos', 'sub', 'transit'];
 
 export const WarehouseManagementPanel: React.FC<WarehouseManagementPanelProps> = ({
-  mode,
   onOpenWarehouseStock,
 }) => {
   const {
@@ -47,8 +43,6 @@ export const WarehouseManagementPanel: React.FC<WarehouseManagementPanelProps> =
     formatMoney,
     upsertWarehouse,
     deleteWarehouse,
-    upsertBranch,
-    deleteBranch,
     notifyToast,
   } = usePos();
 
@@ -72,16 +66,6 @@ export const WarehouseManagementPanel: React.FC<WarehouseManagementPanelProps> =
   const [whPhone, setWhPhone] = useState('');
   const [whAddress, setWhAddress] = useState('');
   const [whActive, setWhActive] = useState(true);
-
-  // Branch form modal
-  const [brModalOpen, setBrModalOpen] = useState(false);
-  const [editingBr, setEditingBr] = useState<Branch | null>(null);
-  const [brName, setBrName] = useState('');
-  const [brCode, setBrCode] = useState('');
-  const [brPhone, setBrPhone] = useState('');
-  const [brAddress, setBrAddress] = useState('');
-  const [brPrinterIp, setBrPrinterIp] = useState('');
-  const [brActive, setBrActive] = useState(true);
 
   const effectiveBranchFilter = isSuperAdmin ? branchFilter : currentBranch.id;
 
@@ -168,38 +152,6 @@ export const WarehouseManagementPanel: React.FC<WarehouseManagementPanelProps> =
     };
   }, [filteredWarehouses, warehouseMetrics]);
 
-  const filteredBranches = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return branches
-      .filter((b) => (isSuperAdmin ? true : b.id === currentBranch.id))
-      .filter((b) => {
-        if (!q) return true;
-        return (
-          b.name.toLowerCase().includes(q) ||
-          b.code.toLowerCase().includes(q) ||
-          (b.phone || '').toLowerCase().includes(q) ||
-          (b.address || '').toLowerCase().includes(q)
-        );
-      });
-  }, [branches, currentBranch.id, isSuperAdmin, search]);
-
-  const branchSummary = useMemo(() => {
-    const totalWarehouses = filteredBranches.reduce(
-      (s, b) => s + warehouses.filter((w) => w.branchId === b.id).length,
-      0
-    );
-    const openShifts = shifts.filter(
-      (sh) => sh.status === 'open' && filteredBranches.some((b) => b.id === sh.branchId)
-    ).length;
-    return {
-      total: filteredBranches.length,
-      active: filteredBranches.filter((b) => b.active).length,
-      totalWarehouses,
-      totalProducts: products.length,
-      openShifts,
-    };
-  }, [filteredBranches, products.length, shifts, warehouses]);
-
   // Open Warehouse Modal
   const openCreateWarehouse = () => {
     const defaultBrId = effectiveBranchFilter !== 'all' ? effectiveBranchFilter : currentBranch.id;
@@ -279,71 +231,11 @@ export const WarehouseManagementPanel: React.FC<WarehouseManagementPanelProps> =
     setWhModalOpen(false);
   };
 
-  // Open Branch Modal
-  const openCreateBranch = () => {
-    setEditingBr(null);
-    setBrName('');
-    setBrCode(`BR${String(branches.length + 1).padStart(2, '0')}`);
-    setBrPhone('');
-    setBrAddress('');
-    setBrPrinterIp('192.168.1.100');
-    setBrActive(true);
-    setBrModalOpen(true);
-  };
-
-  const openEditBranch = (b: Branch) => {
-    setEditingBr(b);
-    setBrName(b.name);
-    setBrCode(b.code);
-    setBrPhone(b.phone || '');
-    setBrAddress(b.address || '');
-    setBrPrinterIp(b.printerIp || '');
-    setBrActive(b.active);
-    setBrModalOpen(true);
-  };
-
-  const handleSaveBranch = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canManageWarehouse) {
-      notifyToast('error', 'ليس لديك صلاحية لإنشاء أو تعديل الأفرع.');
-      return;
-    }
-    const cleanName = brName.trim();
-    const cleanCode = brCode.trim().toUpperCase();
-    if (!cleanName || !cleanCode) {
-      notifyToast('warning', 'يرجى إدخال اسم الفرع ورمزه.');
-      return;
-    }
-    const duplicate = branches.some(
-      (b) => b.code.toUpperCase() === cleanCode && b.id !== editingBr?.id
-    );
-    if (duplicate) {
-      notifyToast('warning', `رمز الفرع "${cleanCode}" مستخدم بالفعل لفرع آخر.`);
-      return;
-    }
-
-    const payload: Branch = {
-      id: editingBr ? editingBr.id : `br_${Date.now()}`,
-      tenantId: currentTenant.id,
-      name: cleanName,
-      code: cleanCode,
-      phone: brPhone.trim(),
-      address: brAddress.trim(),
-      printerIp: brPrinterIp.trim(),
-      defaultLabelTemplateId: editingBr?.defaultLabelTemplateId,
-      active: brActive,
-    };
-
-    upsertBranch(payload);
-    setBrModalOpen(false);
-  };
-
   // =========================================================================
   // RENDER: WAREHOUSES MANAGEMENT
   // =========================================================================
-  if (mode === 'warehouses') {
-    return (
-      <div className="space-y-4">
+  return (
+    <div className="space-y-4">
         {/* KPIs */}
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
@@ -442,17 +334,17 @@ export const WarehouseManagementPanel: React.FC<WarehouseManagementPanelProps> =
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-mono-tabular text-[11px] font-bold text-slate-500">{w.code}</span>
-                          <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${meta.badgeClass}`}>
+                          <span className={`px-2 py-0.5 rounded border text-[11px] font-bold ${meta.badgeClass}`}>
                             {meta.shortLabel}
                           </span>
                           {w.isDefault && (
-                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800 text-[10px] font-bold">
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800 text-[11px] font-bold">
                               <Star className="w-2.5 h-2.5 fill-current" />
                               <span>افتراضي</span>
                             </span>
                           )}
                           {!w.active && (
-                            <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800 text-[10px] font-bold">
+                            <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800 text-[11px] font-bold">
                               موقوف
                             </span>
                           )}
@@ -762,318 +654,6 @@ export const WarehouseManagementPanel: React.FC<WarehouseManagementPanelProps> =
               </div>
             </form>
           </div>
-        )}
-      </div>
-    );
-  }
-
-  // =========================================================================
-  // RENDER: BRANCHES MANAGEMENT (inside نظام المخازن)
-  // =========================================================================
-  return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="text-xs text-slate-500">إجمالي الأفرع</div>
-          <div className="text-xl font-bold tabular-nums mt-1">{branchSummary.total}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="text-xs text-slate-500">الأفرع النشطة</div>
-          <div className="text-xl font-bold tabular-nums mt-1 text-emerald-700 dark:text-emerald-400">
-            {branchSummary.active}
-          </div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="text-xs text-slate-500">المخازن المرتبطة</div>
-          <div className="text-xl font-bold tabular-nums mt-1 text-teal-700 dark:text-teal-400">
-            {branchSummary.totalWarehouses}
-          </div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="text-xs text-slate-500">الأصناف بالكتالوج</div>
-          <div className="text-xl font-bold tabular-nums mt-1">{branchSummary.totalProducts}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="text-xs text-slate-500">ورديات مفتوحة الآن</div>
-          <div className="text-xl font-bold tabular-nums mt-1">{branchSummary.openShifts}</div>
-        </div>
-      </div>
-
-      <div className="rounded-xl border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/30 px-4 py-2.5 text-xs text-teal-800 dark:text-teal-300">
-        عند إنشاء أي فرع جديد، يُنشأ له تلقائياً مخزن رئيسي افتراضي مرتبط بالنظام المخزني ونقطة البيع والحسابات التحليلية، ويمكنك لاحقاً إضافة مخازن فرعية أو مخازن صالة متعددة لنفس الفرع.
-      </div>
-
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="relative min-w-[220px] flex-1 max-w-sm">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="بحث باسم الفرع أو الرمز أو العنوان..."
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
-            />
-          </div>
-          {canManageWarehouse && isSuperAdmin && (
-            <button
-              type="button"
-              onClick={openCreateBranch}
-              className="px-3.5 py-2 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 inline-flex items-center gap-1.5"
-            >
-              <Plus className="w-4 h-4" />
-              <span>إنشاء فرع جديد</span>
-            </button>
-          )}
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs text-right">
-            <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
-              <tr>
-                <th className="py-2.5 px-3">الفرع والرمز</th>
-                <th className="py-2.5 px-3">الهاتف والعنوان</th>
-                <th className="py-2.5 px-3">IP الطابعة</th>
-                <th className="py-2.5 px-3">المخازن المرتبطة</th>
-                <th className="py-2.5 px-3">المنتجات</th>
-                <th className="py-2.5 px-3">ورديات مفتوحة</th>
-                <th className="py-2.5 px-3">الحالة</th>
-                <th className="py-2.5 px-3 text-left">إجراءات</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {filteredBranches.length === 0 ? (
-                <tr>
-                  <td colSpan={8} className="py-8 text-center text-slate-400">
-                    لا توجد أفرع مطابقة.
-                  </td>
-                </tr>
-              ) : (
-                filteredBranches.map((b) => {
-                  const brWhs = warehouses.filter((w) => w.branchId === b.id);
-                  const brProducts = products.filter((p) => p.branchIds.includes(b.id)).length;
-                  const openCount = shifts.filter((sh) => sh.branchId === b.id && sh.status === 'open').length;
-                  const isOnlyBranch = branches.length <= 1;
-
-                  return (
-                    <tr key={b.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                      <td className="py-3 px-3">
-                        <div className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                          <Building2 className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-                          <span>{b.name}</span>
-                        </div>
-                        <div className="text-[11px] font-mono-tabular text-slate-500">{b.code}</div>
-                      </td>
-                      <td className="py-3 px-3 text-[11px] text-slate-600 dark:text-slate-300">
-                        <div className="font-mono-tabular">{b.phone || '—'}</div>
-                        <div className="text-slate-400">{b.address || '—'}</div>
-                      </td>
-                      <td className="py-3 px-3 font-mono-tabular text-[11px] text-slate-500">
-                        <span className="inline-flex items-center gap-1">
-                          <Printer className="w-3 h-3" />
-                          {b.printerIp || '—'}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3">
-                        <div className="font-bold tabular-nums text-teal-700 dark:text-teal-400">
-                          {brWhs.length} مخزن
-                        </div>
-                        <div className="text-[11px] text-slate-500 max-w-[220px] truncate">
-                          {brWhs.map((w) => w.name).join('، ') || '—'}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 tabular-nums font-semibold">{brProducts}</td>
-                      <td className="py-3 px-3 tabular-nums font-semibold">{openCount}</td>
-                      <td className="py-3 px-3">
-                        <span
-                          className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
-                            b.active
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
-                              : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800'
-                          }`}
-                        >
-                          {b.active ? 'نشط' : 'موقوف'}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 text-left whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2">
-                          {onOpenWarehouseStock && (
-                            <button
-                              type="button"
-                              onClick={() => onOpenWarehouseStock(b.id)}
-                              className="text-teal-700 dark:text-teal-400 font-semibold hover:underline"
-                            >
-                              الأرصدة
-                            </button>
-                          )}
-                          {canManageWarehouse && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => openEditBranch(b)}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold"
-                              >
-                                <Edit3 className="w-3 h-3" />
-                                <span>تعديل</span>
-                              </button>
-                              {isSuperAdmin &&
-                                (confirmDeleteId === b.id ? (
-                                  <span className="inline-flex items-center gap-1">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        deleteBranch(b.id);
-                                        setConfirmDeleteId(null);
-                                      }}
-                                      className="px-2 py-1 rounded bg-rose-600 text-white text-[11px]"
-                                    >
-                                      تأكيد
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setConfirmDeleteId(null)}
-                                      className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px]"
-                                    >
-                                      إلغاء
-                                    </button>
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    disabled={isOnlyBranch}
-                                    onClick={() => setConfirmDeleteId(b.id)}
-                                    title={isOnlyBranch ? 'لا يمكن حذف الفرع الوحيد' : 'حذف الفرع'}
-                                    className="text-rose-600 hover:underline disabled:opacity-35 disabled:cursor-not-allowed"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                ))}
-                            </>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Add/Edit Branch Modal */}
-      {brModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3">
-          <form
-            onSubmit={handleSaveBranch}
-            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-md overflow-hidden"
-          >
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <h3 className="font-bold text-sm">
-                {editingBr ? 'تعديل بيانات الفرع' : 'إنشاء فرع جديد'}
-              </h3>
-              <button type="button" onClick={() => setBrModalOpen(false)}>
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-5 space-y-3 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-300">
-                    اسم الفرع *
-                  </label>
-                  <input
-                    type="text"
-                    value={brName}
-                    onChange={(e) => setBrName(e.target.value)}
-                    required
-                    placeholder="مثال: فرع الجهراء"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-300">
-                    رمز الفرع (Code) *
-                  </label>
-                  <input
-                    type="text"
-                    value={brCode}
-                    onChange={(e) => setBrCode(e.target.value)}
-                    required
-                    placeholder="JHR"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-300">
-                    رقم الهاتف
-                  </label>
-                  <input
-                    type="text"
-                    value={brPhone}
-                    onChange={(e) => setBrPhone(e.target.value)}
-                    placeholder="+965 ..."
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-300">
-                    IP الطابعة الافتراضية
-                  </label>
-                  <input
-                    type="text"
-                    value={brPrinterIp}
-                    onChange={(e) => setBrPrinterIp(e.target.value)}
-                    placeholder="192.168.1.100"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-300">
-                  العنوان
-                </label>
-                <input
-                  type="text"
-                  value={brAddress}
-                  onChange={(e) => setBrAddress(e.target.value)}
-                  placeholder="المدينة، الشارع، المبنى..."
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-                />
-              </div>
-              <label className="inline-flex items-center gap-2 cursor-pointer font-semibold pt-1">
-                <input
-                  type="checkbox"
-                  checked={brActive}
-                  onChange={(e) => setBrActive(e.target.checked)}
-                  className="rounded accent-teal-700"
-                />
-                <span>الفرع نشط</span>
-              </label>
-              {!editingBr && (
-                <div className="text-[11px] text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 rounded-lg p-2.5">
-                  سيتم تلقائياً إنشاء <strong>مخزن رئيسي افتراضي</strong> لهذا الفرع فور الحفظ.
-                </div>
-              )}
-            </div>
-            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setBrModalOpen(false)}
-                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
-              >
-                إلغاء
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 inline-flex items-center gap-1.5"
-              >
-                <Check className="w-3.5 h-3.5" />
-                <span>{editingBr ? 'حفظ التعديلات' : 'إنشاء الفرع'}</span>
-              </button>
-            </div>
-          </form>
-        </div>
       )}
     </div>
   );

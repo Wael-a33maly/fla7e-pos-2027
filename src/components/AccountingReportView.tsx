@@ -19,6 +19,7 @@ import { exportCsv, usePos } from '../context/PosContext';
 import { computeAccountingSnapshot, ShiftClosingMode, UnifiedLedgerEntry } from '../utils/accountingEngine';
 import { formatDateTimeEn } from '../utils/formatters';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
+import { printDocument } from '../utils/print';
 
 function toLocalDateStr(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -370,7 +371,7 @@ export const AccountingReportView: React.FC = () => {
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={() => printDocument()}
               className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-1"
             >
               <Printer className="w-3.5 h-3.5" />
@@ -602,7 +603,7 @@ export const AccountingReportView: React.FC = () => {
             >
               <div className="flex items-center justify-between gap-1">
                 <span className="font-bold text-slate-800 dark:text-slate-100 truncate">{mod.label}</span>
-                <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold tabular-nums text-slate-600 dark:text-slate-300">
+                <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] font-bold tabular-nums text-slate-600 dark:text-slate-300">
                   {stats.count}
                 </span>
               </div>
@@ -703,11 +704,11 @@ export const AccountingReportView: React.FC = () => {
                     <td className="py-2 px-3 font-semibold whitespace-nowrap">
                       <div>{r.sourceLabel}</div>
                       {r.isShiftTotal && !r.isPostedInLedger ? (
-                        <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 text-[10px]">
+                        <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 text-[11px]">
                           معلق ({formatMoney(r.pendingAmount || 0)})
                         </span>
                       ) : r.isShiftTotal ? (
-                        <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 text-[10px]">
+                        <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 text-[11px]">
                           وردية مقفولة
                         </span>
                       ) : null}
@@ -720,7 +721,7 @@ export const AccountingReportView: React.FC = () => {
                     <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{r.fromAccount}</td>
                     <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{r.toAccount}</td>
                     <td className="py-2 px-3 whitespace-nowrap">
-                      <span className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${CHANNEL_BADGE_CLASS[r.channel]}`}>
+                      <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${CHANNEL_BADGE_CLASS[r.channel]}`}>
                         {r.channelLabel}
                       </span>
                     </td>

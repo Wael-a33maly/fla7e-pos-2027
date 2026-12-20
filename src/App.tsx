@@ -1,33 +1,88 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { registerSW } from 'virtual:pwa-register';
-import { AccountingReportView } from './components/AccountingReportView';
-import { AccountingView } from './components/AccountingView';
-import { ApiWebhooksView } from './components/ApiWebhooksView';
-import { CatalogAdminView } from './components/CatalogAdminView';
-import { DashboardView } from './components/DashboardView';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { ExpensesView } from './components/ExpensesView';
-import { InventoryReportView } from './components/InventoryReportView';
-import { InvoicesShiftsView } from './components/InvoicesShiftsView';
-import { LabelDesignerView } from './components/LabelDesignerView';
-import { LaravelBlueprintView } from './components/LaravelBlueprintView';
 import { LoginModal } from './components/LoginModal';
-import { NotificationsPushView } from './components/NotificationsPushView';
 import { PosTerminalView } from './components/PosTerminalView';
-import { PrintTemplatesView } from './components/PrintTemplatesView';
-import { PurchasesView } from './components/PurchasesView';
-import { ReportsView } from './components/ReportsView';
-import { SalesProductVariantReportView } from './components/SalesProductVariantReportView';
-import { SalesRepsView } from './components/SalesRepsView';
-import { SettingsView } from './components/SettingsView';
-import { SetupWizardView } from './components/SetupWizardView';
 import { SidebarNav } from './components/SidebarNav';
-import { SuppliersView } from './components/SuppliersView';
 import { TopStatusBar } from './components/TopStatusBar';
-import { UsersPermissionsView } from './components/UsersPermissionsView';
-import { WarehouseReportView } from './components/WarehouseReportView';
-import { WarehouseView } from './components/WarehouseView';
+import { BellRing } from 'lucide-react';
+import { ViewSkeleton } from './components/ui/SharedUi';
 import { PosProvider, usePos } from './context/PosContext';
+import { readStorageString, writeStorageString } from './utils/storage';
+import { startContinuousOrderAlert } from './utils/storeHelpers';
+
+// Route-level code splitting: keeps /store and POS fast and lightweight
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const StorefrontView = lazy(() =>
+  import('./components/StorefrontView').then((m) => ({ default: m.StorefrontView }))
+);
+const AccountingReportView = lazy(() =>
+  import('./components/AccountingReportView').then((m) => ({ default: m.AccountingReportView }))
+);
+const AccountingView = lazy(() =>
+  import('./components/AccountingView').then((m) => ({ default: m.AccountingView }))
+);
+const ApiWebhooksView = lazy(() =>
+  import('./components/ApiWebhooksView').then((m) => ({ default: m.ApiWebhooksView }))
+);
+const CatalogAdminView = lazy(() =>
+  import('./components/CatalogAdminView').then((m) => ({ default: m.CatalogAdminView }))
+);
+const ExpensesView = lazy(() =>
+  import('./components/ExpensesView').then((m) => ({ default: m.ExpensesView }))
+);
+const InvoicesShiftsView = lazy(() =>
+  import('./components/InvoicesShiftsView').then((m) => ({ default: m.InvoicesShiftsView }))
+);
+const LabelDesignerView = lazy(() =>
+  import('./components/LabelDesignerView').then((m) => ({ default: m.LabelDesignerView }))
+);
+const LaravelBlueprintView = lazy(() =>
+  import('./components/LaravelBlueprintView').then((m) => ({ default: m.LaravelBlueprintView }))
+);
+const NotificationsPushView = lazy(() =>
+  import('./components/NotificationsPushView').then((m) => ({ default: m.NotificationsPushView }))
+);
+const PrintTemplatesView = lazy(() =>
+  import('./components/PrintTemplatesView').then((m) => ({ default: m.PrintTemplatesView }))
+);
+const PurchasesView = lazy(() =>
+  import('./components/PurchasesView').then((m) => ({ default: m.PurchasesView }))
+);
+const ReportsView = lazy(() =>
+  import('./components/ReportsView').then((m) => ({ default: m.ReportsView }))
+);
+const SalesProductVariantReportView = lazy(() =>
+  import('./components/SalesProductVariantReportView').then((m) => ({ default: m.SalesProductVariantReportView }))
+);
+const SalesRepsView = lazy(() =>
+  import('./components/SalesRepsView').then((m) => ({ default: m.SalesRepsView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const SetupWizardView = lazy(() =>
+  import('./components/SetupWizardView').then((m) => ({ default: m.SetupWizardView }))
+);
+const StoreAdminView = lazy(() =>
+  import('./components/StoreAdminView').then((m) => ({ default: m.StoreAdminView }))
+);
+const SuppliersView = lazy(() =>
+  import('./components/SuppliersView').then((m) => ({ default: m.SuppliersView }))
+);
+const UsersPermissionsView = lazy(() =>
+  import('./components/UsersPermissionsView').then((m) => ({ default: m.UsersPermissionsView }))
+);
+const WarehouseReportView = lazy(() =>
+  import('./components/WarehouseReportView').then((m) => ({ default: m.WarehouseReportView }))
+);
+const WarehouseView = lazy(() =>
+  import('./components/WarehouseView').then((m) => ({ default: m.WarehouseView }))
+);
+
+const ViewLoadingFallback: React.FC = () => <ViewSkeleton />;
 
 // Register PWA Service Worker with autoUpdate
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
@@ -35,12 +90,31 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 }
 
 const WorkspaceShell: React.FC = () => {
-  const { activeTab, toasts, dismissToast, isLoggedIn, currentTenant } = usePos();
+  const {
+    activeTab,
+    setActiveTab,
+    setActiveSubTab,
+    toasts,
+    dismissToast,
+    isLoggedIn,
+    currentTenant,
+    storeSettings,
+    unacceptedNewStoreOrdersCount,
+  } = usePos();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [serverInstalled, setServerInstalled] = useState<boolean | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
-    () => localStorage.getItem('mizan_sidebar_collapsed') === '1'
+    () => readStorageString('mizan_sidebar_collapsed') === '1'
   );
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
 
   useEffect(() => {
     let active = true;
@@ -132,7 +206,7 @@ const WorkspaceShell: React.FC = () => {
   const toggleSidebarCollapsed = () => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
-      localStorage.setItem('mizan_sidebar_collapsed', next ? '1' : '0');
+      writeStorageString('mizan_sidebar_collapsed', next ? '1' : '0');
       return next;
     });
   };
@@ -160,7 +234,7 @@ const WorkspaceShell: React.FC = () => {
       case 'sales_reps':
         return <SalesRepsView />;
       case 'inventory_report':
-        return <InventoryReportView />;
+        return <WarehouseReportView />;
       case 'warehouse':
         return <WarehouseView />;
       case 'warehouse_report':
@@ -181,6 +255,8 @@ const WorkspaceShell: React.FC = () => {
         return <SettingsView />;
       case 'print_templates':
         return <PrintTemplatesView />;
+      case 'store_admin':
+        return <StoreAdminView />;
       case 'blueprint':
         return <LaravelBlueprintView />;
       default:
@@ -192,13 +268,15 @@ const WorkspaceShell: React.FC = () => {
 
   if (serverInstalled === false) {
     return (
-      <SetupWizardView
-        isInitialBoot
-        onCompleted={() => {
-          setServerInstalled(true);
-          window.location.reload();
-        }}
-      />
+      <Suspense fallback={<ViewLoadingFallback />}>
+        <SetupWizardView
+          isInitialBoot
+          onCompleted={() => {
+            setServerInstalled(true);
+            window.location.reload();
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -219,18 +297,57 @@ const WorkspaceShell: React.FC = () => {
       {/* Main Workspace Area with independent scroll */}
       <div className="flex-1 flex flex-col h-full min-w-0 overflow-y-auto">
         <TopStatusBar onToggleMobileMenu={() => setMobileMenuOpen(true)} />
+        {unacceptedNewStoreOrdersCount > 0 && (
+          <div className="no-print px-3 sm:px-4 lg:px-6 pt-2.5">
+            <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-500 text-slate-950 px-4 py-2.5 shadow-md">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold">
+                <BellRing className="w-4 h-4 animate-bounce shrink-0" />
+                <span>
+                  يوجد {unacceptedNewStoreOrdersCount} طلب جديد من المتجر الإلكتروني بانتظار القبول!
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {storeSettings.soundAlertEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => startContinuousOrderAlert(storeSettings.customAlertSoundDataUrl)}
+                    className="px-3 py-1 rounded-lg bg-slate-950/15 hover:bg-slate-950/25 text-xs font-bold"
+                  >
+                    تشغيل الجرس
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('store_admin');
+                    setActiveSubTab('orders');
+                  }}
+                  className="px-3 py-1 rounded-lg bg-slate-950 text-white hover:bg-slate-800 text-xs font-bold"
+                >
+                  عرض الطلبات
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         <main className={`flex-1 w-full mx-auto ${isPosScreen ? 'p-2.5 sm:p-3 lg:p-4 max-w-[1800px]' : 'p-3 sm:p-4 lg:p-6 max-w-[1600px]'}`}>
-          {renderTab()}
+          <Suspense fallback={<ViewLoadingFallback />}>{renderTab()}</Suspense>
         </main>
       </div>
 
       {/* Toast Stack */}
-      <div className="fixed bottom-4 left-3 right-3 sm:left-4 sm:right-auto z-50 space-y-2 sm:max-w-sm no-print">
+      <div
+        role="status"
+        aria-live="polite"
+        className="fixed bottom-4 left-3 right-3 sm:left-4 sm:right-auto z-50 space-y-2 sm:max-w-sm no-print"
+      >
         {toasts.map((t) => (
-          <div
+          <button
+            type="button"
             key={t.id}
             onClick={() => dismissToast(t.id)}
-            className={`cursor-pointer rounded-xl px-4 py-3 text-xs font-semibold shadow-lg border transition-all ${
+            aria-label={`إغلاق التنبيه: ${t.text}`}
+            className={`w-full text-right cursor-pointer rounded-xl px-4 py-3 text-xs font-semibold shadow-lg border transition-all ${
               t.type === 'success'
                 ? 'bg-emerald-900 text-white border-emerald-700'
                 : t.type === 'error'
@@ -241,7 +358,7 @@ const WorkspaceShell: React.FC = () => {
             }`}
           >
             {t.text}
-          </div>
+          </button>
         ))}
       </div>
     </div>
@@ -249,6 +366,31 @@ const WorkspaceShell: React.FC = () => {
 };
 
 export default function App() {
+  const [isStoreRoute, setIsStoreRoute] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const p = window.location.pathname;
+    return p === '/store' || p.startsWith('/store/');
+  });
+
+  useEffect(() => {
+    const syncRoute = () => {
+      const p = window.location.pathname;
+      setIsStoreRoute(p === '/store' || p.startsWith('/store/'));
+    };
+    window.addEventListener('popstate', syncRoute);
+    return () => window.removeEventListener('popstate', syncRoute);
+  }, []);
+
+  if (isStoreRoute) {
+    return (
+      <ErrorBoundary>
+        <Suspense fallback={<ViewLoadingFallback />}>
+          <StorefrontView />
+        </Suspense>
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary>
       <PosProvider>

@@ -4,7 +4,9 @@ import { usePos } from '../context/PosContext';
 import { Shift } from '../types/pos';
 import { formatDateTimeEn, formatTimeEn } from '../utils/formatters';
 import { classifyPaymentMethodType } from '../utils/accountingEngine';
+import { isOnlineInvoicePaid } from '../utils/storeHelpers';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
+import { printDocument } from '../utils/print';
 
 interface ZReportModalProps {
   shift: Shift;
@@ -32,22 +34,24 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
       (i) => i.shiftId === shift.id && i.branchId === shift.branchId && i.status === 'completed'
     );
     const saleInvoices = shiftInvoices.filter((i) => i.type === 'sale');
+    const financialSaleInvoices = saleInvoices.filter(isOnlineInvoicePaid);
     const returnInvoices = shiftInvoices.filter((i) => i.type === 'return');
+    const financialInvoices = [...financialSaleInvoices, ...returnInvoices];
 
-    const grossSales = saleInvoices.reduce((s, i) => s + i.subtotal, 0);
-    const totalDiscounts = saleInvoices.reduce((s, i) => s + i.discount, 0);
-    const totalTax = saleInvoices.reduce((s, i) => s + i.tax, 0);
-    const netSales = saleInvoices.reduce((s, i) => s + i.netTotal, 0);
+    const grossSales = financialSaleInvoices.reduce((s, i) => s + i.subtotal, 0);
+    const totalDiscounts = financialSaleInvoices.reduce((s, i) => s + i.discount, 0);
+    const totalTax = financialSaleInvoices.reduce((s, i) => s + i.tax, 0);
+    const netSales = financialSaleInvoices.reduce((s, i) => s + i.netTotal, 0);
     const totalReturns = returnInvoices.reduce((s, i) => s + i.netTotal, 0);
     const netAfterReturns = netSales - totalReturns;
-    const avgTicket = saleInvoices.length > 0 ? netSales / saleInvoices.length : 0;
+    const avgTicket = financialSaleInvoices.length > 0 ? netSales / financialSaleInvoices.length : 0;
 
-    // Payment method breakdown
+    // Payment method breakdown (only financially realized/paid invoices)
     const pmMap = new Map<string, { name: string; sales: number; returns: number; count: number }>();
     for (const pm of paymentMethods) {
       pmMap.set(pm.id, { name: pm.name, sales: 0, returns: 0, count: 0 });
     }
-    for (const inv of shiftInvoices) {
+    for (const inv of financialInvoices) {
       for (const p of inv.payments) {
         const entry = pmMap.get(p.paymentMethodId) || { name: p.methodName, sales: 0, returns: 0, count: 0 };
         if (inv.type === 'sale') entry.sales += p.amount;
@@ -69,8 +73,32 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
       .filter(([pmId, v]) => classifyPaymentMethodType(pmId, v.name, paymentMethods) === 'under_collection')
       .reduce((s, [, v]) => s + v.sales - v.returns, 0);
 
+    // Online store orders breakdown by payment status and method (all appear; only paid counted financially)
+    const onlineInvoices = saleInvoices.filter((i) => i.isOnlineOrder);
+    const onlineTotal = onlineInvoices.reduce((s, i) => s + i.netTotal, 0);
+    const onlinePaidTotal = onlineInvoices
+      .filter((i) => i.onlinePaymentStatus === 'paid')
+      .reduce((s, i) => s + i.netTotal, 0);
+    const onlineUnpaidTotal = onlineTotal - onlinePaidTotal;
+    const onlineByStatus: Record<'paid' | 'pending' | 'cod', { count: number; total: number }> = {
+      paid: { count: 0, total: 0 },
+      pending: { count: 0, total: 0 },
+      cod: { count: 0, total: 0 },
+    };
+    const onlineByMethod = new Map<string, { name: string; count: number; total: number }>();
+    for (const inv of onlineInvoices) {
+      const st = inv.onlinePaymentStatus || 'cod';
+      onlineByStatus[st].count += 1;
+      onlineByStatus[st].total += inv.netTotal;
+      const mKey = inv.onlinePaymentMethod || inv.payments[0]?.methodName || 'أونلاين';
+      const entry = onlineByMethod.get(mKey) || { name: mKey, count: 0, total: 0 };
+      entry.count += 1;
+      entry.total += inv.netTotal;
+      onlineByMethod.set(mKey, entry);
+    }
+
     return {
-      saleCount: saleInvoices.length,
+      saleCount: financialSaleInvoices.length,
       returnCount: returnInvoices.length,
       grossSales,
       totalDiscounts,
@@ -85,6 +113,13 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
       shiftExpenses,
       shiftExpensesTotal,
       paymentBreakdown: Array.from(pmMap.values()).filter((v) => v.count > 0 || v.sales > 0),
+      onlineCount: onlineInvoices.length,
+      onlineTotal,
+      onlinePaidTotal,
+      onlineUnpaidTotal,
+      onlineInvoices,
+      onlineByStatus,
+      onlineByMethod: Array.from(onlineByMethod.values()),
     };
   }, [expenses, invoices, paymentMethods, shift.branchId, shift.id]);
 
@@ -301,6 +336,72 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
             </div>
           </div>
 
+          {/* Section 3b: Online Store Orders Breakdown */}
+          <div className="border border-teal-200 dark:border-teal-900 rounded-xl overflow-hidden">
+            <div className="px-4 py-2.5 bg-teal-50/70 dark:bg-teal-950/40 border-b border-teal-200 dark:border-teal-900 font-bold flex flex-wrap items-center justify-between gap-2">
+              <span>طلبات أونلاين (المتجر الإلكتروني) — {zStats.onlineCount} طلب</span>
+              <div className="flex items-center gap-3 text-[11px]">
+                <span className="text-emerald-700 dark:text-emerald-400 tabular-nums">محتسب مالياً: {formatMoney(zStats.onlinePaidTotal)}</span>
+                {zStats.onlineUnpaidTotal > 0 && (
+                  <span className="text-amber-700 dark:text-amber-400 tabular-nums">غير محتسب (بانتظار الدفع): {formatMoney(zStats.onlineUnpaidTotal)}</span>
+                )}
+              </div>
+            </div>
+            <div className="p-3.5 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <div className="font-bold text-slate-700 dark:text-slate-300">حسب حالة الدفع</div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">مدفوع — محتسب مالياً ({zStats.onlineByStatus.paid.count})</span>
+                    <span className="tabular-nums font-bold text-emerald-700">{formatMoney(zStats.onlineByStatus.paid.total)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">عند الاستلام — غير محتسب بعد ({zStats.onlineByStatus.cod.count})</span>
+                    <span className="tabular-nums font-bold text-amber-700">{formatMoney(zStats.onlineByStatus.cod.total)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">بانتظار الدفع — غير محتسب بعد ({zStats.onlineByStatus.pending.count})</span>
+                    <span className="tabular-nums font-bold text-slate-700 dark:text-slate-200">{formatMoney(zStats.onlineByStatus.pending.total)}</span>
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="font-bold text-slate-700 dark:text-slate-300">حسب طريقة الدفع</div>
+                  {zStats.onlineByMethod.length === 0 ? (
+                    <div className="text-slate-400">لا توجد طلبات أونلاين مرتبطة بهذه الوردية.</div>
+                  ) : (
+                    zStats.onlineByMethod.map((m) => (
+                      <div key={m.name} className="flex justify-between">
+                        <span className="text-slate-500">{m.name} ({m.count})</span>
+                        <span className="tabular-nums font-bold">{formatMoney(m.total)}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+              {zStats.onlineInvoices.length > 0 && (
+                <div className="border-t border-teal-100 dark:border-teal-900/60 pt-2.5 divide-y divide-slate-100 dark:divide-slate-800 max-h-36 overflow-y-auto">
+                  {zStats.onlineInvoices.map((inv) => {
+                    const paid = inv.onlinePaymentStatus === 'paid';
+                    return (
+                      <div key={inv.id} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                        <div className="min-w-0 truncate">
+                          <strong className="font-mono text-teal-700 dark:text-teal-400">{inv.onlineOrderNumber || inv.invoiceNumber}</strong>
+                          <span className="text-slate-500"> · {inv.onlinePaymentMethod || 'أونلاين'}</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className={`px-2 py-0.5 rounded font-bold ${paid ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                            {paid ? 'محتسب مالياً' : 'غير محتسب حتى الدفع'}
+                          </span>
+                          <span className="tabular-nums font-bold">{formatMoney(inv.netTotal)}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
           {/* Section 4: Shift Expenses & Timeline */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-2">
@@ -382,7 +483,7 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
         <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between no-print">
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={() => printDocument()}
             className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
           >
             <Printer className="w-3.5 h-3.5" />

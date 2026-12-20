@@ -5,6 +5,7 @@ import { Expense } from '../types/pos';
 import { BarcodeSvg } from './BarcodeSvg';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { formatDateTimeEn } from '../utils/formatters';
+import { printDocument } from '../utils/print';
 
 export const ExpensesView: React.FC = () => {
   const {
@@ -176,7 +177,7 @@ export const ExpensesView: React.FC = () => {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={() => printDocument()}
             className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
           >
             <Printer className="w-3.5 h-3.5" />
@@ -630,7 +631,7 @@ export const ExpensesView: React.FC = () => {
             <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 no-print">
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => printDocument()}
                 className="flex-1 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
               >
                 <Printer className="w-3.5 h-3.5" />

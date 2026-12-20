@@ -17,6 +17,14 @@ import {
   PushSubscriptionRecord,
   SalesRep,
   Shift,
+  StoreCoupon,
+  StoreCustomerAccount,
+  StoreDeliveryZone,
+  StoreDriver,
+  StoreOffer,
+  StoreOrder,
+  StoreSettings,
+  StoreSlide,
   Supplier,
   Tenant,
   Unit,
@@ -25,6 +33,11 @@ import {
   WarehouseInvoice,
   WebhookRecord,
 } from '../types/pos';
+import {
+  DEFAULT_STORE_SETTINGS,
+  createDefaultStoreDeliveryZones,
+  createDefaultStoreSlides,
+} from '../utils/storeHelpers';
 import { reconcileProductsWithWarehouses } from '../utils/warehouseHelpers';
 
 export interface AppSeedBundle {
@@ -53,6 +66,14 @@ export interface AppSeedBundle {
   apiKeys: ApiKeyRecord[];
   webhooks: WebhookRecord[];
   auditLogs: AuditLog[];
+  storeSettings?: Record<string, StoreSettings>;
+  storeSlides?: StoreSlide[];
+  storeOffers?: StoreOffer[];
+  storeCoupons?: StoreCoupon[];
+  storeDeliveryZones?: StoreDeliveryZone[];
+  storeDrivers?: StoreDriver[];
+  storeCustomers?: StoreCustomerAccount[];
+  storeOrders?: StoreOrder[];
 }
 
 const now = Date.now();
@@ -1403,6 +1424,7 @@ export const INITIAL_SEED: AppSeedBundle = {
     { event: 'expense.threshold', label: 'مصروف تجاوز الحد المسموح', enabled: true, roles: ['super_admin', 'tenant_admin', 'branch_manager'] },
     { event: 'security.alert', label: 'تنبيه أمني أو محاولة تجاوز صلاحية', enabled: true, roles: ['super_admin', 'tenant_admin'] },
     { event: 'login.failed', label: 'محاولات دخول خاطئة متكررة بالرمز السريع', enabled: true, roles: ['super_admin', 'tenant_admin'] },
+    { event: 'store.new_order', label: 'وصول طلب جديد من المتجر الإلكتروني (مع تنبيه صوتي)', enabled: true, roles: ['super_admin', 'tenant_admin', 'branch_manager', 'cashier'] },
     { event: 'app.update', label: 'إشعار توفر تحديث لنسخة التطبيق', enabled: true, roles: ['super_admin', 'tenant_admin', 'branch_manager', 'cashier', 'warehouse'] },
   ],
   pushSubscriptions: [
@@ -1489,6 +1511,54 @@ export const INITIAL_SEED: AppSeedBundle = {
       createdAt: hoursAgo(18),
     },
   ],
+  storeSettings: {
+    tenant_nakheel: { ...DEFAULT_STORE_SETTINGS },
+  },
+  storeSlides: createDefaultStoreSlides('tenant_nakheel'),
+  storeOffers: [],
+  storeCoupons: [
+    {
+      id: 'cpn_welcome10',
+      tenantId: 'tenant_nakheel',
+      code: 'WELCOME10',
+      title: 'خصم ترحيبي 10% على أول طلب',
+      discountType: 'percent',
+      value: 10,
+      minOrderAmount: 5,
+      maxDiscountAmount: 10,
+      maxUses: 500,
+      usedCount: 0,
+      active: true,
+      createdAt: hoursAgo(48),
+    },
+  ],
+  storeDeliveryZones: createDefaultStoreDeliveryZones('tenant_nakheel', ['br_nakheel_salmiya', 'br_nakheel_hawalli']),
+  storeDrivers: [
+    {
+      id: 'drv_1',
+      tenantId: 'tenant_nakheel',
+      branchId: 'br_nakheel_salmiya',
+      name: 'خالد السبيعي',
+      phone: '99112233',
+      vehicleInfo: 'سيارة توصيل #1',
+      active: true,
+      totalDelivered: 14,
+      createdAt: hoursAgo(200),
+    },
+    {
+      id: 'drv_2',
+      tenantId: 'tenant_nakheel',
+      branchId: 'br_nakheel_hawalli',
+      name: 'يوسف المطيري',
+      phone: '99445566',
+      vehicleInfo: 'دراجة توصيل سريعة #2',
+      active: true,
+      totalDelivered: 9,
+      createdAt: hoursAgo(150),
+    },
+  ],
+  storeCustomers: [],
+  storeOrders: [],
 };
 
 // Reconcile initial seed products so stockByWarehouse mirrors stockByBranch cleanly
@@ -1497,3 +1567,51 @@ INITIAL_SEED.products = reconcileProductsWithWarehouses(
   INITIAL_SEED.warehouses,
   INITIAL_SEED.branches
 ).products;
+
+// Populate sample discount & combo offers using actual seeded products so Storefront and POS show live offers right away
+if (INITIAL_SEED.products.length >= 2) {
+  const p1 = INITIAL_SEED.products[0];
+  const p2 = INITIAL_SEED.products[1];
+  const v1 = p1.variants[0];
+  const v2 = p2.variants[0];
+  const origTotal = Number((v1.price + v2.price).toFixed(3));
+  const comboPrice = Number(Math.max(0.5, origTotal * 0.85).toFixed(3));
+
+  INITIAL_SEED.storeOffers = [
+    {
+      id: 'off_combo_family',
+      tenantId: 'tenant_nakheel',
+      type: 'combo',
+      title: 'باقة التوفير المميزة',
+      description: `احصل على ${p1.name} + ${p2.name} معاً بسعر خاص مخفض.`,
+      imageUrl: '/store/combo-card.jpg',
+      comboItems: [
+        { productId: p1.id, variantId: v1.id, productName: p1.name, variantName: v1.name, qty: 1, unitPrice: v1.price },
+        { productId: p2.id, variantId: v2.id, productName: p2.name, variantName: v2.name, qty: 1, unitPrice: v2.price },
+      ],
+      comboPrice,
+      branchIds: ['all'],
+      showInStore: true,
+      showInPos: true,
+      active: true,
+      createdAt: hoursAgo(24),
+    },
+    {
+      id: 'off_disc_featured',
+      tenantId: 'tenant_nakheel',
+      type: 'discount',
+      title: 'خصم خاص 15% على مختارات اليوم',
+      description: `خصم فوري على ${p1.name} لفترة محدودة داخل المتجر ونقطة البيع.`,
+      imageUrl: '/store/hero-fresh.jpg',
+      discountType: 'percent',
+      discountValue: 15,
+      productIds: [p1.id],
+      branchIds: ['all'],
+      showInStore: true,
+      showInPos: true,
+      active: true,
+      createdAt: hoursAgo(12),
+    },
+  ];
+}
+

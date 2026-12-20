@@ -69,6 +69,14 @@ export type PermissionKey =
   | 'sales_reps.view'
   | 'sales_reps.manage'
   | 'sales_reps.commissions'
+  | 'store.view'
+  | 'store.manage'
+  | 'store.orders'
+  | 'store.offers'
+  | 'store.delivery'
+  | 'store.reports'
+  | 'store.settings'
+  | 'pos.online_orders'
   | 'tenant.super_admin';
 
 export interface RoleTemplate {
@@ -193,6 +201,7 @@ export interface Branch {
   printerIp: string;
   defaultLabelTemplateId?: string;
   active: boolean;
+  showInStore?: boolean;
 }
 
 export type WarehouseType = 'main' | 'pos' | 'sub' | 'transit';
@@ -253,6 +262,8 @@ export interface ProductVariant {
   stockByBranch: Record<string, number>;
   stockByWarehouse?: Record<string, number>;
   lowStockThreshold: number;
+  showInStore?: boolean;
+  isFeatured?: boolean;
 }
 
 export interface Product {
@@ -262,9 +273,14 @@ export interface Product {
   name: string;
   nameEn?: string;
   imageUrl?: string;
+  description?: string;
   branchIds: string[]; // Branches where this product appears
   warehouseIds?: string[]; // Warehouses where this product is stocked/available
+  showInStore?: boolean; // Appears in /store storefront
+  storeBranchIds?: string[]; // Specific branches where it appears in /store (defaults to branchIds)
+  isFeatured?: boolean;
   active: boolean;
+  createdAt?: string;
   variants: ProductVariant[];
 }
 
@@ -418,6 +434,15 @@ export interface Invoice {
   netTotal: number;
   items: InvoiceItem[];
   payments: InvoicePayment[];
+  isOnlineOrder?: boolean;
+  onlineOrderId?: string;
+  onlineOrderNumber?: string;
+  onlinePaymentStatus?: StorePaymentStatus;
+  onlinePaymentMethod?: string;
+  deliveryFee?: number;
+  deliveryDriverName?: string;
+  deliveryZoneName?: string;
+  couponCode?: string;
   createdOffline: boolean;
   syncStatus: 'synced' | 'pending' | 'failed' | 'conflict';
   deviceId: string;
@@ -688,6 +713,7 @@ export type NotificationEventType =
   | 'expense.threshold'
   | 'security.alert'
   | 'login.failed'
+  | 'store.new_order'
   | 'app.update';
 
 export interface PushRule {
@@ -778,3 +804,213 @@ export interface AuditLog {
   details: string;
   createdAt: string;
 }
+
+// =============================================================================
+// E-COMMERCE ONLINE STORE (/store) TYPES
+// =============================================================================
+
+export type StoreOrderStatus =
+  | 'new'
+  | 'accepted'
+  | 'preparing'
+  | 'out_for_delivery'
+  | 'completed'
+  | 'cancelled';
+
+export type StorePaymentStatus = 'pending' | 'paid' | 'cod';
+export type StorePaymentMethodKey = 'cod' | 'card_on_delivery' | 'knet' | 'bank_transfer';
+
+export interface StoreSocialLink {
+  enabled: boolean;
+  url: string;
+}
+
+export interface StoreSocialLinks {
+  facebook: StoreSocialLink;
+  tiktok: StoreSocialLink;
+  snapchat: StoreSocialLink;
+  instagram: StoreSocialLink;
+}
+
+export interface StoreSettings {
+  enabled: boolean;
+  storeTitle?: string;
+  contactPhone: string;
+  whatsappNumber: string;
+  contactEmail?: string;
+  welcomeTitle?: string;
+  welcomeSubtitle?: string;
+  allowGuestCheckout: boolean;
+  allowDelivery: boolean;
+  allowPickup: boolean;
+  minOrderAmount: number;
+  freeDeliveryThreshold: number;
+  cartDiscountPercent: number;
+  cartDiscountMinSubtotal: number;
+  soundAlertEnabled: boolean;
+  customAlertSoundDataUrl?: string;
+  customAlertSoundName?: string;
+  footerNote?: string;
+  instagramUrl?: string;
+  twitterUrl?: string;
+  socialLinks?: StoreSocialLinks;
+  enabledPaymentMethodIds?: string[];
+  paymentMethods: {
+    cod: boolean;
+    cardOnDelivery: boolean;
+    knet: boolean;
+    bankTransfer: boolean;
+  };
+}
+
+export interface StoreSlide {
+  id: string;
+  tenantId: string;
+  title: string;
+  subtitle: string;
+  ctaLabel: string;
+  ctaTarget: 'offers' | 'bestsellers' | 'recent' | 'catalog';
+  imageUrl: string;
+  active: boolean;
+  sortOrder: number;
+}
+
+export interface StoreComboItem {
+  productId: string;
+  variantId: string;
+  productName: string;
+  variantName: string;
+  qty: number;
+  unitPrice: number;
+}
+
+export interface StoreOffer {
+  id: string;
+  tenantId: string;
+  type: 'discount' | 'combo';
+  title: string;
+  description: string;
+  imageUrl?: string;
+  discountType?: 'percent' | 'fixed';
+  discountValue?: number;
+  productIds?: string[];
+  categoryId?: string;
+  comboItems?: StoreComboItem[];
+  comboPrice?: number;
+  branchIds: string[]; // empty or ['all'] means all branches
+  startsAt?: string;
+  endsAt?: string;
+  showInStore: boolean;
+  showInPos: boolean;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface StoreCoupon {
+  id: string;
+  tenantId: string;
+  code: string;
+  title: string;
+  discountType: 'percent' | 'fixed';
+  value: number;
+  minOrderAmount: number;
+  maxDiscountAmount?: number;
+  maxUses?: number;
+  usedCount: number;
+  startsAt?: string;
+  endsAt?: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface StoreDeliveryZone {
+  id: string;
+  tenantId: string;
+  branchId: string;
+  name: string;
+  fee: number;
+  estimatedMinutes: number;
+  minOrderAmount?: number;
+  active: boolean;
+}
+
+export interface StoreDriver {
+  id: string;
+  tenantId: string;
+  branchId: string;
+  name: string;
+  phone: string;
+  vehicleInfo?: string;
+  active: boolean;
+  totalDelivered: number;
+  createdAt: string;
+}
+
+export interface StoreCustomerAccount {
+  id: string;
+  tenantId: string;
+  name: string;
+  phone: string;
+  email?: string;
+  address?: string;
+  zoneId?: string;
+  passwordHash?: string;
+  createdAt: string;
+}
+
+export interface StoreOrderItem {
+  kind: 'product' | 'combo';
+  productId?: string;
+  variantId?: string;
+  offerId?: string;
+  name: string;
+  variantName?: string;
+  unitName?: string;
+  qty: number;
+  unitPrice: number;
+  originalUnitPrice?: number;
+  discountAmount?: number;
+  lineTotal: number;
+  comboItems?: StoreComboItem[];
+}
+
+export interface StoreOrder {
+  id: string;
+  orderNumber: string;
+  tenantId: string;
+  branchId: string;
+  branchName: string;
+  customerId?: string;
+  customerName: string;
+  customerPhone: string;
+  customerEmail?: string;
+  isGuest: boolean;
+  fulfillmentType: 'delivery' | 'pickup';
+  zoneId?: string;
+  zoneName?: string;
+  address?: string;
+  driverId?: string;
+  driverName?: string;
+  paymentMethodId?: string;
+  paymentMethod: StorePaymentMethodKey;
+  paymentMethodLabel: string;
+  paymentStatus: StorePaymentStatus;
+  subtotal: number;
+  offerDiscount: number;
+  couponCode?: string;
+  couponDiscount: number;
+  cartDiscount: number;
+  deliveryFee: number;
+  tax: number;
+  netTotal: number;
+  items: StoreOrderItem[];
+  notes?: string;
+  status: StoreOrderStatus;
+  linkedInvoiceId?: string;
+  linkedShiftId?: string;
+  acceptedByUserId?: string;
+  acceptedByUserName?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+

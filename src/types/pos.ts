@@ -3,7 +3,8 @@ export type RoleKey =
   | 'tenant_admin'
   | 'branch_manager'
   | 'cashier'
-  | 'warehouse';
+  | 'warehouse'
+  | 'sales_rep';
 
 export type PermissionKey =
   | 'dashboard.view'
@@ -38,10 +39,15 @@ export type PermissionKey =
   | 'accounting.journal'
   | 'accounting.delete'
   | 'catalog.manage'
+  | 'catalog.commission_edit'
   | 'catalog.delete'
+  | 'customers.view'
   | 'customers.manage'
+  | 'customers.opening_balance'
   | 'customers.delete'
+  | 'suppliers.view'
   | 'suppliers.manage'
+  | 'suppliers.opening_balance'
   | 'suppliers.delete'
   | 'purchases.manage'
   | 'purchases.delete'
@@ -67,8 +73,10 @@ export type PermissionKey =
   | 'settings.hosting'
   | 'settings.security'
   | 'sales_reps.view'
+  | 'sales_reps.view_own'
   | 'sales_reps.manage'
   | 'sales_reps.commissions'
+  | 'sales_reps.commissions_view'
   | 'store.view'
   | 'store.manage'
   | 'store.orders'
@@ -77,6 +85,20 @@ export type PermissionKey =
   | 'store.reports'
   | 'store.settings'
   | 'pos.online_orders'
+  | 'installments.view'
+  | 'installments.create'
+  | 'installments.collect'
+  | 'installments.bulk_collect'
+  | 'installments.edit'
+  | 'installments.cancel'
+  | 'installments.reports'
+  | 'installments.manage'
+  | 'quotations.view'
+  | 'quotations.manage'
+  | 'loyalty.view'
+  | 'loyalty.manage'
+  | 'analytics.view'
+  | 'audit_log.view'
   | 'tenant.super_admin';
 
 export interface RoleTemplate {
@@ -141,7 +163,12 @@ export type InvoicePrintTemplatesMap = Record<InvoicePrintTemplateKey, InvoicePr
 export interface TenantSettings {
   currency: string;
   decimals: 2 | 3;
+  taxEnabled?: boolean;
   taxRate: number;
+  accountingPeriodLockDate?: string;
+  fiscalYearStartMonth?: number;
+  bankStatementClosingBalance?: number;
+  bankReconciledLineIds?: string[];
   receiptWidth: '80mm' | '58mm';
   defaultPrintFormat?: InvoicePrintFormat;
   paperSize?: InvoicePaperSize;
@@ -173,6 +200,13 @@ export interface TenantSettings {
   companyCommercialReg?: string;
   chartOfAccounts?: ChartAccountNode[];
   salesRepCommissionSchemes?: SalesRepCommissionScheme[];
+  minMarginPercent?: number;
+  loyaltyEnabled?: boolean;
+  loyaltyPointsPerCurrency?: number;
+  loyaltyRedeemValuePerPoint?: number;
+  installmentsEnabled?: boolean;
+  autoBackupSchedule?: 'off' | 'daily' | 'weekly';
+  lastAutoBackupAt?: string;
 }
 
 export interface Tenant {
@@ -230,7 +264,9 @@ export interface User {
   email: string;
   role: RoleKey;
   customPermissions?: PermissionKey[];
+  salesRepId?: string;
   pinCode: string;
+  hasPin?: boolean;
   active: boolean;
 }
 
@@ -262,6 +298,7 @@ export interface ProductVariant {
   stockByBranch: Record<string, number>;
   stockByWarehouse?: Record<string, number>;
   lowStockThreshold: number;
+  salesRepCommission?: number; // Fixed commission amount paid to sales rep per unit sold (installments)
   showInStore?: boolean;
   isFeatured?: boolean;
 }
@@ -333,9 +370,19 @@ export interface SalesRep {
   nameEn?: string;
   phone: string;
   commissionRate?: number;
+  installmentCollectionCommissionRate?: number; // % earned on monthly collected installments
   commissionSchemeId?: string;
   active: boolean;
   createdAt: string;
+}
+
+export type OpeningBalanceMode = 'fixed' | 'installments';
+
+export interface OpeningBalanceInstallmentRow {
+  number: number;
+  amount: number;
+  dueDate: string;
+  notes?: string;
 }
 
 export interface Customer {
@@ -349,6 +396,10 @@ export interface Customer {
   salesRepName?: string;
   loyaltyPoints: number;
   totalSpent: number;
+  openingBalance?: number;
+  openingBalanceMode?: OpeningBalanceMode;
+  openingBalanceDate?: string;
+  openingBalanceInstallments?: OpeningBalanceInstallmentRow[];
   createdAt: string;
 }
 
@@ -391,6 +442,7 @@ export interface InvoiceItem {
   qty: number;
   unitPrice: number;
   cost: number;
+  salesRepCommission?: number; // Snapshot of fixed per-unit sales rep commission at sale time
   lineTotal: number;
 }
 
@@ -427,6 +479,8 @@ export interface Invoice {
   invoiceNotes?: string;
   invoiceNotesEn?: string;
   parentInvoiceId?: string;
+  parentInvoiceNumber?: string;
+  invoiceDate?: string;
   status: 'completed' | 'held' | 'voided';
   subtotal: number;
   discount: number;
@@ -435,6 +489,8 @@ export interface Invoice {
   items: InvoiceItem[];
   payments: InvoicePayment[];
   isOnlineOrder?: boolean;
+  isInstallment?: boolean;
+  installmentPlanId?: string;
   onlineOrderId?: string;
   onlineOrderNumber?: string;
   onlinePaymentStatus?: StorePaymentStatus;
@@ -456,6 +512,9 @@ export interface Supplier {
   phone: string;
   taxNumber: string;
   openingBalance: number;
+  openingBalanceMode?: OpeningBalanceMode;
+  openingBalanceDate?: string;
+  openingBalanceInstallments?: OpeningBalanceInstallmentRow[];
 }
 
 export interface PurchaseInvoice {
@@ -468,6 +527,8 @@ export interface PurchaseInvoice {
   supplierName: string;
   referenceNo: string;
   type: 'purchase' | 'purchase_return';
+  invoiceDate?: string;
+  notes?: string;
   totalAmount: number;
   paidAmount: number;
   items: {
@@ -562,6 +623,7 @@ export type SystemAccountKey =
   | 'sales_returns'
   | 'sales_discounts'
   | 'other_revenue'
+  | 'delivery_revenue'
   | 'inventory_surplus'
   | 'cash_variance_gain'
   | 'gross_purchases'
@@ -573,6 +635,7 @@ export type SystemAccountKey =
   | 'payroll_expenses'
   | 'sales_rep_commissions'
   | 'sales_rep_commissions_payable'
+  | 'vat_input'
   | 'rent_utilities'
   | 'operating_expenses'
   | 'waste_loss'
@@ -595,6 +658,17 @@ export interface ChartAccountNode {
   active: boolean;
 }
 
+export interface AccountingVoucherLine {
+  accountId: string;
+  accountCode?: string;
+  accountName: string;
+  debit: number;
+  credit: number;
+  memo?: string;
+}
+
+export type AccountingVoucherStatus = 'draft' | 'posted' | 'voided';
+
 export interface AccountingVoucher {
   id: string;
   tenantId: string;
@@ -602,6 +676,7 @@ export interface AccountingVoucher {
   voucherNumber: string;
   type: AccountingVoucherType;
   channel: AccountingChannel;
+  status?: AccountingVoucherStatus;
   fromAccountId?: string;
   toAccountId?: string;
   fromAccount: string;
@@ -613,6 +688,13 @@ export interface AccountingVoucher {
   salesRepId?: string;
   salesRepName?: string;
   amount: number;
+  lines?: AccountingVoucherLine[];
+  reversedVoucherId?: string;
+  voidReason?: string;
+  voidedAt?: string;
+  voidedBy?: string;
+  attachmentName?: string;
+  attachmentDataUrl?: string;
   referenceNo?: string;
   linkedInvoiceId?: string;
   notes: string;
@@ -830,6 +912,9 @@ export interface StoreSocialLinks {
   tiktok: StoreSocialLink;
   snapchat: StoreSocialLink;
   instagram: StoreSocialLink;
+  x?: StoreSocialLink;
+  youtube?: StoreSocialLink;
+  website?: StoreSocialLink;
 }
 
 export interface StoreSettings {
@@ -946,6 +1031,15 @@ export interface StoreDriver {
   createdAt: string;
 }
 
+export interface StoreCustomerAddress {
+  id: string;
+  label: string;
+  address: string;
+  zoneId?: string;
+  notes?: string;
+  isDefault?: boolean;
+}
+
 export interface StoreCustomerAccount {
   id: string;
   tenantId: string;
@@ -954,6 +1048,7 @@ export interface StoreCustomerAccount {
   email?: string;
   address?: string;
   zoneId?: string;
+  savedAddresses?: StoreCustomerAddress[];
   passwordHash?: string;
   createdAt: string;
 }
@@ -1014,3 +1109,199 @@ export interface StoreOrder {
   updatedAt: string;
 }
 
+// =============================================================================
+// QUOTATIONS, PURCHASE ORDERS, INVENTORY PRO (BATCH / SERIAL / STOCKTAKE), LOYALTY
+// =============================================================================
+
+export type QuotationStatus = 'draft' | 'sent' | 'accepted' | 'expired' | 'converted';
+
+export interface QuotationItem {
+  productId: string;
+  variantId: string;
+  productName: string;
+  variantName: string;
+  sku?: string;
+  qty: number;
+  unitPrice: number;
+  discount: number;
+  lineTotal: number;
+}
+
+export interface Quotation {
+  id: string;
+  tenantId: string;
+  branchId: string;
+  quoteNumber: string;
+  customerId: string | null;
+  customerName: string;
+  customerPhone?: string;
+  validUntil: string;
+  status: QuotationStatus;
+  items: QuotationItem[];
+  subtotal: number;
+  discount: number;
+  tax: number;
+  netTotal: number;
+  notes?: string;
+  convertedInvoiceId?: string;
+  convertedInvoiceNumber?: string;
+  createdByUserName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PurchaseOrderStatus = 'ordered' | 'partially_received' | 'received' | 'cancelled';
+
+export interface PurchaseOrderItem {
+  productId: string;
+  variantId: string;
+  productName: string;
+  variantName: string;
+  orderedQty: number;
+  receivedQty: number;
+  unitCost: number;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  tenantId: string;
+  branchId: string;
+  warehouseId?: string;
+  warehouseName?: string;
+  poNumber: string;
+  supplierId: string;
+  supplierName: string;
+  expectedDate?: string;
+  status: PurchaseOrderStatus;
+  items: PurchaseOrderItem[];
+  totalAmount: number;
+  notes?: string;
+  linkedPurchaseInvoiceId?: string;
+  createdByUserName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProductBatch {
+  id: string;
+  tenantId: string;
+  branchId: string;
+  warehouseId?: string;
+  productId: string;
+  variantId: string;
+  productName: string;
+  variantName: string;
+  batchNumber: string;
+  expiryDate: string; // YYYY-MM-DD
+  qty: number;
+  notes?: string;
+  createdAt: string;
+}
+
+export type SerialStatus = 'in_stock' | 'sold' | 'returned' | 'warranty';
+
+export interface SerialNumberRecord {
+  id: string;
+  tenantId: string;
+  branchId: string;
+  productId: string;
+  variantId: string;
+  productName: string;
+  variantName: string;
+  serialNumber: string;
+  status: SerialStatus;
+  warrantyUntil?: string;
+  customerName?: string;
+  invoiceRef?: string;
+  notes?: string;
+  createdAt: string;
+}
+
+export interface LoyaltyTransaction {
+  id: string;
+  tenantId: string;
+  customerId: string;
+  customerName: string;
+  type: 'earn' | 'redeem' | 'adjust';
+  points: number;
+  reference?: string;
+  reason?: string;
+  createdAt: string;
+}
+
+export interface StocktakeLine {
+  productId: string;
+  variantId: string;
+  productName: string;
+  variantName: string;
+  barcode?: string;
+  sku?: string;
+  expectedQty: number;
+  countedQty: number;
+  unitCost: number;
+}
+
+export type InstallmentItemStatus = 'unpaid' | 'partial' | 'paid';
+export type InstallmentPlanStatus = 'active' | 'completed' | 'cancelled';
+
+export interface InstallmentPaymentRecord {
+  id: string;
+  installmentNumber: number;
+  amount: number;
+  channel: 'cash' | 'bank';
+  voucherId?: string;
+  voucherNumber?: string;
+  salesRepId?: string;
+  salesRepName?: string;
+  notes?: string;
+  collectedByUserId?: string;
+  collectedByUserName?: string;
+  paidAt: string;
+}
+
+export interface InstallmentItem {
+  number: number; // 1 .. count (sequential per invoice)
+  dueDate: string; // YYYY-MM-DD
+  amount: number;
+  paidAmount: number;
+  status: InstallmentItemStatus;
+  paidAt?: string;
+  isLastAdjusted?: boolean;
+  payments: InstallmentPaymentRecord[];
+}
+
+export interface InstallmentPlan {
+  id: string;
+  planNumber: string;
+  tenantId: string;
+  branchId: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  customerId: string;
+  customerName: string;
+  customerPhone?: string;
+  customerAccountNumber?: string;
+  salesRepId?: string;
+  salesRepName?: string;
+  salesRepPhone?: string;
+  productFixedCommissionTotal?: number; // Snapshot sum of fixed per-unit product commissions on this plan
+  collectionCommissionRateSnapshot?: number; // Snapshot of rep's installment collection commission %
+  totalAmount: number;
+  downPayment: number;
+  downPaymentMethodId?: string;
+  downPaymentMethodName?: string;
+  financedAmount: number; // totalAmount - downPayment
+  installmentCount: number;
+  baseInstallmentAmount: number; // amount entered for the first N-1 installments
+  lastInstallmentAmount: number; // computed remainder (absorbs deficit or excess)
+  firstDueDate: string; // YYYY-MM-DD
+  installments: InstallmentItem[];
+  totalPaidInstallments: number; // sum of paidAmount across installments (excludes downPayment)
+  remainingBalance: number; // financedAmount - totalPaidInstallments
+  status: InstallmentPlanStatus;
+  notes?: string;
+  createdByUserId?: string;
+  createdByUserName?: string;
+  createdAt: string;
+  updatedAt: string;
+}

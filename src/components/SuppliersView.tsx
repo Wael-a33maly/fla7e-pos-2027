@@ -4,7 +4,9 @@ import {
   Check,
   Download,
   Edit3,
+  Eye,
   FileText,
+  Plus,
   Printer,
   RotateCcw,
   Search,
@@ -15,6 +17,11 @@ import {
 import { exportCsv, usePos } from '../context/PosContext';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
 import { printDocument } from '../utils/print';
+import { computeVoucherSupplierApDelta } from '../utils/partyLedgerHelpers';
+import { PreviewableStatementDoc, StatementDocPreviewModal } from './StatementDocPreviewModal';
+import { OpeningBalanceEditor, getOpeningBalanceTotal } from './ui/OpeningBalanceEditor';
+import type { OpeningBalanceInstallmentRow, OpeningBalanceMode } from '../types/pos';
+import { getTodayIsoDate } from '../utils/installmentsEngine';
 
 type SuppliersSubTab = 'directory' | 'create' | 'statement';
 
@@ -34,9 +41,12 @@ export const SuppliersView: React.FC = () => {
     deleteSupplier,
     activeSubTab,
     setActiveSubTab,
+    navigateTo,
   } = usePos();
 
-  const canManageSuppliers = can('purchases.manage');
+  const canManageSuppliers = can('suppliers.manage') || can('purchases.manage');
+  const canViewSuppliers = can('suppliers.view') || canManageSuppliers;
+  const canEditSupplierOpening = can('suppliers.opening_balance') || canManageSuppliers;
 
   const [activeViewTab, setActiveViewTab] = useState<SuppliersSubTab>('directory');
 
@@ -52,6 +62,7 @@ export const SuppliersView: React.FC = () => {
   };
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<PreviewableStatementDoc | null>(null);
 
   // Directory filters & sort
   const [supSearch, setSupSearch] = useState('');
@@ -64,6 +75,9 @@ export const SuppliersView: React.FC = () => {
   const [supPhone, setSupPhone] = useState('');
   const [supTaxNo, setSupTaxNo] = useState('');
   const [supBalance, setSupBalance] = useState('0');
+  const [supOpenMode, setSupOpenMode] = useState<OpeningBalanceMode>('fixed');
+  const [supOpenDate, setSupOpenDate] = useState(() => getTodayIsoDate());
+  const [supOpenInstallments, setSupOpenInstallments] = useState<OpeningBalanceInstallmentRow[]>([]);
 
   // Statement filters
   const [selectedSupplierId, setSelectedSupplierId] = useState(suppliers[0]?.id || '');
@@ -72,12 +86,22 @@ export const SuppliersView: React.FC = () => {
   const [stmtDateFrom, setStmtDateFrom] = useState('');
   const [stmtDateTo, setStmtDateTo] = useState('');
 
-  // Keep selectedSupplierId valid if suppliers list changes
+  // Keep selectedSupplierId valid & honor handoff from AccountingView analytical_suppliers
   useEffect(() => {
+    try {
+      const pendingId = window.sessionStorage.getItem('mizan_selected_supplier_id');
+      if (pendingId && suppliers.some((s) => s.id === pendingId)) {
+        setSelectedSupplierId(pendingId);
+        window.sessionStorage.removeItem('mizan_selected_supplier_id');
+        return;
+      }
+    } catch {
+      // ignore storage errors
+    }
     if (suppliers.length > 0 && !suppliers.some((s) => s.id === selectedSupplierId)) {
       setSelectedSupplierId(suppliers[0].id);
     }
-  }, [selectedSupplierId, suppliers]);
+  }, [activeSubTab, selectedSupplierId, suppliers]);
 
   const scopedPurchases = useMemo(
     () => purchases.filter((p) => canAccessRecord({ userId: p.userId, branchId: p.branchId })),
@@ -88,14 +112,15 @@ export const SuppliersView: React.FC = () => {
     () =>
       accountingVouchers.filter(
         (v) =>
-          v.partyType === 'supplier' &&
+          v.status !== 'draft' &&
           Boolean(v.partyId) &&
+          (v.partyType === 'supplier' || computeVoucherSupplierApDelta(v) !== 0) &&
           canAccessRecord({ userId: v.userId, branchId: v.branchId })
       ),
     [accountingVouchers, canAccessRecord]
   );
 
-  // Computed balances per supplier (including supplier payment/refund vouchers)
+  // Computed balances per supplier (strictly aligned with accountingEngine AP control account 220101)
   const supplierSummaries = useMemo(() => {
     return suppliers.map((s) => {
       const tx = scopedPurchases.filter((p) => p.supplierId === s.id);
@@ -105,10 +130,10 @@ export const SuppliersView: React.FC = () => {
       const purchasePaid =
         tx.filter((p) => p.type === 'purchase').reduce((sum, p) => sum + p.paidAmount, 0) -
         tx.filter((p) => p.type === 'purchase_return').reduce((sum, p) => sum + p.paidAmount, 0);
-      const voucherPaid = vList.filter((v) => v.type === 'payment').reduce((sum, v) => sum + v.amount, 0);
-      const voucherRefunded = vList.filter((v) => v.type === 'receipt').reduce((sum, v) => sum + v.amount, 0);
-      const totalPaid = purchasePaid + voucherPaid - voucherRefunded;
-      const currentBalance = s.openingBalance + totalPurchases - totalReturns - totalPaid;
+      const netVoucherDelta = vList.reduce((sum, v) => sum + computeVoucherSupplierApDelta(v), 0);
+      const voucherPaidNet = -netVoucherDelta;
+      const totalPaid = purchasePaid + voucherPaidNet;
+      const currentBalance = s.openingBalance + totalPurchases - totalReturns - purchasePaid + netVoucherDelta;
 
       const allDates = [...tx.map((p) => p.createdAt), ...vList.map((v) => v.createdAt)];
       const lastTxDate =
@@ -174,6 +199,7 @@ export const SuppliersView: React.FC = () => {
     type StmtItem = {
       id: string;
       createdAt: string;
+      displayDate: string;
       referenceNo: string;
       rowType: 'purchase' | 'purchase_return' | 'voucher_payment' | 'voucher_receipt';
       typeLabel: string;
@@ -183,6 +209,7 @@ export const SuppliersView: React.FC = () => {
       paidAmount: number;
       impact: number;
       runningBalance: number;
+      sourceDoc: PreviewableStatementDoc;
     };
 
     const rawEntries: Omit<StmtItem, 'runningBalance'>[] = [
@@ -191,29 +218,43 @@ export const SuppliersView: React.FC = () => {
         .map((p) => ({
           id: p.id,
           createdAt: p.createdAt,
+          displayDate: p.invoiceDate || p.createdAt.slice(0, 10),
           referenceNo: p.referenceNo,
           rowType: p.type as 'purchase' | 'purchase_return',
           typeLabel: p.type === 'purchase' ? 'فاتورة شراء' : 'مرتجع مشتريات',
           branchId: p.branchId,
-          details: p.items.map((it) => `${it.productName} (${it.variantName}) × ${it.qty}`).join('، '),
+          details: `${p.items.map((it) => `${it.productName} (${it.variantName}) × ${it.qty}`).join('، ')}${p.notes ? ` — ${p.notes}` : ''}`,
           totalAmount: p.totalAmount,
           paidAmount: p.paidAmount,
           impact: p.type === 'purchase' ? p.totalAmount - p.paidAmount : -(p.totalAmount - p.paidAmount),
+          sourceDoc: { kind: 'purchase' as const, doc: p },
         })),
       ...scopedSupplierVouchers
         .filter((v) => v.partyId === sup.id)
-        .map((v) => ({
-          id: v.id,
-          createdAt: v.createdAt,
-          referenceNo: v.voucherNumber,
-          rowType: (v.type === 'payment' ? 'voucher_payment' : 'voucher_receipt') as 'voucher_payment' | 'voucher_receipt',
-          typeLabel: v.type === 'payment' ? 'سند صرف لمورد' : 'سند قبض (استرداد من مورد)',
-          branchId: v.branchId,
-          details: `${v.category}${v.notes ? ` — ${v.notes}` : ''}`,
-          totalAmount: 0,
-          paidAmount: v.type === 'payment' ? v.amount : -v.amount,
-          impact: v.type === 'payment' ? -v.amount : v.amount,
-        })),
+        .map((v) => {
+          const apDelta = computeVoucherSupplierApDelta(v);
+          const isReversal = Boolean(v.reversedVoucherId);
+          return {
+            id: v.id,
+            createdAt: v.createdAt,
+            displayDate: v.createdAt.slice(0, 10),
+            referenceNo: v.voucherNumber,
+            rowType: (apDelta <= 0 ? 'voucher_payment' : 'voucher_receipt') as 'voucher_payment' | 'voucher_receipt',
+            typeLabel: isReversal
+              ? 'قيد عكسي لمورد'
+              : v.type === 'payment'
+              ? 'سند صرف لمورد'
+              : v.type === 'receipt'
+              ? 'سند قبض (استرداد من مورد)'
+              : 'قيد تسوية مورد',
+            branchId: v.branchId,
+            details: `${v.category}${v.status === 'voided' ? ' [ملغى بقيد عكسي]' : ''}${v.notes ? ` — ${v.notes}` : ''}`,
+            totalAmount: 0,
+            paidAmount: -apDelta,
+            impact: apDelta,
+            sourceDoc: { kind: 'voucher' as const, doc: v },
+          };
+        }),
     ].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
     let balance = sup.openingBalance;
@@ -244,6 +285,9 @@ export const SuppliersView: React.FC = () => {
     setSupPhone('');
     setSupTaxNo('');
     setSupBalance('0');
+    setSupOpenMode('fixed');
+    setSupOpenDate(getTodayIsoDate());
+    setSupOpenInstallments([]);
   };
 
   const handleEditSupplier = (s: typeof supplierSummaries[number]) => {
@@ -252,8 +296,19 @@ export const SuppliersView: React.FC = () => {
     setSupPhone(s.phone);
     setSupTaxNo(s.taxNumber);
     setSupBalance(String(s.openingBalance));
+    setSupOpenMode(s.openingBalanceMode || 'fixed');
+    setSupOpenDate(s.openingBalanceDate || getTodayIsoDate());
+    setSupOpenInstallments(s.openingBalanceInstallments || []);
     switchViewTab('create');
   };
+
+  if (!canViewSuppliers) {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500">
+        ليس لديك صلاحية استعراض دليل الموردين.
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-5">
@@ -550,20 +605,35 @@ export const SuppliersView: React.FC = () => {
       {/* =========================================================
           TAB 2: تعريف مورد جديد / تعديل مورد
          ========================================================= */}
-      {activeViewTab === 'create' && (
+      {activeViewTab === 'create' && canManageSuppliers && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start no-print">
           <form
             onSubmit={(e) => {
               e.preventDefault();
               if (!supName.trim()) return;
               const newId = editingSupplierId || `sup_${Date.now().toString(36)}`;
+              const cleanedInsts =
+                supOpenMode === 'installments'
+                  ? supOpenInstallments
+                      .filter((r) => Number(r.amount) > 0 && r.dueDate)
+                      .map((r, idx) => ({ ...r, number: idx + 1 }))
+                  : undefined;
+              const openTotal = getOpeningBalanceTotal(
+                supOpenMode,
+                supBalance,
+                cleanedInsts || [],
+                currentTenant.settings.decimals
+              );
               upsertSupplier({
                 id: newId,
                 tenantId: currentTenant.id,
                 name: supName.trim(),
                 phone: supPhone.trim(),
                 taxNumber: supTaxNo.trim() || 'KW-TRD-NEW',
-                openingBalance: parseFloat(supBalance) || 0,
+                openingBalance: openTotal,
+                openingBalanceMode: supOpenMode,
+                openingBalanceDate: supOpenDate || undefined,
+                openingBalanceInstallments: cleanedInsts,
               });
               setSelectedSupplierId(newId);
               resetSupplierForm();
@@ -629,19 +699,25 @@ export const SuppliersView: React.FC = () => {
               </div>
 
               <div className="sm:col-span-2">
-                <label className="block mb-1.5 font-semibold text-slate-600 dark:text-slate-300">
-                  الرصيد الافتتاحي ({currentTenant.settings.currency})
-                </label>
-                <input
-                  type="number"
-                  step="any"
-                  value={supBalance}
-                  onChange={(e) => setSupBalance(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2.5 tabular-nums font-bold"
-                />
-                <p className="text-[11px] text-slate-400 mt-1">
-                  القيمة الموجبة تمثل رصيداً مستحقاً للمورد عند بدء النظام، والصفر يعني عدم وجود أرصدة سابقة.
-                </p>
+                {canEditSupplierOpening ? (
+                  <OpeningBalanceEditor
+                    partyLabel="المورد"
+                    mode={supOpenMode}
+                    onModeChange={setSupOpenMode}
+                    fixedAmount={supBalance}
+                    onFixedAmountChange={setSupBalance}
+                    date={supOpenDate}
+                    onDateChange={setSupOpenDate}
+                    installments={supOpenInstallments}
+                    onInstallmentsChange={setSupOpenInstallments}
+                    decimals={currentTenant.settings.decimals}
+                    formatMoney={formatMoney}
+                  />
+                ) : (
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 text-xs text-slate-500">
+                    لا تملك صلاحية تعديل رصيد أول المدة للموردين.
+                  </div>
+                )}
               </div>
             </div>
 
@@ -768,12 +844,28 @@ export const SuppliersView: React.FC = () => {
                   </select>
                   <button
                     type="button"
+                    onClick={() => navigateTo('purchases', 'create')}
+                    className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>فاتورة مشتريات</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('purchases', 'return')}
+                    className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-semibold inline-flex items-center gap-1"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>مرتجع مشتريات</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() =>
                       exportCsv(
                         `statement-${supplierStatement.sup.name}.csv`,
                         ['التاريخ', 'المرجع', 'العملية', 'الفرع', 'البيان', 'الإجمالي', 'المدفوع', 'صافي الأثر', 'الرصيد التراكمي'],
                         supplierStatement.rows.map((r) => [
-                          formatDateTimeEn(r.createdAt),
+                          r.displayDate,
                           r.referenceNo,
                           r.typeLabel,
                           branches.find((b) => b.id === r.branchId)?.name || '',
@@ -910,11 +1002,31 @@ export const SuppliersView: React.FC = () => {
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {/* Opening Balance Row */}
                     <tr className="bg-slate-50/50 dark:bg-slate-950/30 font-semibold">
-                      <td className="py-2.5 px-3 text-slate-400">—</td>
+                      <td className="py-2.5 px-3 text-slate-500 tabular-nums whitespace-nowrap">
+                        {supplierStatement.sup.openingBalanceDate || '—'}
+                      </td>
                       <td className="py-2.5 px-3 font-mono-tabular">OPENING</td>
-                      <td className="py-2.5 px-3">الرصيد الافتتاحي</td>
+                      <td className="py-2.5 px-3">
+                        الرصيد الافتتاحي
+                        {supplierStatement.sup.openingBalanceMode === 'installments' &&
+                          supplierStatement.sup.openingBalanceInstallments?.length ? (
+                            <span className="mr-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300">
+                              أقساط ({supplierStatement.sup.openingBalanceInstallments.length})
+                            </span>
+                          ) : null}
+                      </td>
                       <td className="py-2.5 px-3">—</td>
-                      <td className="py-2.5 px-3 text-slate-400">رصيد مرحّل بداية الفترة</td>
+                      <td className="py-2.5 px-3 text-slate-500">
+                        {supplierStatement.sup.openingBalanceMode === 'installments' &&
+                        supplierStatement.sup.openingBalanceInstallments?.length
+                          ? supplierStatement.sup.openingBalanceInstallments
+                              .map(
+                                (it) =>
+                                  `#${it.number}: ${formatMoney(it.amount)} (${it.dueDate})${it.notes ? ` - ${it.notes}` : ''}`
+                              )
+                              .join(' | ')
+                          : 'رصيد مرحّل بداية الفترة'}
+                      </td>
                       <td className="py-2.5 px-3 tabular-nums">—</td>
                       <td className="py-2.5 px-3 tabular-nums">—</td>
                       <td className="py-2.5 px-3 tabular-nums">{formatMoney(supplierStatement.sup.openingBalance)}</td>
@@ -931,12 +1043,27 @@ export const SuppliersView: React.FC = () => {
                       </tr>
                     ) : (
                       supplierStatement.rows.map((r) => (
-                        <tr key={r.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                        <tr
+                          key={r.id}
+                          onClick={() => setPreviewDoc(r.sourceDoc)}
+                          className="cursor-pointer hover:bg-teal-50/60 dark:hover:bg-teal-950/30 transition-colors group"
+                          title="اضغط لمراجعة المستند بالكامل"
+                        >
                           <td className="py-2.5 px-3 tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                            {formatDateEn(r.createdAt)}
+                            {r.displayDate || formatDateEn(r.createdAt)}
                           </td>
                           <td className="py-2.5 px-3 font-mono-tabular font-semibold whitespace-nowrap">
-                            {r.referenceNo}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPreviewDoc(r.sourceDoc);
+                              }}
+                              className="inline-flex items-center gap-1 text-teal-700 dark:text-teal-400 hover:underline font-bold"
+                            >
+                              <span>{r.referenceNo}</span>
+                              <Eye className="w-3 h-3 opacity-70 group-hover:opacity-100 no-print" />
+                            </button>
                           </td>
                           <td className="py-2.5 px-3 whitespace-nowrap">
                             <span
@@ -977,6 +1104,8 @@ export const SuppliersView: React.FC = () => {
           )}
         </div>
       )}
+
+      <StatementDocPreviewModal target={previewDoc} onClose={() => setPreviewDoc(null)} />
     </div>
   );
 };

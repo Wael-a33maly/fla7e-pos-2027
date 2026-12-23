@@ -3,6 +3,7 @@ import {
   BadgePercent,
   BarChart3,
   Check,
+  Columns3,
   Copy,
   Download,
   ExternalLink,
@@ -29,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { exportStyledExcelFromLegacyCsv } from '../utils/excelExport';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import {
   StoreComboItem,
@@ -50,9 +52,11 @@ import {
   STORE_PAYMENT_STATUS_LABELS,
 } from '../utils/storeHelpers';
 import { printDocument } from '../utils/print';
+import { FulfillmentBoardPanel } from './store/FulfillmentBoardPanel';
 
 type StoreAdminTab =
   | 'orders'
+  | 'fulfillment'
   | 'offers'
   | 'slides'
   | 'delivery'
@@ -106,7 +110,7 @@ export const StoreAdminView: React.FC = () => {
   } = usePos();
 
   const resolvedActiveTab = ((): StoreAdminTab => {
-    const valid: StoreAdminTab[] = ['orders', 'offers', 'slides', 'delivery', 'coupons', 'reports', 'settings'];
+    const valid: StoreAdminTab[] = ['orders', 'fulfillment', 'offers', 'slides', 'delivery', 'coupons', 'reports', 'settings'];
     if (activeSubTab && valid.includes(activeSubTab as StoreAdminTab)) return activeSubTab as StoreAdminTab;
     return 'orders';
   })();
@@ -524,14 +528,15 @@ export const StoreAdminView: React.FC = () => {
       STORE_ORDER_STATUS_LABELS[o.status] || o.status,
       new Date(o.createdAt).toLocaleString('ar-EG'),
     ]);
-    const csv = [header, ...rows].map((r) => r.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
-    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `store-orders-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    void exportStyledExcelFromLegacyCsv(
+      `store-orders-${new Date().toISOString().slice(0, 10)}.xlsx`,
+      header,
+      rows,
+      {
+        title: 'تقرير طلبات المتجر الإلكتروني',
+        sheetName: 'طلبات_المتجر',
+      }
+    );
   };
 
   // ==================== SETTINGS LOCAL COPY ====================
@@ -603,6 +608,11 @@ export const StoreAdminView: React.FC = () => {
       subtitle: 'متابعة طلبات المتجر الإلكتروني الجديدة والمقبولة وتعيين السائقين والترحيل للورديات.',
       icon: ShoppingBag,
     },
+    fulfillment: {
+      title: 'لوحة تجهيز الطلبات (Kanban)',
+      subtitle: 'تتبع مرئي لمراحل تجهيز طلبات المتجر من الاستلام وحتى التسليم المكتمل.',
+      icon: Columns3,
+    },
     offers: {
       title: 'العروض والكومبو',
       subtitle: 'إدارة كروت الخصومات وباقات الكومبو الظاهرة في المتجر وشاشة البيع POS.',
@@ -655,16 +665,17 @@ export const StoreAdminView: React.FC = () => {
   };
 
   const updateSocialField = (
-    platform: 'facebook' | 'tiktok' | 'snapchat' | 'instagram',
+    platform: 'facebook' | 'tiktok' | 'snapchat' | 'instagram' | 'x' | 'youtube' | 'website',
     patch: Partial<{ enabled: boolean; url: string }>
   ) => {
     const current = settingsDraft.socialLinks || DEFAULT_STORE_SOCIAL_LINKS;
+    const prevEntry = current[platform] || { enabled: false, url: '' };
     setSettingsDraft({
       ...settingsDraft,
       socialLinks: {
         ...current,
         [platform]: {
-          ...current[platform],
+          ...prevEntry,
           ...patch,
         },
       },
@@ -672,7 +683,7 @@ export const StoreAdminView: React.FC = () => {
   };
 
   const socialPlatforms: Array<{
-    key: 'facebook' | 'tiktok' | 'snapchat' | 'instagram';
+    key: 'facebook' | 'tiktok' | 'snapchat' | 'instagram' | 'x' | 'youtube' | 'website';
     label: string;
     placeholder: string;
     colorClass: string;
@@ -723,6 +734,35 @@ export const StoreAdminView: React.FC = () => {
           <path d="M12.02 3c-2.64 0-4.63 1.98-4.63 4.66 0 .82.13 1.62.21 2.2-.22.12-.52.14-.76.03-.27-.12-.63-.15-.85.08-.23.24-.17.63.1.86.34.28.94.52 1.32.72-.22.84-.82 1.96-1.88 2.48-.32.16-.54.37-.48.68.06.34.43.52 1.07.62.13.02.22.13.27.32.06.25.13.52.42.63.31.12.78-.04 1.3-.04.58 0 1.06.22 1.54.57.62.45 1.38.94 2.35.94.97 0 1.72-.49 2.34-.94.48-.35.97-.57 1.55-.57.51 0 .99.16 1.3.04.29-.11.36-.38.42-.63.05-.19.14-.3.27-.32.64-.1 1.01-.28 1.07-.62.06-.31-.16-.52-.48-.68-1.06-.52-1.66-1.64-1.88-2.48.38-.2.98-.44 1.32-.72.27-.23.33-.62.1-.86-.22-.23-.58-.2-.85-.08-.24.11-.54.09-.76-.03.08-.58.21-1.38.21-2.2C16.65 4.98 14.66 3 12.02 3z" />
         </svg>
       ),
+    },
+    {
+      key: 'x',
+      label: 'منصة X (تويتر)',
+      placeholder: 'https://x.com/youraccount',
+      colorClass: 'bg-black text-white',
+      icon: (
+        <svg viewBox="0 0 24 24" className="w-4 h-4 fill-current" aria-hidden="true">
+          <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
+        </svg>
+      ),
+    },
+    {
+      key: 'youtube',
+      label: 'يوتيوب (YouTube)',
+      placeholder: 'https://youtube.com/@yourchannel',
+      colorClass: 'bg-red-600 text-white',
+      icon: (
+        <svg viewBox="0 0 24 24" className="w-4 h-4 fill-current" aria-hidden="true">
+          <path d="M23.5 6.2a3.02 3.02 0 0 0-2.12-2.14C19.5 3.55 12 3.55 12 3.55s-7.5 0-9.38.5A3.02 3.02 0 0 0 .5 6.2 31.6 31.6 0 0 0 0 12a31.6 31.6 0 0 0 .5 5.8 3.02 3.02 0 0 0 2.12 2.14c1.88.5 9.38.5 9.38.5s7.5 0 9.38-.5a3.02 3.02 0 0 0 2.12-2.14A31.6 31.6 0 0 0 24 12a31.6 31.6 0 0 0-.5-5.8zM9.6 15.6V8.4l6.2 3.6-6.2 3.6z" />
+        </svg>
+      ),
+    },
+    {
+      key: 'website',
+      label: 'الموقع الإلكتروني (Website)',
+      placeholder: 'https://yourwebsite.com',
+      colorClass: 'bg-teal-600 text-white',
+      icon: <ExternalLink className="w-4 h-4" aria-hidden="true" />,
     },
   ];
 
@@ -810,6 +850,9 @@ export const StoreAdminView: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* ==================== TAB: FULFILLMENT KANBAN ==================== */}
+      {tab === 'fulfillment' && <FulfillmentBoardPanel />}
 
       {/* ==================== TAB 1: ORDERS DASHBOARD ==================== */}
       {tab === 'orders' && (

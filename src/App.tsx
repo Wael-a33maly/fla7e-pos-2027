@@ -10,6 +10,7 @@ import { ViewSkeleton } from './components/ui/SharedUi';
 import { PosProvider, usePos } from './context/PosContext';
 import { readStorageString, writeStorageString } from './utils/storage';
 import { startContinuousOrderAlert } from './utils/storeHelpers';
+import { GlobalCommandPalette } from './components/GlobalCommandPalette';
 
 // Route-level code splitting: keeps /store and POS fast and lightweight
 const DashboardView = lazy(() =>
@@ -57,6 +58,9 @@ const ReportsView = lazy(() =>
 const SalesProductVariantReportView = lazy(() =>
   import('./components/SalesProductVariantReportView').then((m) => ({ default: m.SalesProductVariantReportView }))
 );
+const SalesReturnView = lazy(() =>
+  import('./components/SalesReturnView').then((m) => ({ default: m.SalesReturnView }))
+);
 const SalesRepsView = lazy(() =>
   import('./components/SalesRepsView').then((m) => ({ default: m.SalesRepsView }))
 );
@@ -81,6 +85,24 @@ const WarehouseReportView = lazy(() =>
 const WarehouseView = lazy(() =>
   import('./components/WarehouseView').then((m) => ({ default: m.WarehouseView }))
 );
+const QuotationsView = lazy(() =>
+  import('./components/QuotationsView').then((m) => ({ default: m.QuotationsView }))
+);
+const LoyaltyCrmView = lazy(() =>
+  import('./components/LoyaltyCrmView').then((m) => ({ default: m.LoyaltyCrmView }))
+);
+const InstallmentsView = lazy(() =>
+  import('./components/InstallmentsView').then((m) => ({ default: m.InstallmentsView }))
+);
+const SmartAnalyticsView = lazy(() =>
+  import('./components/SmartAnalyticsView').then((m) => ({ default: m.SmartAnalyticsView }))
+);
+const AuditLogView = lazy(() =>
+  import('./components/AuditLogView').then((m) => ({ default: m.AuditLogView }))
+);
+const CustomerDisplayView = lazy(() =>
+  import('./components/CustomerDisplayView').then((m) => ({ default: m.CustomerDisplayView }))
+);
 
 const ViewLoadingFallback: React.FC = () => <ViewSkeleton />;
 
@@ -102,10 +124,22 @@ const WorkspaceShell: React.FC = () => {
     unacceptedNewStoreOrdersCount,
   } = usePos();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
   const [serverInstalled, setServerInstalled] = useState<boolean | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => readStorageString('mizan_sidebar_collapsed') === '1'
   );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
@@ -221,6 +255,8 @@ const WorkspaceShell: React.FC = () => {
         return <CatalogAdminView />;
       case 'invoices':
         return <InvoicesShiftsView />;
+      case 'sales_returns':
+        return <SalesReturnView />;
       case 'purchases':
         return <PurchasesView />;
       case 'suppliers':
@@ -257,6 +293,16 @@ const WorkspaceShell: React.FC = () => {
         return <PrintTemplatesView />;
       case 'store_admin':
         return <StoreAdminView />;
+      case 'quotations':
+        return <QuotationsView />;
+      case 'loyalty':
+        return <LoyaltyCrmView />;
+      case 'installments':
+        return <InstallmentsView />;
+      case 'smart_analytics':
+        return <SmartAnalyticsView />;
+      case 'audit_log':
+        return <AuditLogView />;
       case 'blueprint':
         return <LaravelBlueprintView />;
       default:
@@ -296,7 +342,10 @@ const WorkspaceShell: React.FC = () => {
 
       {/* Main Workspace Area with independent scroll */}
       <div className="flex-1 flex flex-col h-full min-w-0 overflow-y-auto">
-        <TopStatusBar onToggleMobileMenu={() => setMobileMenuOpen(true)} />
+        <TopStatusBar
+          onToggleMobileMenu={() => setMobileMenuOpen(true)}
+          onOpenCommandPalette={() => setCommandOpen(true)}
+        />
         {unacceptedNewStoreOrdersCount > 0 && (
           <div className="no-print px-3 sm:px-4 lg:px-6 pt-2.5">
             <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-500 text-slate-950 px-4 py-2.5 shadow-md">
@@ -361,9 +410,19 @@ const WorkspaceShell: React.FC = () => {
           </button>
         ))}
       </div>
+
+      {/* Global Command Palette (Ctrl+K) */}
+      <GlobalCommandPalette open={commandOpen} onClose={() => setCommandOpen(false)} />
     </div>
   );
 };
+
+function detectCustomerDisplayRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  const p = window.location.pathname;
+  const params = new URLSearchParams(window.location.search);
+  return params.get('customerDisplay') === '1' || p === '/customer-display' || p.startsWith('/customer-display/');
+}
 
 export default function App() {
   const [isStoreRoute, setIsStoreRoute] = useState<boolean>(() => {
@@ -371,15 +430,27 @@ export default function App() {
     const p = window.location.pathname;
     return p === '/store' || p.startsWith('/store/');
   });
+  const [isCustomerDisplayRoute, setIsCustomerDisplayRoute] = useState<boolean>(detectCustomerDisplayRoute);
 
   useEffect(() => {
     const syncRoute = () => {
       const p = window.location.pathname;
       setIsStoreRoute(p === '/store' || p.startsWith('/store/'));
+      setIsCustomerDisplayRoute(detectCustomerDisplayRoute());
     };
     window.addEventListener('popstate', syncRoute);
     return () => window.removeEventListener('popstate', syncRoute);
   }, []);
+
+  if (isCustomerDisplayRoute) {
+    return (
+      <ErrorBoundary>
+        <Suspense fallback={<ViewLoadingFallback />}>
+          <CustomerDisplayView />
+        </Suspense>
+      </ErrorBoundary>
+    );
+  }
 
   if (isStoreRoute) {
     return (

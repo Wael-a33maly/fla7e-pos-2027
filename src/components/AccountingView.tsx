@@ -19,12 +19,13 @@ import {
   FolderTree,
   Landmark,
   Lock,
+  Paperclip,
   Pencil,
   Plus,
   Printer,
+  RotateCcw,
   Search,
   Trash2,
-  Unlock,
   Wallet,
   X,
 } from 'lucide-react';
@@ -41,12 +42,15 @@ import {
 import {
   AccountComputedNode,
   computeAccountingSnapshot,
-  ShiftClosingMode,
 } from '../utils/accountingEngine';
+import { getNextSequentialVoucherNumber } from '../utils/accountingCore';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
 import { AccountSearchPicker } from './AccountSearchPicker';
 import { BarcodeSvg } from './BarcodeSvg';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
+import { CompoundJournalForm } from './accounting/CompoundJournalForm';
+import { AdvancedAccountingReports } from './accounting/AdvancedAccountingReports';
+import { CustomerStatementPanel } from './accounting/CustomerStatementPanel';
 import { printDocument } from '../utils/print';
 
 type AccountingSubTab =
@@ -67,7 +71,12 @@ type AccountingSubTab =
   | 'receipt'
   | 'payment'
   | 'journal'
-  | 'vouchers';
+  | 'journal_compound'
+  | 'vouchers'
+  | 'aging'
+  | 'cashflow'
+  | 'vat'
+  | 'bank_recon';
 
 const VIEW_PAGE_HEADERS: Record<AccountingSubTab, { title: string; subtitle: string }> = {
   overview: {
@@ -135,12 +144,32 @@ const VIEW_PAGE_HEADERS: Record<AccountingSubTab, { title: string; subtitle: str
     subtitle: 'سند ديناميكي مربوط بشجرة الحسابات وكشوف الموردين مع تخصيص التاريخ والبحث المباشر وإضافة الحسابات',
   },
   journal: {
-    title: 'إصدار قيد يومية وتسوية',
-    subtitle: 'قيد مزدوج ديناميكي بين أي حسابين في شجرة الحسابات مع تخصيص التاريخ والبحث المباشر وإضافة الحسابات',
+    title: 'إصدار سند يومية (بسيط)',
+    subtitle: 'قيد مزدوج ديناميكي بين حسابين في شجرة الحسابات مع تخصيص التاريخ والبحث المباشر',
+  },
+  journal_compound: {
+    title: 'إصدار قيد يومية مركّب (متعدد الأسطر)',
+    subtitle: 'قيد مزدوج متعدد الحسابات والأسطر مع التحقق التلقائي من التوازن والمرفقات',
   },
   vouchers: {
     title: 'سجل السندات المحاسبية',
-    subtitle: 'الأرشيف الكامل لسندات القبض والصرف واليومية المعتمدة مع المعاينة والطباعة والتصدير',
+    subtitle: 'الأرشيف الكامل لسندات القبض والصرف واليومية المعتمدة مع المعاينة والطباعة والعكس المحاسبي',
+  },
+  aging: {
+    title: 'تقرير أعمار الديون (Aging Report)',
+    subtitle: 'تصنيف ذمم العملاء والموردين غير المسددة حسب الفترات الزمنية (0-30، 31-60، 61-90، +90 يوماً)',
+  },
+  cashflow: {
+    title: 'قائمة التدفقات النقدية',
+    subtitle: 'تحليل الداخل والخارج النقدي والبنكي بين الأنشطة التشغيلية والاستثمارية والتمويلية',
+  },
+  vat: {
+    title: 'تقرير الإقرار الضريبي (VAT)',
+    subtitle: 'ملخص ضريبة المخرجات والمدخلات وصافي الضريبة المستحقة — قابل للتفعيل أو التعطيل من الإعدادات',
+  },
+  bank_recon: {
+    title: 'مطابقة وتسوية كشف البنك',
+    subtitle: 'تطابق الحركات الدفترية للبنك مع كشف الحساب البنكي الفعلي وتتبع الفروقات والمعلّقات',
   },
 };
 
@@ -250,10 +279,12 @@ function sanitizeDecimalText(raw: string, maxDecimals: number): string {
   return cleaned;
 }
 
-function generateVoucherRef(type: AccountingVoucherType): string {
-  const prefix = type === 'receipt' ? 'RCP' : type === 'payment' ? 'PAY' : 'JRN';
-  const rand = Math.floor(1000 + Math.random() * 9000);
-  return `${prefix}-${new Date().getFullYear().toString().slice(-2)}${String(new Date().getMonth() + 1).padStart(2, '0')}-${rand}`;
+function generateVoucherRef(
+  type: AccountingVoucherType,
+  existingNumbers: string[] = [],
+  dateStr?: string
+): string {
+  return getNextSequentialVoucherNumber(type, existingNumbers, dateStr);
 }
 
 function getTodayDateInput(): string {
@@ -293,6 +324,7 @@ export const AccountingView: React.FC = () => {
     products,
     shifts,
     addAccountingVoucher,
+    reverseAccountingVoucher,
     deleteAccountingVoucher,
     updateTenantSettings,
     formatMoney,
@@ -312,9 +344,21 @@ export const AccountingView: React.FC = () => {
   const canDelete = can('accounting.delete');
 
   const [viewTab, setViewTab] = useState<AccountingSubTab>('overview');
-  const [shiftClosingMode, setShiftClosingMode] = useState<ShiftClosingMode>('closed_only');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [reversingVoucher, setReversingVoucher] = useState<AccountingVoucher | null>(null);
+  const [reverseReason, setReverseReason] = useState('');
+  const [selectedStatementCustomerId, setSelectedStatementCustomerId] = useState<string>(
+    () => customers[0]?.id || ''
+  );
+
+  const existingVoucherNumbers = useMemo(
+    () => accountingVouchers.map((v) => v.voucherNumber),
+    [accountingVouchers]
+  );
+
+  const nextVoucherRef = (type: AccountingVoucherType, dateStr?: string) =>
+    generateVoucherRef(type, existingVoucherNumbers, dateStr || getTodayDateInput());
 
   useEffect(() => {
     if (activeSubTab === 'analytical') {
@@ -341,7 +385,12 @@ export const AccountingView: React.FC = () => {
       activeSubTab === 'receipt' ||
       activeSubTab === 'payment' ||
       activeSubTab === 'journal' ||
-      activeSubTab === 'vouchers'
+      activeSubTab === 'journal_compound' ||
+      activeSubTab === 'vouchers' ||
+      activeSubTab === 'aging' ||
+      activeSubTab === 'cashflow' ||
+      activeSubTab === 'vat' ||
+      activeSubTab === 'bank_recon'
     ) {
       setViewTab(activeSubTab);
     }
@@ -395,7 +444,7 @@ export const AccountingView: React.FC = () => {
         branchFilter: effectiveBranchFilter,
         dateFrom: dateFrom || undefined,
         dateTo: dateTo || undefined,
-        shiftClosingMode,
+        shiftClosingMode: 'closed_only',
         chartOfAccounts: currentTenant.settings.chartOfAccounts,
         branches,
         warehouses,
@@ -431,7 +480,6 @@ export const AccountingView: React.FC = () => {
       scopedShifts,
       scopedVouchers,
       scopedWarehouse,
-      shiftClosingMode,
       suppliers,
       warehouses,
     ]
@@ -649,7 +697,6 @@ export const AccountingView: React.FC = () => {
   // =========================================================
   const [ledgerAccountFilter, setLedgerAccountFilter] = useState<string>('all');
   const [ledgerModuleFilter, setLedgerModuleFilter] = useState<string>('all');
-  const [ledgerStatusFilter, setLedgerStatusFilter] = useState<'all' | 'posted' | 'pending'>('all');
   const [ledgerSortDir, setLedgerSortDir] = useState<'desc' | 'asc'>('desc');
   const [ledgerSearch, setLedgerSearch] = useState('');
 
@@ -675,8 +722,7 @@ export const AccountingView: React.FC = () => {
     const matching = snapshot.generalLedgerLines.filter((line) => {
       if (selectedLedgerAccountIds && !selectedLedgerAccountIds.has(line.accountId)) return false;
       if (ledgerModuleFilter !== 'all' && line.sourceModule !== ledgerModuleFilter) return false;
-      if (ledgerStatusFilter === 'posted' && !line.isClosedPosted) return false;
-      if (ledgerStatusFilter === 'pending' && line.isClosedPosted) return false;
+      if (!line.isClosedPosted) return false;
       if (!q) return true;
       return (
         line.accountCode.toLowerCase().includes(q) ||
@@ -712,7 +758,6 @@ export const AccountingView: React.FC = () => {
     ledgerModuleFilter,
     ledgerSearch,
     ledgerSortDir,
-    ledgerStatusFilter,
     selectedLedgerAccount,
     selectedLedgerAccountIds,
     snapshot.generalLedgerLines,
@@ -722,19 +767,12 @@ export const AccountingView: React.FC = () => {
     const dec = currentTenant.settings.decimals;
     let totalDebit = 0;
     let totalCredit = 0;
-    let pendingCount = 0;
-    let pendingTotal = 0;
     for (const l of filteredGeneralLedger) {
       totalDebit += l.debit;
       totalCredit += l.credit;
-      if (!l.isClosedPosted) {
-        pendingCount += 1;
-        pendingTotal += l.pendingAmount || 0;
-      }
     }
     totalDebit = Number(totalDebit.toFixed(dec));
     totalCredit = Number(totalCredit.toFixed(dec));
-    pendingTotal = Number(pendingTotal.toFixed(dec));
     const netBalance = selectedLedgerAccount
       ? Number(
           (selectedLedgerAccount.normalBalance === 'debit'
@@ -745,9 +783,7 @@ export const AccountingView: React.FC = () => {
       : Number((totalDebit - totalCredit).toFixed(dec));
     return {
       count: filteredGeneralLedger.length,
-      postedCount: filteredGeneralLedger.length - pendingCount,
-      pendingCount,
-      pendingTotal,
+      postedCount: filteredGeneralLedger.length,
       totalDebit,
       totalCredit,
       netBalance,
@@ -757,7 +793,12 @@ export const AccountingView: React.FC = () => {
   // =========================================================
   // Dynamic COA-driven Receipt Voucher Form State
   // =========================================================
-  const [rcpNumber, setRcpNumber] = useState(() => generateVoucherRef('receipt'));
+  const [rcpNumber, setRcpNumber] = useState(() =>
+    generateVoucherRef(
+      'receipt',
+      accountingVouchers.map((v) => v.voucherNumber)
+    )
+  );
   const [rcpDate, setRcpDate] = useState(() => getTodayDateInput());
   const [rcpChannel, setRcpChannel] = useState<AccountingChannel>('cash');
   const [rcpFromAccountId, setRcpFromAccountId] = useState('coa_110301');
@@ -805,7 +846,12 @@ export const AccountingView: React.FC = () => {
   // =========================================================
   // Dynamic COA-driven Payment Voucher Form State
   // =========================================================
-  const [payNumber, setPayNumber] = useState(() => generateVoucherRef('payment'));
+  const [payNumber, setPayNumber] = useState(() =>
+    generateVoucherRef(
+      'payment',
+      accountingVouchers.map((v) => v.voucherNumber)
+    )
+  );
   const [payDate, setPayDate] = useState(() => getTodayDateInput());
   const [payChannel, setPayChannel] = useState<AccountingChannel>('cash');
   const [payFromAccountId, setPayFromAccountId] = useState('coa_110101');
@@ -844,7 +890,12 @@ export const AccountingView: React.FC = () => {
   // =========================================================
   // Dynamic COA-driven Journal Voucher Form State
   // =========================================================
-  const [jrnNumber, setJrnNumber] = useState(() => generateVoucherRef('journal'));
+  const [jrnNumber, setJrnNumber] = useState(() =>
+    generateVoucherRef(
+      'journal',
+      accountingVouchers.map((v) => v.voucherNumber)
+    )
+  );
   const [jrnDate, setJrnDate] = useState(() => getTodayDateInput());
   const [jrnPresetId, setJrnPresetId] = useState<string>(JOURNAL_PRESETS[0].id);
   const [jrnFromAccountId, setJrnFromAccountId] = useState<string>(JOURNAL_PRESETS[0].fromId);
@@ -887,6 +938,18 @@ export const AccountingView: React.FC = () => {
   const [vDateTo, setVDateTo] = useState('');
   const [previewVoucher, setPreviewVoucher] = useState<AccountingVoucher | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!previewVoucher && !reversingVoucher) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (reversingVoucher) setReversingVoucher(null);
+        else if (previewVoucher) setPreviewVoucher(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewVoucher, reversingVoucher]);
 
   const filteredVouchers = useMemo(() => {
     const q = vSearch.trim().toLowerCase();
@@ -971,7 +1034,7 @@ export const AccountingView: React.FC = () => {
 
     const created = addAccountingVoucher({
       branchId: targetBranchId,
-      voucherNumber: rcpNumber.trim() || generateVoucherRef('receipt'),
+      voucherNumber: rcpNumber.trim() || nextVoucherRef('receipt', rcpDate),
       type: 'receipt',
       channel,
       fromAccountId: fromNode.id,
@@ -991,7 +1054,9 @@ export const AccountingView: React.FC = () => {
     });
 
     if (created) {
-      setRcpNumber(generateVoucherRef('receipt'));
+      setRcpNumber(
+        generateVoucherRef('receipt', [...existingVoucherNumbers, created.voucherNumber], rcpDate)
+      );
       setRcpAmountInput('');
       setRcpPartyCustom('');
       setRcpSalesRepId('');
@@ -1062,7 +1127,7 @@ export const AccountingView: React.FC = () => {
 
     const created = addAccountingVoucher({
       branchId: targetBranchId,
-      voucherNumber: payNumber.trim() || generateVoucherRef('payment'),
+      voucherNumber: payNumber.trim() || nextVoucherRef('payment', payDate),
       type: 'payment',
       channel,
       fromAccountId: fromNode.id,
@@ -1082,7 +1147,9 @@ export const AccountingView: React.FC = () => {
     });
 
     if (created) {
-      setPayNumber(generateVoucherRef('payment'));
+      setPayNumber(
+        generateVoucherRef('payment', [...existingVoucherNumbers, created.voucherNumber], payDate)
+      );
       setPayAmountInput('');
       setPayPartyCustom('');
       setPaySalesRepId('');
@@ -1157,7 +1224,7 @@ export const AccountingView: React.FC = () => {
 
     const created = addAccountingVoucher({
       branchId: targetBranchId,
-      voucherNumber: jrnNumber.trim() || generateVoucherRef('journal'),
+      voucherNumber: jrnNumber.trim() || nextVoucherRef('journal', jrnDate),
       type: 'journal',
       channel,
       fromAccountId: fromNode.id,
@@ -1177,7 +1244,9 @@ export const AccountingView: React.FC = () => {
     });
 
     if (created) {
-      setJrnNumber(generateVoucherRef('journal'));
+      setJrnNumber(
+        generateVoucherRef('journal', [...existingVoucherNumbers, created.voucherNumber], jrnDate)
+      );
       setJrnAmountInput('');
       setJrnRef('');
       setJrnNotes('');
@@ -1419,6 +1488,15 @@ export const AccountingView: React.FC = () => {
               ))}
             </select>
           )}
+          {currentTenant.settings.accountingPeriodLockDate && (
+            <span
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 font-semibold tabular-nums"
+              title="لا يمكن إضافة أو عكس أو حذف قيود في أو قبل هذا التاريخ"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>فترة مقفلة حتى: {currentTenant.settings.accountingPeriodLockDate}</span>
+            </span>
+          )}
           <button
             type="button"
             onClick={() => setActiveTab('accounting_report')}
@@ -1430,36 +1508,11 @@ export const AccountingView: React.FC = () => {
         </div>
       </div>
 
-      {/* Shift Closing Policy & Date Filter Bar */}
+      {/* Date Filter Bar */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs no-print">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-bold text-slate-700 dark:text-slate-200">سياسة إقفال المبالغ بالأستاذ:</span>
-          <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5">
-            <button
-              type="button"
-              onClick={() => setShiftClosingMode('closed_only')}
-              className={`px-3 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5 transition-colors ${
-                shiftClosingMode === 'closed_only'
-                  ? 'bg-teal-700 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              <Lock className="w-3.5 h-3.5" />
-              <span>إقفال بإجماليات الورديات المغلقة فقط (معتمد)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShiftClosingMode('include_open')}
-              className={`px-3 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5 transition-colors ${
-                shiftClosingMode === 'include_open'
-                  ? 'bg-amber-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              <Unlock className="w-3.5 h-3.5" />
-              <span>معاينة حية شاملة للورديات المفتوحة</span>
-            </button>
-          </div>
+        <div className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
+          <Lock className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+          <span>يعرض العمليات المالية المعتمدة والورديات المغلقة فقط</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1492,34 +1545,6 @@ export const AccountingView: React.FC = () => {
           )}
         </div>
       </div>
-
-      {/* Pending Open Shifts Notice */}
-      {snapshot.pendingOpenShifts.count > 0 && shiftClosingMode === 'closed_only' && (
-        <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
-            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-            <span>
-              يوجد <strong>{snapshot.pendingOpenShifts.count}</strong> وردية مفتوحة حالياً (صافي مبيعات معلقة:{' '}
-              <strong className="tabular-nums">{formatMoney(snapshot.pendingOpenShifts.totalSalesNet)}</strong>
-              {snapshot.pendingOpenShifts.totalExpenses > 0 && (
-                <>
-                  {' '}
-                  · مصاريف وردية معلقة:{' '}
-                  <strong className="tabular-nums">{formatMoney(snapshot.pendingOpenShifts.totalExpenses)}</strong>
-                </>
-              )}
-              ) — لم تُغلق مبالغها في دفتر الأستاذ والحسابات الختامية بعد وسيتم ترحيل إجمالي كل وردية تلقائياً عند إغلاقها.
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShiftClosingMode('include_open')}
-            className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 shrink-0 no-print"
-          >
-            معاينة بالورديات المفتوحة
-          </button>
-        </div>
-      )}
 
       {/* =========================================================
           TAB 1: OVERVIEW (Liquidity + Shift-Grouped Latest Movements)
@@ -1682,7 +1707,7 @@ export const AccountingView: React.FC = () => {
               <div>
                 <span className="font-bold text-sm">أحدث الحركات المالية المربوطة من جميع أقسام النظام</span>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  تظهر عمليات نقاط البيع مجمّعة كـ <strong>إجماليات وردية</strong> فقط — ولا تُغلق مبالغ الورديات المفتوحة قبل إقفالها
+                  تظهر عمليات نقاط البيع مجمّعة كـ <strong>إجماليات الورديات المغلقة والمعتمدة</strong> فقط
                 </p>
               </div>
               <div className="flex items-center gap-3 text-xs">
@@ -1720,20 +1745,14 @@ export const AccountingView: React.FC = () => {
                   {snapshot.ledger.slice(0, 12).map((entry) => (
                     <tr
                       key={entry.id}
-                      className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/30 ${
-                        !entry.isPostedInLedger ? 'bg-amber-50/40 dark:bg-amber-950/10' : ''
-                      }`}
+                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
                     >
                       <td className="py-2 px-3 tabular-nums text-slate-500 whitespace-nowrap">
                         {formatDateTimeEn(entry.createdAt)}
                       </td>
                       <td className="py-2 px-3 whitespace-nowrap">
                         <div className="font-semibold">{entry.sourceLabel}</div>
-                        {entry.isShiftTotal && !entry.isPostedInLedger ? (
-                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                            معلق حتى إغلاق الوردية ({formatMoney(entry.pendingAmount || 0)})
-                          </span>
-                        ) : entry.isShiftTotal ? (
+                        {entry.isShiftTotal ? (
                           <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
                             وردية مقفولة ومعتمدة
                           </span>
@@ -1748,10 +1767,10 @@ export const AccountingView: React.FC = () => {
                       <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{entry.fromAccount}</td>
                       <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{entry.toAccount}</td>
                       <td className="py-2 px-3 tabular-nums font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-                        {!entry.isPostedInLedger ? '0 (معلق)' : entry.inflow > 0 ? formatMoney(entry.inflow) : '—'}
+                        {entry.inflow > 0 ? formatMoney(entry.inflow) : '—'}
                       </td>
                       <td className="py-2 px-3 tabular-nums font-bold text-rose-600 whitespace-nowrap">
-                        {!entry.isPostedInLedger ? '—' : entry.outflow > 0 ? formatMoney(entry.outflow) : '—'}
+                        {entry.outflow > 0 ? formatMoney(entry.outflow) : '—'}
                       </td>
                     </tr>
                   ))}
@@ -2714,76 +2733,123 @@ export const AccountingView: React.FC = () => {
           TAB 4A: ANALYTICAL CUSTOMERS (تحليلي العملاء — صفحة مستقلة)
          ========================================================= */}
       {(viewTab === 'analytical_customers' || viewTab === 'analytical') && canAnalytical && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-            <span className="font-bold text-sm">دفتر الأستاذ التحليلي للعملاء (الذمم المدينة)</span>
-            <span className="text-xs text-slate-500 tabular-nums">{snapshot.analytical.customers.length} عميل</span>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-right">
-              <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
-                <tr>
-                  <th className="py-2.5 px-3">العميل</th>
-                  <th className="py-2.5 px-3">الهاتف</th>
-                  <th className="py-2.5 px-3">مبيعات آجلة (مدين)</th>
-                  <th className="py-2.5 px-3">سندات قبض وتحصيل (دائن)</th>
-                  <th className="py-2.5 px-3">صافي الذمة المستحقة لنا</th>
-                  <th className="py-2.5 px-3 text-left no-print">تحصيل</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {snapshot.analytical.customers.map((c) => {
-                  const fullCust = customers.find((item) => item.id === c.customerId);
-                  const repName =
-                    fullCust?.salesRepName ||
-                    salesReps.find((r) => r.id === fullCust?.salesRepId)?.name;
-                  return (
-                    <tr key={c.customerId} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                      <td className="py-2.5 px-3 font-bold">
-                        <div>{c.customerName}</div>
-                        {(fullCust?.accountNumber || repName) && (
-                          <div className="text-[11px] font-normal text-slate-500">
-                            {fullCust?.accountNumber ? `حساب: ${fullCust.accountNumber}` : ''}
-                            {fullCust?.accountNumber && repName ? ' · ' : ''}
-                            {repName ? `المندوب: ${repName}` : ''}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular text-slate-500">{c.phone}</td>
-                      <td className="py-2.5 px-3 tabular-nums">{formatMoney(c.creditSales)}</td>
-                      <td className="py-2.5 px-3 tabular-nums text-emerald-700 dark:text-emerald-400">
-                        {formatMoney(c.receipts)}
-                      </td>
-                      <td
-                        className={`py-2.5 px-3 tabular-nums font-bold ${
-                          c.netReceivable > 0 ? 'text-amber-600' : c.netReceivable < 0 ? 'text-sky-700' : 'text-slate-400'
+        <div className="space-y-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <span className="font-bold text-sm">دفتر الأستاذ التحليلي للعملاء (الذمم المدينة)</span>
+              <span className="text-xs text-slate-500 tabular-nums">
+                {snapshot.analytical.customers.length} عميل — اضغط على أي عميل لفتح كشف حسابه ومراجعة المستندات
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-2.5 px-3">العميل</th>
+                    <th className="py-2.5 px-3">الهاتف</th>
+                    <th className="py-2.5 px-3">مبيعات آجلة (مدين)</th>
+                    <th className="py-2.5 px-3">سندات قبض وتحصيل (دائن)</th>
+                    <th className="py-2.5 px-3">صافي الذمة المستحقة لنا</th>
+                    <th className="py-2.5 px-3 text-left no-print">إجراءات</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {snapshot.analytical.customers.map((c) => {
+                    const fullCust = customers.find((item) => item.id === c.customerId);
+                    const repName =
+                      fullCust?.salesRepName ||
+                      salesReps.find((r) => r.id === fullCust?.salesRepId)?.name;
+                    const isSelected = selectedStatementCustomerId === c.customerId;
+                    return (
+                      <tr
+                        key={c.customerId}
+                        onClick={() => setSelectedStatementCustomerId(c.customerId)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'bg-teal-50/80 dark:bg-teal-950/40'
+                            : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
                         }`}
                       >
-                        {formatMoney(c.netReceivable)}
-                      </td>
-                      <td className="py-2.5 px-3 text-left no-print">
-                        {canReceipt && (
+                        <td className="py-2.5 px-3 font-bold">
+                          <div>{c.customerName}</div>
+                          {(fullCust?.accountNumber || repName) && (
+                            <div className="text-[11px] font-normal text-slate-500">
+                              {fullCust?.accountNumber ? `حساب: ${fullCust.accountNumber}` : ''}
+                              {fullCust?.accountNumber && repName ? ' · ' : ''}
+                              {repName ? `المندوب: ${repName}` : ''}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono-tabular text-slate-500">{c.phone}</td>
+                        <td className="py-2.5 px-3 tabular-nums">{formatMoney(c.creditSales)}</td>
+                        <td className="py-2.5 px-3 tabular-nums text-emerald-700 dark:text-emerald-400">
+                          {formatMoney(c.receipts)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-3 tabular-nums font-bold ${
+                            c.netReceivable > 0 ? 'text-amber-600' : c.netReceivable < 0 ? 'text-sky-700' : 'text-slate-400'
+                          }`}
+                        >
+                          {formatMoney(c.netReceivable)}
+                        </td>
+                        <td className="py-2.5 px-3 text-left no-print whitespace-nowrap space-x-3 space-x-reverse">
                           <button
                             type="button"
-                            onClick={() => {
-                              handleSelectRcpFromAccount('coa_110301');
-                              setRcpCustomerId(c.customerId);
-                              if (fullCust?.salesRepId) setRcpSalesRepId(fullCust.salesRepId);
-                              if (c.netReceivable > 0) setRcpAmountInput(String(c.netReceivable));
-                              switchViewTab('receipt');
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedStatementCustomerId(c.customerId);
                             }}
-                            className="text-emerald-700 dark:text-emerald-400 font-semibold hover:underline"
+                            className="text-teal-700 dark:text-teal-400 font-semibold hover:underline"
                           >
-                            سند قبض ←
+                            كشف الحساب
                           </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                          {canReceipt && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleSelectRcpFromAccount('coa_110301');
+                                setRcpCustomerId(c.customerId);
+                                if (fullCust?.salesRepId) setRcpSalesRepId(fullCust.salesRepId);
+                                if (c.netReceivable > 0) setRcpAmountInput(String(c.netReceivable));
+                                switchViewTab('receipt');
+                              }}
+                              className="text-emerald-700 dark:text-emerald-400 font-semibold hover:underline"
+                            >
+                              سند قبض ←
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
+
+          <CustomerStatementPanel
+            customerId={selectedStatementCustomerId}
+            onSelectCustomerId={setSelectedStatementCustomerId}
+            scopedInvoices={scopedInvoices}
+            scopedVouchers={scopedVouchers}
+            onCreateReceipt={
+              canReceipt
+                ? (custId, balance) => {
+                    const fullCust = customers.find((item) => item.id === custId);
+                    handleSelectRcpFromAccount('coa_110301');
+                    setRcpCustomerId(custId);
+                    if (fullCust?.salesRepId) setRcpSalesRepId(fullCust.salesRepId);
+                    if (balance > 0) setRcpAmountInput(String(balance));
+                    switchViewTab('receipt');
+                  }
+                : undefined
+            }
+            onCreateSalesReturn={() => {
+              setActiveTab('sales_returns');
+              setActiveSubTab('create');
+            }}
+          />
         </div>
       )}
 
@@ -2829,7 +2895,22 @@ export const AccountingView: React.FC = () => {
                     >
                       {formatMoney(sup.netPayable)}
                     </td>
-                    <td className="py-2.5 px-3 text-left no-print">
+                    <td className="py-2.5 px-3 text-left no-print whitespace-nowrap space-x-3 space-x-reverse">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          try {
+                            window.sessionStorage.setItem('mizan_selected_supplier_id', sup.supplierId);
+                          } catch {
+                            // ignore storage errors
+                          }
+                          setActiveTab('suppliers');
+                          setActiveSubTab('statement');
+                        }}
+                        className="text-teal-700 dark:text-teal-400 font-semibold hover:underline"
+                      >
+                        كشف الحساب
+                      </button>
                       {canPayment && (
                         <button
                           type="button"
@@ -2867,7 +2948,7 @@ export const AccountingView: React.FC = () => {
               <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
                 <tr>
                   <th className="py-2.5 px-3">الفرع (مركز التكلفة)</th>
-                  <th className="py-2.5 px-3">ورديات مغلقة / مفتوحة</th>
+                  <th className="py-2.5 px-3">الورديات المغلقة</th>
                   <th className="py-2.5 px-3">صافي المبيعات</th>
                   <th className="py-2.5 px-3">تكلفة المبيعات</th>
                   <th className="py-2.5 px-3">مجمل الربح</th>
@@ -2888,7 +2969,7 @@ export const AccountingView: React.FC = () => {
                       <span className="text-[11px] font-mono-tabular text-slate-400 mr-1.5">({br.branchCode})</span>
                     </td>
                     <td className="py-2.5 px-3 tabular-nums">
-                      {br.closedShiftCount} مغلقة / <span className="text-amber-600">{br.openShiftCount} مفتوحة</span>
+                      {br.closedShiftCount} مغلقة
                     </td>
                     <td className="py-2.5 px-3 tabular-nums font-semibold">{formatMoney(br.netSales)}</td>
                     <td className="py-2.5 px-3 tabular-nums">{formatMoney(br.cogs)}</td>
@@ -2948,15 +3029,9 @@ export const AccountingView: React.FC = () => {
                     </td>
                     <td className="py-2.5 px-3 font-semibold">{sh.userName}</td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
-                      {sh.isPostedInLedger ? (
-                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 font-semibold">
-                          {sh.status === 'closed' ? 'مغلقة ومقفولة بالأستاذ' : 'معاينة مفتوحة'}
-                        </span>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 font-semibold">
-                          مفتوحة (معلقة)
-                        </span>
-                      )}
+                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 font-semibold">
+                        مغلقة ومعتمدة بالأستاذ
+                      </span>
                     </td>
                     <td className="py-2.5 px-3 tabular-nums">{formatMoney(sh.openingCash)}</td>
                     <td className="py-2.5 px-3 tabular-nums font-bold">{formatMoney(sh.salesNet)}</td>
@@ -3051,11 +3126,6 @@ export const AccountingView: React.FC = () => {
                 <strong>قاعدة القيد في دفتر الأستاذ العام:</strong> جميع مبيعات ومرتجعات ومصروفات نقاط البيع تُقيد وتُغلق مبالغها في الأستاذ بإجمالي الوردية عند إقفالها فقط، بينما تُرحّل المشتريات وحركات المخازن والسندات المالية مباشرة.
               </span>
             </div>
-            {ledgerSummary.pendingCount > 0 && (
-              <span className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300 font-bold text-[11px] tabular-nums">
-                {ledgerSummary.pendingCount} حركة معلقة ({formatMoney(ledgerSummary.pendingTotal)})
-              </span>
-            )}
           </div>
 
           {/* Searchable Account Picker & Filter Bar */}
@@ -3108,17 +3178,8 @@ export const AccountingView: React.FC = () => {
                 </select>
               </div>
 
-              <div className="md:col-span-2">
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">حالة القيد</label>
-                <select
-                  value={ledgerStatusFilter}
-                  onChange={(e) => setLedgerStatusFilter(e.target.value as 'all' | 'posted' | 'pending')}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2"
-                >
-                  <option value="all">الكل (مقيد + معلق)</option>
-                  <option value="posted">المقيدة والمغلقة فقط</option>
-                  <option value="pending">الورديات المفتوحة المعلقة</option>
-                </select>
+              <div className="md:col-span-2 flex items-end pb-2 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                القيود المعتمدة فقط
               </div>
             </div>
 
@@ -3152,14 +3213,12 @@ export const AccountingView: React.FC = () => {
 
                 {(ledgerAccountFilter !== 'all' ||
                   ledgerModuleFilter !== 'all' ||
-                  ledgerStatusFilter !== 'all' ||
                   ledgerSearch.trim()) && (
                   <button
                     type="button"
                     onClick={() => {
                       setLedgerAccountFilter('all');
                       setLedgerModuleFilter('all');
-                      setLedgerStatusFilter('all');
                       setLedgerSearch('');
                     }}
                     className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 font-semibold hover:bg-rose-50 dark:hover:bg-rose-950/30"
@@ -3195,7 +3254,7 @@ export const AccountingView: React.FC = () => {
                           l.userName,
                           l.debit,
                           l.credit,
-                          l.isClosedPosted ? 'مقيد ومغلق' : `مفتوحة (معلق ${l.pendingAmount || 0})`,
+                          'مقيد ومعتمد',
                           l.runningBalance ?? '',
                         ]),
                         [
@@ -3251,7 +3310,6 @@ export const AccountingView: React.FC = () => {
                 </div>
                 <span className="text-[11px] text-slate-500 tabular-nums">
                   {ledgerSummary.postedCount} قيد مقيد
-                  {ledgerSummary.pendingCount > 0 ? ` · ${ledgerSummary.pendingCount} معلق` : ''}
                 </span>
               </div>
 
@@ -3295,7 +3353,7 @@ export const AccountingView: React.FC = () => {
                 <div className="text-slate-500">عدد سطور دفتر الأستاذ</div>
                 <div className="font-bold text-lg tabular-nums mt-1">{ledgerSummary.count}</div>
                 <div className="text-[11px] text-slate-400 mt-0.5">
-                  {ledgerSummary.postedCount} مقيد · {ledgerSummary.pendingCount} معلق
+                  {ledgerSummary.postedCount} قيد مقيد ومعتمد
                 </div>
               </div>
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5">
@@ -3356,9 +3414,7 @@ export const AccountingView: React.FC = () => {
                     filteredGeneralLedger.map((line, idx) => (
                       <tr
                         key={line.id}
-                        className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/30 ${
-                          !line.isClosedPosted ? 'bg-amber-50/50 dark:bg-amber-950/15' : ''
-                        }`}
+                        className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
                       >
                         <td className="py-2 px-3 tabular-nums text-slate-400">{idx + 1}</td>
                         <td className="py-2 px-3 tabular-nums text-slate-500 whitespace-nowrap">
@@ -3379,15 +3435,9 @@ export const AccountingView: React.FC = () => {
                         </td>
                         <td className="py-2 px-3 whitespace-nowrap">
                           <div className="font-semibold">{line.sourceLabel}</div>
-                          {line.isClosedPosted ? (
-                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 text-[11px] font-semibold">
-                              مقيد ومعتمد
-                            </span>
-                          ) : (
-                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 text-[11px] font-semibold">
-                              مفتوحة — معلق {formatMoney(line.pendingAmount || 0)}
-                            </span>
-                          )}
+                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 text-[11px] font-semibold">
+                            مقيد ومعتمد
+                          </span>
                         </td>
                         <td className="py-2 px-3 font-mono-tabular whitespace-nowrap">{line.referenceNo}</td>
                         <td className="py-2 px-3">{line.description}</td>
@@ -3904,12 +3954,53 @@ export const AccountingView: React.FC = () => {
       )}
 
       {/* =========================================================
-          TAB 8: JOURNAL VOUCHER (سند يومية ديناميكي من شجرة الحسابات)
+          TAB 8: JOURNAL VOUCHER (قيد بسيط أو مركّب متعدد السطور)
          ========================================================= */}
-      {viewTab === 'journal' && canJournal && (
+      {(viewTab === 'journal' || viewTab === 'journal_compound') && canJournal && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 text-xs max-w-5xl">
+          {viewTab === 'journal_compound' ? (
+            <CompoundJournalForm
+              branchId={targetBranchId}
+              decimals={currentTenant.settings.decimals}
+              existingVoucherNumbers={existingVoucherNumbers}
+              postingAccounts={postingAccounts}
+              groupAccounts={groupAccounts}
+              formatMoney={formatMoney}
+              onSubmit={(payload) => {
+                const totalDebit = payload.lines.reduce((s, l) => s + Number(l.debit || 0), 0);
+                const firstDebit = payload.lines.find((l) => l.debit > 0);
+                const firstCredit = payload.lines.find((l) => l.credit > 0);
+                const created = addAccountingVoucher({
+                  branchId: targetBranchId,
+                  voucherNumber: payload.voucherNumber,
+                  type: 'journal',
+                  channel: 'bank',
+                  fromAccountId: firstCredit?.accountId,
+                  toAccountId: firstDebit?.accountId,
+                  fromAccount: firstCredit ? `${firstCredit.accountCode || ''} · ${firstCredit.accountName}` : 'عدة حسابات دائنة',
+                  toAccount: firstDebit ? `${firstDebit.accountCode || ''} · ${firstDebit.accountName}` : 'عدة حسابات مدينة',
+                  category: payload.category,
+                  partyType: 'other',
+                  amount: Number(totalDebit.toFixed(currentTenant.settings.decimals)),
+                  referenceNo: payload.referenceNo,
+                  notes: payload.notes,
+                  createdAt: buildVoucherIsoTimestamp(payload.dateStr),
+                  status: 'posted',
+                  lines: payload.lines,
+                  attachmentName: payload.attachmentName,
+                  attachmentDataUrl: payload.attachmentDataUrl,
+                });
+                if (created) {
+                  setPreviewVoucher(created);
+                  return true;
+                }
+                return false;
+              }}
+            />
+          ) : (
         <form
           onSubmit={handleSubmitJournal}
-          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 text-xs max-w-4xl"
+          className="space-y-4"
         >
           <div className="p-3.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 flex items-center justify-between">
             <div>
@@ -4155,6 +4246,35 @@ export const AccountingView: React.FC = () => {
             </button>
           </div>
         </form>
+          )}
+        </div>
+      )}
+
+      {/* =========================================================
+          ADVANCED ACCOUNTING REPORTS (Aging, Cash Flow, VAT, Bank Recon)
+         ========================================================= */}
+      {(viewTab === 'aging' || viewTab === 'cashflow' || viewTab === 'vat' || viewTab === 'bank_recon') && (
+        <AdvancedAccountingReports
+          mode={viewTab}
+          tenant={currentTenant}
+          invoices={scopedInvoices}
+          purchases={scopedPurchases}
+          paymentMethods={paymentMethods}
+          snapshot={snapshot}
+          formatMoney={formatMoney}
+          onOpenSettings={() => setActiveTab('settings')}
+          onSaveBankReconciliation={(balance, reconciledIds) => {
+            updateTenantSettings({
+              ...currentTenant,
+              settings: {
+                ...currentTenant.settings,
+                bankStatementClosingBalance: balance,
+                bankReconciledLineIds: reconciledIds,
+              },
+            });
+            notifyToast('success', 'تم حفظ مطابقة كشف البنك بنجاح.');
+          }}
+        />
       )}
 
       {/* =========================================================
@@ -4259,8 +4379,25 @@ export const AccountingView: React.FC = () => {
                     </tr>
                   ) : (
                     filteredVouchers.map((v) => (
-                      <tr key={v.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                        <td className="py-2.5 px-3 font-mono-tabular font-bold whitespace-nowrap">{v.voucherNumber}</td>
+                      <tr key={v.id} className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/30 ${v.status === 'voided' ? 'opacity-60' : ''}`}>
+                        <td className="py-2.5 px-3 font-mono-tabular font-bold whitespace-nowrap">
+                          <div>{v.voucherNumber}</div>
+                          {v.status === 'voided' && (
+                            <span className="inline-block mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300 font-bold">
+                              ملغى بقيد عكسي
+                            </span>
+                          )}
+                          {v.status === 'draft' && (
+                            <span className="inline-block mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 font-bold">
+                              مسودة
+                            </span>
+                          )}
+                          {v.reversedVoucherId && (
+                            <span className="inline-block mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 font-semibold">
+                              قيد عكسي
+                            </span>
+                          )}
+                        </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
                           <span
                             className={`px-2 py-0.5 rounded font-semibold ${
@@ -4271,7 +4408,7 @@ export const AccountingView: React.FC = () => {
                                 : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
                             }`}
                           >
-                            {v.type === 'receipt' ? 'سند قبض' : v.type === 'payment' ? 'سند صرف' : 'سند يومية'}
+                            {v.type === 'receipt' ? 'سند قبض' : v.type === 'payment' ? 'سند صرف' : v.lines && v.lines.length >= 2 ? 'قيد مركّب' : 'سند يومية'}
                           </span>
                         </td>
                         <td className="py-2.5 px-3 tabular-nums text-slate-500 whitespace-nowrap">
@@ -4284,13 +4421,32 @@ export const AccountingView: React.FC = () => {
                           <div className="font-semibold">{v.category}</div>
                           {v.partyName && <div className="text-[11px] text-teal-700 dark:text-teal-400">{v.partyName}</div>}
                           {v.salesRepName && <div className="text-[11px] text-indigo-700 dark:text-indigo-400">المندوب: {v.salesRepName}</div>}
+                          {v.voidReason && <div className="text-[11px] text-rose-600">سبب الإلغاء: {v.voidReason}</div>}
                           {v.notes && <div className="text-[11px] text-slate-400">{v.notes}</div>}
+                          {v.attachmentDataUrl && (
+                            <a
+                              href={v.attachmentDataUrl}
+                              download={v.attachmentName || `voucher-${v.voucherNumber}`}
+                              className="inline-flex items-center gap-1 text-[11px] text-teal-700 dark:text-teal-400 hover:underline mt-0.5"
+                            >
+                              <Paperclip className="w-3 h-3" />
+                              <span>{v.attachmentName || 'مرفق'}</span>
+                            </a>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 text-[11px] text-slate-600 dark:text-slate-300">
-                          <div>من: {v.fromAccount}</div>
-                          <div>إلى: {v.toAccount}</div>
+                          {v.lines && v.lines.length >= 2 ? (
+                            <span className="font-semibold text-teal-700 dark:text-teal-400">
+                              {v.lines.length} سطور محاسبية
+                            </span>
+                          ) : (
+                            <>
+                              <div>من: {v.fromAccount}</div>
+                              <div>إلى: {v.toAccount}</div>
+                            </>
+                          )}
                         </td>
-                        <td className="py-2.5 px-3 tabular-nums font-bold whitespace-nowrap">
+                        <td className={`py-2.5 px-3 tabular-nums font-bold whitespace-nowrap ${v.status === 'voided' ? 'line-through text-slate-400' : ''}`}>
                           {formatMoney(v.amount)}
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">{v.userName}</td>
@@ -4304,6 +4460,20 @@ export const AccountingView: React.FC = () => {
                               <Eye className="w-3.5 h-3.5" />
                               <span>معاينة</span>
                             </button>
+                            {(canJournal || canDelete) && v.status !== 'voided' && !v.reversedVoucherId && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReversingVoucher(v);
+                                  setReverseReason('');
+                                }}
+                                className="text-amber-700 dark:text-amber-400 hover:underline inline-flex items-center gap-1 font-semibold"
+                                title="إلغاء بقيد عكسي مع حفظ سجل التدقيق"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>عكس</span>
+                              </button>
+                            )}
                             {canDelete && (
                               confirmDeleteId === v.id ? (
                                 <button
@@ -4343,12 +4513,21 @@ export const AccountingView: React.FC = () => {
           PRINTABLE VOUCHER PREVIEW MODAL
          ========================================================= */}
       {previewVoucher && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="معاينة وطباعة السند المحاسبي"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPreviewVoucher(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3"
+        >
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl">
             <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between no-print">
               <span className="font-bold text-sm">معاينة وطباعة السند المحاسبي</span>
               <button
                 type="button"
+                aria-label="إغلاق المعاينة"
                 onClick={() => setPreviewVoucher(null)}
                 className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
@@ -4428,6 +4607,50 @@ export const AccountingView: React.FC = () => {
                 </strong>
               </div>
 
+              {previewVoucher.lines && previewVoucher.lines.length >= 2 && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden">
+                  <table className="w-full text-[11px]">
+                    <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500">
+                      <tr>
+                        <th className="py-1.5 px-2 text-right">الحساب</th>
+                        <th className="py-1.5 px-2 text-left tabular-nums">مدين</th>
+                        <th className="py-1.5 px-2 text-left tabular-nums">دائن</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {previewVoucher.lines.map((l, idx) => (
+                        <tr key={`${l.accountId}_${idx}`}>
+                          <td className="py-1.5 px-2">{l.accountCode ? `${l.accountCode} · ` : ''}{l.accountName}</td>
+                          <td className="py-1.5 px-2 text-left tabular-nums text-emerald-700 dark:text-emerald-400">
+                            {l.debit > 0 ? formatMoney(l.debit) : '—'}
+                          </td>
+                          <td className="py-1.5 px-2 text-left tabular-nums text-rose-600">
+                            {l.credit > 0 ? formatMoney(l.credit) : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {previewVoucher.status === 'voided' && (
+                <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-semibold">
+                  هذا السند ملغى بقيد عكسي{previewVoucher.voidReason ? ` — السبب: ${previewVoucher.voidReason}` : ''}
+                </div>
+              )}
+
+              {previewVoucher.attachmentDataUrl && (
+                <a
+                  href={previewVoucher.attachmentDataUrl}
+                  download={previewVoucher.attachmentName || `voucher-${previewVoucher.voucherNumber}`}
+                  className="inline-flex items-center gap-1.5 text-teal-700 dark:text-teal-400 font-semibold hover:underline no-print"
+                >
+                  <Paperclip className="w-3.5 h-3.5" />
+                  <span>تحميل المرفق: {previewVoucher.attachmentName || 'مستند'}</span>
+                </a>
+              )}
+
               {previewVoucher.notes && (
                 <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300">
                   البيان: {previewVoucher.notes}
@@ -4457,6 +4680,87 @@ export const AccountingView: React.FC = () => {
                 إغلاق
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* =========================================================
+          ACCESSIBLE REVERSAL ENTRY MODAL
+         ========================================================= */}
+      {reversingVoucher && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="إنشاء قيد عكسي لإلغاء السند"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setReversingVoucher(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl text-xs">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <span className="font-bold text-sm flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
+                <RotateCcw className="w-4 h-4" />
+                <span>إلغاء السند بقيد عكسي</span>
+              </span>
+              <button
+                type="button"
+                aria-label="إغلاق"
+                onClick={() => setReversingVoucher(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const rev = reverseAccountingVoucher(reversingVoucher.id, reverseReason);
+                if (rev) {
+                  setReversingVoucher(null);
+                  setReverseReason('');
+                  setPreviewVoucher(rev);
+                }
+              }}
+              className="p-4 space-y-3"
+            >
+              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                سيتم إنشاء قيد عكسي تسلسلي (REV) يعكس أثر السند{' '}
+                <strong className="font-mono-tabular">{reversingVoucher.voucherNumber}</strong>{' '}
+                بمبلغ <strong className="tabular-nums">{formatMoney(reversingVoucher.amount)}</strong>{' '}
+                مع وسم السند الأصلي بـ «ملغى» للحفاظ على سلامة سجل التدقيق.
+              </p>
+              <div>
+                <label className="block mb-1 font-semibold text-slate-700 dark:text-slate-300">
+                  سبب الإلغاء / العكس *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={reverseReason}
+                  onChange={(e) => setReverseReason(e.target.value)}
+                  placeholder="مثال: خطأ في المبلغ أو اختيار حساب خاطئ"
+                  autoFocus
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setReversingVoucher(null)}
+                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold"
+                >
+                  تراجع
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold inline-flex items-center gap-1.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>اعتماد القيد العكسي</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

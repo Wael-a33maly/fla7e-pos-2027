@@ -10,17 +10,22 @@ import {
   BookOpen,
   Boxes,
   Briefcase,
+  Calendar,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
   ClipboardList,
   Clock,
+  Columns3,
   ExternalLink,
   FilePlus2,
   FileSpreadsheet,
   FileText,
   FolderTree,
+  Gift,
+  Hash,
   History,
   Image as ImageIcon,
   Landmark,
@@ -30,11 +35,15 @@ import {
   Pin,
   Printer,
   Receipt,
+  RotateCcw,
   Scale,
+  ScanBarcode,
   Search,
   Settings,
+  ShieldCheck,
   ShoppingBag,
   ShoppingCart,
+  Sparkles,
   Store,
   Ticket,
   TrendingUp,
@@ -108,6 +117,25 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         permission: 'invoice.view',
       },
       {
+        id: 'sales_return_view',
+        tab: 'sales_returns',
+        subTab: 'create',
+        isDefaultForTab: true,
+        label: 'فاتورة مرتجع مبيعات',
+        keywords: 'sales return مرتجع مبيعات استرجاع مردود',
+        icon: RotateCcw,
+        permission: 'pos.return',
+      },
+      {
+        id: 'sales_return_history',
+        tab: 'sales_returns',
+        subTab: 'history',
+        label: 'سجل مرتجعات المبيعات',
+        keywords: 'sales return history سجل مرتجعات مبيعات',
+        icon: History,
+        permission: 'pos.return',
+      },
+      {
         id: 'shifts_manage',
         tab: 'invoices',
         subTab: 'shifts',
@@ -124,6 +152,22 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         keywords: 'z report زد اقفال',
         icon: FileText,
         permission: 'invoice.view',
+      },
+      {
+        id: 'quotations_view',
+        tab: 'quotations',
+        label: 'عروض الأسعار والفواتير المبدئية',
+        keywords: 'quotation quote proforma عرض سعر مبدئية',
+        icon: FileText,
+        anyPermissions: ['quotations.view', 'quotations.manage', 'invoice.view'],
+      },
+      {
+        id: 'loyalty_view',
+        tab: 'loyalty',
+        label: 'برنامج الولاء والعملاء (CRM)',
+        keywords: 'loyalty crm points ولاء نقاط عملاء تذكير',
+        icon: Gift,
+        anyPermissions: ['loyalty.view', 'loyalty.manage', 'customers.manage'],
       },
       {
         id: 'expenses',
@@ -148,6 +192,15 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         label: 'لوحة الطلبات',
         keywords: 'online order طلب اونلاين متجر',
         icon: ShoppingBag,
+        permission: 'store.view',
+      },
+      {
+        id: 'store_fulfillment',
+        tab: 'store_admin',
+        subTab: 'fulfillment',
+        label: 'لوحة التجهيز (Kanban)',
+        keywords: 'kanban fulfillment تجهيز طلبات مراحل',
+        icon: Columns3,
         permission: 'store.view',
       },
       {
@@ -216,17 +269,35 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         tab: 'purchases',
         subTab: 'create',
         isDefaultForTab: true,
-        label: 'فاتورة مشتريات / مرتجع',
-        keywords: 'purchase شراء فاتورة مرتجع توريد',
+        label: 'فاتورة مشتريات',
+        keywords: 'purchase شراء فاتورة توريد',
         icon: FilePlus2,
+        permission: 'purchases.manage',
+      },
+      {
+        id: 'pur_return',
+        tab: 'purchases',
+        subTab: 'return',
+        label: 'مرتجع مشتريات',
+        keywords: 'purchase return مرتجع مشتريات مردود',
+        icon: RotateCcw,
+        permission: 'purchases.manage',
+      },
+      {
+        id: 'pur_orders',
+        tab: 'purchases',
+        subTab: 'orders',
+        label: 'أوامر الشراء والاستلام (PO)',
+        keywords: 'purchase order po grn امر شراء استلام',
+        icon: ClipboardList,
         permission: 'purchases.manage',
       },
       {
         id: 'pur_history',
         tab: 'purchases',
         subTab: 'history',
-        label: 'سجل المشتريات',
-        keywords: 'purchase history سجل فواتير شراء',
+        label: 'سجل المشتريات والمرتجعات',
+        keywords: 'purchase history سجل فواتير شراء مرتجعات',
         icon: History,
         permission: 'purchases.manage',
       },
@@ -238,7 +309,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         label: 'دليل الموردين والأرصدة',
         keywords: 'supplier موردين دليل ارصدة',
         icon: Users,
-        permission: 'purchases.manage',
+        anyPermissions: ['suppliers.view', 'suppliers.manage', 'purchases.manage'],
       },
       {
         id: 'sup_statement',
@@ -247,7 +318,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         label: 'كشف حساب المورد',
         keywords: 'supplier statement كشف حساب مورد',
         icon: FileText,
-        permission: 'purchases.manage',
+        anyPermissions: ['suppliers.view', 'suppliers.manage', 'purchases.manage'],
       },
     ],
   },
@@ -329,6 +400,33 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         icon: History,
         permission: 'warehouse.view',
       },
+      {
+        id: 'wh_stocktake',
+        tab: 'warehouse',
+        subTab: 'stocktake',
+        label: 'الجرد الفعلي بالباركود',
+        keywords: 'stocktake barcode جرد باركود كاميرا',
+        icon: ScanBarcode,
+        permission: 'warehouse.adjustment',
+      },
+      {
+        id: 'wh_batches',
+        tab: 'warehouse',
+        subTab: 'batches',
+        label: 'التشغيلات وتواريخ الصلاحية',
+        keywords: 'batch expiry صلاحية تشغيله انتهاء',
+        icon: Calendar,
+        permission: 'warehouse.view',
+      },
+      {
+        id: 'wh_serials',
+        tab: 'warehouse',
+        subTab: 'serials',
+        label: 'الأرقام التسلسلية والضمان',
+        keywords: 'serial imei warranty ضمان تسلسلي سيريال',
+        icon: Hash,
+        permission: 'warehouse.view',
+      },
     ],
   },
   {
@@ -344,7 +442,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         label: 'لوحة تحكم المناديب',
         keywords: 'sales rep مندوب لوحة',
         icon: BarChart3,
-        permission: 'sales_reps.view',
+        anyPermissions: ['sales_reps.view', 'sales_reps.view_own'],
       },
       {
         id: 'cat_sales_reps_manage',
@@ -362,7 +460,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         label: 'شرائح عمولة المناديب',
         keywords: 'commission عمولة شرائح',
         icon: Layers,
-        permission: 'sales_reps.manage',
+        anyPermissions: ['sales_reps.commissions', 'sales_reps.commissions_view', 'sales_reps.manage'],
       },
       {
         id: 'rep_sr_invoices',
@@ -371,7 +469,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         label: 'تقاطع الفواتير والمناديب',
         keywords: 'rep invoices فواتير مندوب',
         icon: FileSpreadsheet,
-        permission: 'sales_reps.view',
+        anyPermissions: ['sales_reps.view', 'sales_reps.view_own'],
       },
       {
         id: 'rep_sr_collections',
@@ -380,7 +478,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         label: 'حركة قبض المناديب',
         keywords: 'collection قبض تحصيل مندوب',
         icon: ArrowDownLeft,
-        permission: 'sales_reps.view',
+        anyPermissions: ['sales_reps.view', 'sales_reps.view_own'],
       },
       {
         id: 'rep_sr_reports',
@@ -389,7 +487,105 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         label: 'التقارير التحليلية للمناديب',
         keywords: 'rep report تقرير مندوب',
         icon: TrendingUp,
-        permission: 'sales_reps.view',
+        anyPermissions: ['sales_reps.view', 'sales_reps.view_own'],
+      },
+    ],
+  },
+  {
+    id: 'installments_group',
+    label: 'التقسيط والأقساط',
+    icon: Wallet,
+    children: [
+      {
+        id: 'inst_invoice',
+        tab: 'installments',
+        subTab: 'invoice',
+        label: 'فاتورة تقسيط جديدة',
+        keywords: 'installment invoice فاتورة تقسيط جديدة بيع بالتقسيط',
+        icon: FilePlus2,
+        anyPermissions: ['installments.manage', 'installments.create', 'pos.sell'],
+      },
+      {
+        id: 'inst_plans',
+        tab: 'installments',
+        subTab: 'plans',
+        isDefaultForTab: true,
+        label: 'خطط وجداول الأقساط',
+        keywords: 'installments plans تقسيط خطط جدول اقساط',
+        icon: ClipboardList,
+        anyPermissions: ['installments.view', 'installments.manage'],
+      },
+      {
+        id: 'inst_collect',
+        tab: 'installments',
+        subTab: 'collect',
+        label: 'تحصيل الأقساط',
+        keywords: 'installment collect تحصيل سداد قسط',
+        icon: Wallet,
+        anyPermissions: ['installments.manage', 'installments.collect', 'installments.bulk_collect', 'accounting.receipt'],
+      },
+      {
+        id: 'inst_create',
+        tab: 'installments',
+        subTab: 'create',
+        label: 'إنشاء خطة تقسيط لفاتورة',
+        keywords: 'installment create تقسيط فاتورة خطة جديدة',
+        icon: FilePlus2,
+        anyPermissions: ['installments.manage', 'installments.create', 'pos.sell'],
+      },
+      {
+        id: 'inst_overdue',
+        tab: 'installments',
+        subTab: 'overdue',
+        label: 'الأقساط المتأخرة',
+        keywords: 'overdue installments اقساط متاخرة',
+        icon: AlertTriangle,
+        anyPermissions: ['installments.view', 'installments.reports', 'installments.manage'],
+      },
+      {
+        id: 'inst_paid',
+        tab: 'installments',
+        subTab: 'paid',
+        label: 'الأقساط المدفوعة',
+        keywords: 'paid installments اقساط مدفوعة مسددة',
+        icon: CheckCircle2,
+        anyPermissions: ['installments.view', 'installments.reports', 'installments.manage'],
+      },
+      {
+        id: 'inst_due_month',
+        tab: 'installments',
+        subTab: 'due_month',
+        label: 'أقساط الشهر المستحقة',
+        keywords: 'due month installments اقساط الشهر مستحقة',
+        icon: Calendar,
+        anyPermissions: ['installments.view', 'installments.reports', 'installments.manage'],
+      },
+      {
+        id: 'inst_rep_summary',
+        tab: 'installments',
+        subTab: 'rep_summary',
+        label: 'تقرير المناديب والأقساط',
+        keywords: 'rep installments تقرير المناديب والاقساط',
+        icon: Users,
+        anyPermissions: ['installments.view', 'installments.reports', 'sales_reps.view', 'sales_reps.view_own'],
+      },
+      {
+        id: 'inst_rep_overdue',
+        tab: 'installments',
+        subTab: 'rep_overdue',
+        label: 'الأقساط المتأخرة للمناديب',
+        keywords: 'rep overdue متاخرة للمناديب',
+        icon: Clock,
+        anyPermissions: ['installments.view', 'installments.reports', 'sales_reps.view', 'sales_reps.view_own'],
+      },
+      {
+        id: 'inst_rep_collections',
+        tab: 'installments',
+        subTab: 'rep_collections',
+        label: 'تقرير التحصيل للمناديب',
+        keywords: 'rep collections تقرير التحصيل للمناديب',
+        icon: UserCheck,
+        anyPermissions: ['installments.view', 'installments.reports', 'sales_reps.view', 'sales_reps.view_own'],
       },
     ],
   },
@@ -430,9 +626,18 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         id: 'acc_journal',
         tab: 'accounting',
         subTab: 'journal',
-        label: 'سند يومية',
-        keywords: 'journal قيد يومية',
+        label: 'سند يومية (بسيط)',
+        keywords: 'journal قيد يومية بسيط',
         icon: ArrowLeftRight,
+        permission: 'accounting.journal',
+      },
+      {
+        id: 'acc_journal_compound',
+        tab: 'accounting',
+        subTab: 'journal_compound',
+        label: 'قيد يومية مركّب',
+        keywords: 'compound journal قيد مركب متعدد اسطر',
+        icon: Layers,
         permission: 'accounting.journal',
       },
       {
@@ -474,9 +679,9 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         id: 'acc_closing',
         tab: 'accounting',
         subTab: 'closing_trading',
-        label: 'الحسابات الختامية والميزان',
+        label: 'القوائم الختامية والتقارير المتقدمة',
         icon: FileSpreadsheet,
-        permission: 'accounting.closing_reports',
+        anyPermissions: ['accounting.closing_reports', 'accounting.view'],
         children: [
           {
             id: 'acc_close_trading',
@@ -514,16 +719,52 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
             icon: Scale,
             permission: 'accounting.closing_reports',
           },
+          {
+            id: 'acc_cashflow',
+            tab: 'accounting',
+            subTab: 'cashflow',
+            label: 'التدفقات النقدية',
+            keywords: 'cashflow cash flow تدفقات نقدية',
+            icon: Wallet,
+            anyPermissions: ['accounting.closing_reports', 'accounting.view'],
+          },
+          {
+            id: 'acc_vat',
+            tab: 'accounting',
+            subTab: 'vat',
+            label: 'الإقرار الضريبي',
+            keywords: 'vat tax ضريبة اقرار ضريبي',
+            icon: Receipt,
+            anyPermissions: ['accounting.closing_reports', 'accounting.view'],
+          },
+          {
+            id: 'acc_bank_recon',
+            tab: 'accounting',
+            subTab: 'bank_recon',
+            label: 'مطابقة البنك',
+            keywords: 'bank reconciliation مطابقة بنك تسوية بنكية',
+            icon: ClipboardCheck,
+            anyPermissions: ['accounting.closing_reports', 'accounting.view'],
+          },
         ],
       },
       {
         id: 'acc_analytical',
         tab: 'accounting',
         subTab: 'analytical_customers',
-        label: 'الحسابات التحليلية',
+        label: 'الحسابات التحليلية والديون',
         icon: Layers,
-        permission: 'accounting.analytical',
+        anyPermissions: ['accounting.analytical', 'accounting.view'],
         children: [
+          {
+            id: 'acc_aging',
+            tab: 'accounting',
+            subTab: 'aging',
+            label: 'أعمار الديون',
+            keywords: 'aging debt اعمار ديون متأخرة',
+            icon: Calendar,
+            anyPermissions: ['accounting.analytical', 'accounting.view'],
+          },
           {
             id: 'acc_ana_customers',
             tab: 'accounting',
@@ -619,9 +860,18 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         id: 'cat_customers',
         tab: 'catalog',
         subTab: 'customers',
-        label: 'العملاء',
-        keywords: 'customer عميل عملاء',
+        label: 'قائمة العملاء',
+        keywords: 'customer عميل عملاء قائمة',
         icon: Users,
+        anyPermissions: ['customers.view', 'customers.manage'],
+      },
+      {
+        id: 'cat_customer_create',
+        tab: 'catalog',
+        subTab: 'customers_new',
+        label: 'إضافة عميل جديد',
+        keywords: 'new customer عميل جديد اضافة عميل',
+        icon: UserPlus,
         permission: 'customers.manage',
       },
       {
@@ -631,7 +881,7 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         label: 'تعريف مورد جديد',
         keywords: 'new supplier مورد جديد اضافة مورد',
         icon: UserPlus,
-        permission: 'purchases.manage',
+        anyPermissions: ['suppliers.manage', 'purchases.manage'],
       },
     ],
   },
@@ -659,10 +909,87 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
       {
         id: 'rep_warehouse',
         tab: 'warehouse_report',
+        subTab: 'summary',
         label: 'تقارير المخازن والنفاد',
-        keywords: 'warehouse inventory alerts تقرير مخازن نفاد سالب',
         icon: Warehouse,
         anyPermissions: ['warehouse.view', 'reports.view'],
+        children: [
+          {
+            id: 'rep_wh_summary',
+            tab: 'warehouse_report',
+            subTab: 'summary',
+            isDefaultForTab: true,
+            label: 'ملخص وتقييم المخازن',
+            keywords: 'warehouse summary تقييم مخازن',
+            icon: Warehouse,
+            anyPermissions: ['warehouse.view', 'reports.view'],
+          },
+          {
+            id: 'rep_wh_items',
+            tab: 'warehouse_report',
+            subTab: 'items',
+            label: 'حركة الأصناف التفصيلية',
+            keywords: 'warehouse items حركة اصناف',
+            icon: Boxes,
+            anyPermissions: ['warehouse.view', 'reports.view'],
+          },
+          {
+            id: 'rep_wh_transfers',
+            tab: 'warehouse_report',
+            subTab: 'transfers',
+            label: 'تقرير التحويلات بين المخازن',
+            keywords: 'warehouse transfers تحويلات مخازن',
+            icon: ArrowLeftRight,
+            anyPermissions: ['warehouse.view', 'reports.view'],
+          },
+          {
+            id: 'rep_wh_alerts',
+            tab: 'warehouse_report',
+            subTab: 'alerts',
+            label: 'تنبيهات النفاد والسالب',
+            keywords: 'warehouse alerts تنبيه نفاد سالب',
+            icon: AlertTriangle,
+            anyPermissions: ['warehouse.view', 'reports.view'],
+          },
+        ],
+      },
+      {
+        id: 'rep_smart_analytics',
+        tab: 'smart_analytics',
+        subTab: 'abc',
+        label: 'التحليلات الذكية',
+        icon: Sparkles,
+        anyPermissions: ['analytics.view', 'reports.view'],
+        children: [
+          {
+            id: 'rep_sa_abc',
+            tab: 'smart_analytics',
+            subTab: 'abc',
+            isDefaultForTab: true,
+            label: 'تحليل ABC للأصناف',
+            keywords: 'abc pareto باريتو',
+            icon: BarChart3,
+            anyPermissions: ['analytics.view', 'reports.view'],
+          },
+          {
+            id: 'rep_sa_forecast',
+            tab: 'smart_analytics',
+            subTab: 'forecast',
+            label: 'توقعات نفاد المخزون',
+            keywords: 'forecast stockout نفاد إعادة طلب',
+            icon: AlertTriangle,
+            anyPermissions: ['analytics.view', 'reports.view'],
+          },
+          {
+            id: 'rep_sa_margins',
+            tab: 'smart_analytics',
+            subTab: 'margins',
+            label: 'مراقبة هامش الربح',
+            keywords: 'margin profit هامش ربح',
+            icon: ShieldCheck,
+            anyPermissions: ['analytics.view', 'reports.view'],
+          },
+        ],
       },
     ],
   },
@@ -697,10 +1024,31 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
       {
         id: 'sys_users',
         tab: 'users',
+        subTab: 'users',
         label: 'المستخدمون والصلاحيات',
-        keywords: 'user role permission مستخدم صلاحيات',
         icon: Users,
         permission: 'users.manage',
+        children: [
+          {
+            id: 'sys_users_list',
+            tab: 'users',
+            subTab: 'users',
+            isDefaultForTab: true,
+            label: 'المستخدمون وحسابات الفروع',
+            keywords: 'user role permission مستخدم صلاحيات',
+            icon: Users,
+            permission: 'users.manage',
+          },
+          {
+            id: 'sys_role_templates',
+            tab: 'users',
+            subTab: 'templates',
+            label: 'قوالب الصلاحيات والأدوار',
+            keywords: 'role template قوالب صلاحيات ادوار',
+            icon: Layers,
+            permission: 'tenant.super_admin',
+          },
+        ],
       },
       {
         id: 'sys_notifications',
@@ -719,12 +1067,68 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         permission: 'api.manage',
       },
       {
+        id: 'sys_audit_log',
+        tab: 'audit_log',
+        label: 'مركز التدقيق وسجل النشاط',
+        keywords: 'audit log security تدقيق سجل نشاط رقابة',
+        icon: ShieldCheck,
+        anyPermissions: ['audit_log.view', 'settings.manage'],
+      },
+      {
         id: 'sys_settings',
         tab: 'settings',
+        subTab: 'company',
         label: 'الإعدادات العامة',
-        keywords: 'settings اعدادات شركة دفع ضريبة استضافة',
         icon: Settings,
-        permission: 'settings.manage',
+        anyPermissions: ['settings.manage', 'settings.company', 'settings.invoicing', 'settings.payments', 'settings.hosting', 'settings.security', 'tenant.super_admin'],
+        children: [
+          {
+            id: 'set_company',
+            tab: 'settings',
+            subTab: 'company',
+            isDefaultForTab: true,
+            label: 'بيانات الشركة والشعار',
+            keywords: 'company logo شركة شعار هوية',
+            icon: Store,
+            anyPermissions: ['settings.company', 'settings.manage'],
+          },
+          {
+            id: 'set_printing',
+            tab: 'settings',
+            subTab: 'printing',
+            label: 'الفواتير والورق والهوامش',
+            keywords: 'printing paper margins ورق هوامش طباعة فاتورة',
+            icon: Printer,
+            anyPermissions: ['settings.invoicing', 'settings.manage'],
+          },
+          {
+            id: 'set_pos_sales',
+            tab: 'settings',
+            subTab: 'pos_sales',
+            label: 'المبيعات وطرق الدفع والضريبة',
+            keywords: 'payments tax ضريبة دفع مبيعات',
+            icon: Wallet,
+            anyPermissions: ['settings.payments', 'settings.manage'],
+          },
+          {
+            id: 'set_hosting',
+            tab: 'settings',
+            subTab: 'hosting',
+            label: 'حزمة الاستضافة وقاعدة البيانات',
+            keywords: 'hosting backup database استضافة قاعدة بيانات نسخة',
+            icon: Package,
+            anyPermissions: ['settings.hosting', 'tenant.super_admin'],
+          },
+          {
+            id: 'set_security',
+            tab: 'settings',
+            subTab: 'security',
+            label: 'الأمان والجلسات',
+            keywords: 'security session امان جلسات تدقيق',
+            icon: ShieldCheck,
+            anyPermissions: ['settings.security', 'settings.manage'],
+          },
+        ],
       },
     ],
   },
@@ -806,6 +1210,23 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     setPinnedIds(Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []);
   }, [pinsStorageKey]);
 
+  // Sidebar view mode: compact cashier vs full admin
+  const modeStorageKey = buildScopedStorageKey('sidebar_mode', currentTenant.id, currentUser.id);
+  const [sidebarMode, setSidebarMode] = useState<'admin' | 'cashier'>(() => {
+    const saved = readStorageJson<string>(modeStorageKey, 'admin');
+    return saved === 'cashier' ? 'cashier' : 'admin';
+  });
+
+  useEffect(() => {
+    const saved = readStorageJson<string>(modeStorageKey, 'admin');
+    setSidebarMode(saved === 'cashier' ? 'cashier' : 'admin');
+  }, [modeStorageKey]);
+
+  const toggleSidebarMode = (next: 'admin' | 'cashier') => {
+    setSidebarMode(next);
+    writeStorageJson(modeStorageKey, next);
+  };
+
   const togglePin = (itemId: string) => {
     setPinnedIds((prev) => {
       let next: string[];
@@ -823,10 +1244,10 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     });
   };
 
-  // Ctrl+K / Cmd+K focuses sidebar quick search
+  // Alt+/ focuses sidebar quick search (Ctrl+K opens Global Command Palette)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (e.altKey && e.key === '/') {
         e.preventDefault();
         if (collapsed && onToggleCollapse && window.innerWidth >= 1024) {
           onToggleCollapse();
@@ -935,12 +1356,24 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       )
       .filter((item) => !item.children || item.children.length > 0);
 
+  const CASHIER_ALLOWED_GROUPS = useMemo(
+    () => new Set(['pos_ops', 'sales_shifts', 'store_group']),
+    []
+  );
+
+  const installmentsEnabled = Boolean(currentTenant.settings.installmentsEnabled);
+
   const visibleCategories = useMemo(() => {
-    return TREE_CATEGORIES.map((group) => ({
-      ...group,
-      children: filterLeafItems(group.children),
-    })).filter((group) => group.children.length > 0);
-  }, [can]);
+    return TREE_CATEGORIES.filter((group) => {
+      if (group.id === 'installments_group' && !installmentsEnabled) return false;
+      return sidebarMode === 'cashier' ? CASHIER_ALLOWED_GROUPS.has(group.id) : true;
+    })
+      .map((group) => ({
+        ...group,
+        children: filterLeafItems(group.children),
+      }))
+      .filter((group) => group.children.length > 0);
+  }, [CASHIER_ALLOWED_GROUPS, can, installmentsEnabled, sidebarMode]);
 
   // Flat list of accessible leaf entries for quick search & pinned favorites
   const flatLeaves = useMemo<FlatLeafEntry[]>(() => {
@@ -994,8 +1427,9 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     if (item.children && item.children.length > 0) {
       return item.children.some((sub) => isLeafActive(sub));
     }
-    if (item.tab === 'warehouse_report' && activeTab === 'inventory_report') return true;
-    if (item.tab !== activeTab) return false;
+    const matchesTab =
+      item.tab === activeTab || (item.tab === 'warehouse_report' && activeTab === 'inventory_report');
+    if (!matchesTab) return false;
     if (!item.subTab) return true;
     if (activeSubTab) {
       if (activeSubTab === 'analytical' && item.subTab === 'analytical_customers') return true;
@@ -1237,21 +1671,49 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
               </button>
             ) : (
               <kbd className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-mono-tabular px-1 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-500 border border-slate-300/60 dark:border-slate-700">
-                Ctrl+K
+                Alt+/
               </kbd>
             )}
           </div>
 
           {!searchQuery && (
-            <div className="px-0.5 flex items-center justify-between text-[11px] text-slate-400">
-              <span className="font-semibold">القائمة الرئيسية</span>
-              <button
-                type="button"
-                onClick={collapseAll}
-                className="text-teal-700 dark:text-teal-400 font-semibold hover:underline"
-              >
-                طي الكل
-              </button>
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => toggleSidebarMode('cashier')}
+                  className={`py-1 rounded-md transition-colors ${
+                    sidebarMode === 'cashier'
+                      ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm'
+                      : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+                  }`}
+                >
+                  وضع الكاشير
+                </button>
+                <button
+                  type="button"
+                  onClick={() => toggleSidebarMode('admin')}
+                  className={`py-1 rounded-md transition-colors ${
+                    sidebarMode === 'admin'
+                      ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm'
+                      : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+                  }`}
+                >
+                  وضع الإدارة
+                </button>
+              </div>
+              <div className="px-0.5 flex items-center justify-between text-[11px] text-slate-400">
+                <span className="font-semibold">
+                  {sidebarMode === 'cashier' ? 'القائمة المختصرة' : 'القائمة الكاملة'}
+                </span>
+                <button
+                  type="button"
+                  onClick={collapseAll}
+                  className="text-teal-700 dark:text-teal-400 font-semibold hover:underline"
+                >
+                  طي الكل
+                </button>
+              </div>
             </div>
           )}
         </div>

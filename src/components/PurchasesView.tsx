@@ -4,25 +4,32 @@ import {
   Barcode,
   Calendar,
   Check,
+  ClipboardList,
   Download,
   Edit3,
   Eye,
+  ExternalLink,
   FilePlus2,
   History,
+  Lock,
   Minus,
   Plus,
   Printer,
   RotateCcw,
   Search,
   Trash2,
+  User,
   X,
 } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
 import { Product, ProductVariant, PurchaseInvoice } from '../types/pos';
 import { formatDateEn, formatDateTimeEn, formatTimeEn } from '../utils/formatters';
+import { isDateInLockedPeriod } from '../utils/accountingCore';
+import { computeVoucherSupplierApDelta } from '../utils/partyLedgerHelpers';
 import { BarcodeSvg } from './BarcodeSvg';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { printDocument } from '../utils/print';
+import { PurchaseOrdersPanel } from './purchases/PurchaseOrdersPanel';
 
 type DraftItem = PurchaseInvoice['items'][number] & {
   barcode?: string;
@@ -36,7 +43,12 @@ interface SearchableVariantOption {
 }
 
 const generateRefNo = (type: 'purchase' | 'purchase_return') =>
-  `${type === 'purchase' ? 'PO' : 'PR'}-${Math.floor(10000 + Math.random() * 90000)}`;
+  `${type === 'purchase' ? 'PUR' : 'PR'}-${Math.floor(10000 + Math.random() * 90000)}`;
+
+const getTodayIso = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
 
@@ -53,6 +65,7 @@ export const PurchasesView: React.FC = () => {
     products,
     suppliers,
     purchases,
+    accountingVouchers,
     formatMoney,
     addPurchase,
     updatePurchase,
@@ -60,26 +73,135 @@ export const PurchasesView: React.FC = () => {
     notifyToast,
     activeSubTab,
     setActiveSubTab,
+    navigateTo,
   } = usePos();
 
   const canManagePurchases = can('purchases.manage');
   const canDeletePurchases = can('purchases.delete');
 
   const decimals = currentTenant.settings.decimals;
+  const lockedUntilDate = currentTenant.settings.accountingPeriodLockDate || '';
 
-  // Sub-tabs under المشتريات
-  const [activeViewTab, setActiveViewTab] = useState<'create' | 'history'>('create');
+  // Sub-tabs under المشتريات (strictly separated Purchase vs. Return)
+  const [activeViewTab, setActiveViewTab] = useState<'create' | 'return' | 'history' | 'orders'>('create');
 
+  // Create / Edit / Return Purchase Form State
+  const [editingPurchase, setEditingPurchase] = useState<PurchaseInvoice | null>(null);
+  const [returnSourceRef, setReturnSourceRef] = useState<string | null>(null);
+  const [purType, setPurType] = useState<'purchase' | 'purchase_return'>('purchase');
+  const [purDate, setPurDate] = useState<string>(() => getTodayIso());
+  const [purNotes, setPurNotes] = useState<string>('');
+  const [purReferenceNo, setPurReferenceNo] = useState(() => generateRefNo('purchase'));
+  const [purBranchId, setPurBranchId] = useState(currentBranch.id);
+  const [purWarehouseId, setPurWarehouseId] = useState<string>(
+    () => resolveDefaultWarehouseForBranch(warehouses, currentBranch.id)?.id || ''
+  );
+  const [purSupplierId, setPurSupplierId] = useState(suppliers[0]?.id || '');
+  const [supplierSearch, setSupplierSearch] = useState('');
+  const [supplierDropdownOpen, setSupplierDropdownOpen] = useState(false);
+  const supplierPickerRef = useRef<HTMLDivElement | null>(null);
+  const [draftItems, setDraftItems] = useState<DraftItem[]>([]);
+  const [purPaid, setPurPaid] = useState('0');
+  const [paidManuallyEdited, setPaidManuallyEdited] = useState(false);
+  const [pendingPrintAfterSave, setPendingPrintAfterSave] = useState(false);
+  const printAfterSaveRef = useRef(false);
+
+  // Sync activeViewTab from sidebar / command palette navigation
   useEffect(() => {
-    if (activeSubTab === 'create' || activeSubTab === 'history') {
+    if (
+      activeSubTab === 'create' ||
+      activeSubTab === 'return' ||
+      activeSubTab === 'history' ||
+      activeSubTab === 'orders'
+    ) {
       setActiveViewTab(activeSubTab);
+      if (activeSubTab === 'create' && !editingPurchase) {
+        setPurType('purchase');
+        setReturnSourceRef(null);
+        setPurReferenceNo((prev) => (prev.startsWith('PUR-') ? prev : generateRefNo('purchase')));
+      } else if (activeSubTab === 'return' && !editingPurchase) {
+        setPurType('purchase_return');
+        setPurReferenceNo((prev) => (prev.startsWith('PR-') ? prev : generateRefNo('purchase_return')));
+      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSubTab]);
 
-  const switchViewTab = (next: 'create' | 'history') => {
-    setActiveViewTab(next);
-    setActiveSubTab(next);
-  };
+  // Close supplier search dropdown on outside click
+  useEffect(() => {
+    if (!supplierDropdownOpen) return;
+    const onDocClick = (ev: MouseEvent) => {
+      if (supplierPickerRef.current && !supplierPickerRef.current.contains(ev.target as Node)) {
+        setSupplierDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [supplierDropdownOpen]);
+
+  // Live computed supplier account balances (matching SuppliersView & Accounting Engine)
+  const supplierAccountMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        openingBalance: number;
+        totalPurchases: number;
+        totalReturns: number;
+        totalPaid: number;
+        currentBalance: number;
+      }
+    >();
+    const scopedPur = purchases.filter((p) => canAccessRecord({ userId: p.userId, branchId: p.branchId }));
+    const scopedV = accountingVouchers.filter(
+      (v) =>
+        v.status !== 'draft' &&
+        Boolean(v.partyId) &&
+        (v.partyType === 'supplier' || computeVoucherSupplierApDelta(v) !== 0) &&
+        canAccessRecord({ userId: v.userId, branchId: v.branchId })
+    );
+    for (const s of suppliers) {
+      const tx = scopedPur.filter((p) => p.supplierId === s.id);
+      const vList = scopedV.filter((v) => v.partyId === s.id);
+      const totalPurchases = tx.filter((p) => p.type === 'purchase').reduce((sum, p) => sum + p.totalAmount, 0);
+      const totalReturns = tx.filter((p) => p.type === 'purchase_return').reduce((sum, p) => sum + p.totalAmount, 0);
+      const purchasePaid =
+        tx.filter((p) => p.type === 'purchase').reduce((sum, p) => sum + p.paidAmount, 0) -
+        tx.filter((p) => p.type === 'purchase_return').reduce((sum, p) => sum + p.paidAmount, 0);
+      const netVoucherDelta = vList.reduce((sum, v) => sum + computeVoucherSupplierApDelta(v), 0);
+      const totalPaid = purchasePaid - netVoucherDelta;
+      const currentBalance = s.openingBalance + totalPurchases - totalReturns - purchasePaid + netVoucherDelta;
+      map.set(s.id, { openingBalance: s.openingBalance, totalPurchases, totalReturns, totalPaid, currentBalance });
+    }
+    return map;
+  }, [accountingVouchers, canAccessRecord, purchases, suppliers]);
+
+  const selectedSupplier = useMemo(
+    () => suppliers.find((s) => s.id === purSupplierId) || null,
+    [purSupplierId, suppliers]
+  );
+
+  const selectedSupplierAccount = selectedSupplier ? supplierAccountMap.get(selectedSupplier.id) || null : null;
+
+  const matchingSuppliers = useMemo(() => {
+    const q = supplierSearch.trim().toLowerCase();
+    if (!q) return suppliers;
+    return suppliers.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        (s.phone || '').toLowerCase().includes(q) ||
+        (s.taxNumber || '').toLowerCase().includes(q) ||
+        s.id.toLowerCase().includes(q)
+    );
+  }, [supplierSearch, suppliers]);
+
+  const recentBranchPurchasesForReturn = useMemo(
+    () =>
+      purchases
+        .filter((p) => p.type === 'purchase' && canAccessRecord({ userId: p.userId, branchId: p.branchId }))
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .slice(0, 40),
+    [canAccessRecord, purchases]
+  );
 
   // Modals & row states
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -97,23 +219,33 @@ export const PurchasesView: React.FC = () => {
   const [supplierFilter, setSupplierFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'oldest' | 'amount_desc' | 'amount_asc' | 'remaining_desc'>('newest');
 
-  // Create / Edit / Return Purchase Form State
-  const [editingPurchase, setEditingPurchase] = useState<PurchaseInvoice | null>(null);
-  const [returnSourceRef, setReturnSourceRef] = useState<string | null>(null);
-  const [purType, setPurType] = useState<'purchase' | 'purchase_return'>('purchase');
-  const [purReferenceNo, setPurReferenceNo] = useState(() => generateRefNo('purchase'));
-  const [purBranchId, setPurBranchId] = useState(currentBranch.id);
-  const [purWarehouseId, setPurWarehouseId] = useState<string>(
-    () => resolveDefaultWarehouseForBranch(warehouses, currentBranch.id)?.id || ''
-  );
-  const [purSupplierId, setPurSupplierId] = useState(suppliers[0]?.id || '');
-  const [draftItems, setDraftItems] = useState<DraftItem[]>([]);
-  const [purPaid, setPurPaid] = useState('0');
-  const [paidManuallyEdited, setPaidManuallyEdited] = useState(false);
-
   // Barcode / Product Search state
   const [itemQuery, setItemQuery] = useState('');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const isDateLocked = useMemo(
+    () => Boolean(lockedUntilDate && isDateInLockedPeriod(purDate, lockedUntilDate)),
+    [lockedUntilDate, purDate]
+  );
+
+  const switchViewTab = (next: 'create' | 'return' | 'history' | 'orders') => {
+    if (next === 'create' || next === 'return') {
+      const targetType: 'purchase' | 'purchase_return' = next === 'return' ? 'purchase_return' : 'purchase';
+      if (editingPurchase && editingPurchase.type !== targetType) {
+        resetForm(targetType);
+      } else if (!editingPurchase && purType !== targetType) {
+        setPurType(targetType);
+        setReturnSourceRef(null);
+        setPurReferenceNo(generateRefNo(targetType));
+        setDraftItems([]);
+        setPurPaid('0');
+        setPaidManuallyEdited(false);
+        setPurNotes('');
+      }
+    }
+    setActiveViewTab(next);
+    setActiveSubTab(next);
+  };
 
   const effectiveBranchId = !isSuperAdmin ? currentBranch.id : purBranchId;
 
@@ -284,13 +416,17 @@ export const PurchasesView: React.FC = () => {
     syncPaidIfAuto(nextTotal);
   };
 
-  const resetForm = (type: 'purchase' | 'purchase_return' = 'purchase') => {
+  const resetForm = (type: 'purchase' | 'purchase_return' = activeViewTab === 'return' ? 'purchase_return' : 'purchase') => {
     setEditingPurchase(null);
     setReturnSourceRef(null);
     setPurType(type);
+    setPurDate(getTodayIso());
+    setPurNotes('');
     setPurReferenceNo(generateRefNo(type));
     setPurBranchId(currentBranch.id);
     setPurSupplierId(suppliers[0]?.id || '');
+    setSupplierSearch('');
+    setSupplierDropdownOpen(false);
     setDraftItems([]);
     setPurPaid('0');
     setPaidManuallyEdited(false);
@@ -302,15 +438,24 @@ export const PurchasesView: React.FC = () => {
       notifyToast('error', 'ليس لديك صلاحية لتعديل هذه الفاتورة.');
       return;
     }
+    const effectiveDate = p.invoiceDate || p.createdAt.slice(0, 10);
+    if (lockedUntilDate && isDateInLockedPeriod(effectiveDate, lockedUntilDate)) {
+      notifyToast('error', `لا يمكن تعديل مستند مؤرخ ضمن الفترة المحاسبية المقفلة (حتى ${lockedUntilDate}).`);
+      return;
+    }
     setEditingPurchase(p);
     setReturnSourceRef(null);
     setPurType(p.type);
+    setPurDate(effectiveDate);
+    setPurNotes(p.notes || '');
     setPurReferenceNo(p.referenceNo);
     setPurBranchId(!isSuperAdmin ? currentBranch.id : p.branchId);
     setPurWarehouseId(
       p.warehouseId || resolveDefaultWarehouseForBranch(warehouses, !isSuperAdmin ? currentBranch.id : p.branchId)?.id || ''
     );
     setPurSupplierId(p.supplierId);
+    setSupplierSearch('');
+    setSupplierDropdownOpen(false);
     setDraftItems(
       p.items.map((it) => {
         const prod = products.find((pr) => pr.id === it.productId);
@@ -324,7 +469,9 @@ export const PurchasesView: React.FC = () => {
     );
     setPurPaid(String(p.paidAmount));
     setPaidManuallyEdited(true);
-    setActiveViewTab('create');
+    const nextTab = p.type === 'purchase_return' ? 'return' : 'create';
+    setActiveViewTab(nextTab);
+    setActiveSubTab(nextTab);
   };
 
   const handleCreateReturnFromPurchase = (p: PurchaseInvoice) => {
@@ -335,12 +482,16 @@ export const PurchasesView: React.FC = () => {
     setEditingPurchase(null);
     setReturnSourceRef(p.referenceNo);
     setPurType('purchase_return');
+    setPurDate(getTodayIso());
+    setPurNotes(`مرتجع مستند إلى الفاتورة ${p.referenceNo}`);
     setPurReferenceNo(generateRefNo('purchase_return'));
     setPurBranchId(!isSuperAdmin ? currentBranch.id : p.branchId);
     setPurWarehouseId(
       p.warehouseId || resolveDefaultWarehouseForBranch(warehouses, !isSuperAdmin ? currentBranch.id : p.branchId)?.id || ''
     );
     setPurSupplierId(p.supplierId);
+    setSupplierSearch('');
+    setSupplierDropdownOpen(false);
     setDraftItems(
       p.items.map((it) => {
         const prod = products.find((pr) => pr.id === it.productId);
@@ -354,13 +505,63 @@ export const PurchasesView: React.FC = () => {
     );
     setPurPaid(p.totalAmount.toFixed(decimals));
     setPaidManuallyEdited(false);
-    setActiveViewTab('create');
+    setActiveViewTab('return');
+    setActiveSubTab('return');
+  };
+
+  const exportSingleInvoiceCsv = (inv: {
+    referenceNo: string;
+    type: 'purchase' | 'purchase_return';
+    dateStr: string;
+    supplierName: string;
+    supplierTax?: string;
+    branchName: string;
+    warehouseName?: string;
+    notes?: string;
+    totalAmount: number;
+    paidAmount: number;
+    items: { productName: string; variantName: string; qty: number; unitCost: number; lineTotal: number }[];
+  }) => {
+    exportCsv(
+      `${inv.type === 'purchase' ? 'purchase' : 'purchase-return'}-${inv.referenceNo}.csv`,
+      ['المرجع', 'النوع', 'التاريخ', 'المورد', 'الرقم الضريبي للمورد', 'الفرع', 'المخزن', 'الصنف', 'التباين', 'الكمية', 'التكلفة', 'الإجمالي الفرعي', 'إجمالي الفاتورة', 'المدفوع', 'المتبقي', 'ملاحظات'],
+      inv.items.map((it) => [
+        inv.referenceNo,
+        inv.type === 'purchase' ? 'فاتورة مشتريات' : 'مرتجع مشتريات',
+        inv.dateStr,
+        inv.supplierName,
+        inv.supplierTax || '',
+        inv.branchName,
+        inv.warehouseName || '',
+        it.productName,
+        it.variantName,
+        it.qty,
+        it.unitCost,
+        it.lineTotal,
+        inv.totalAmount,
+        inv.paidAmount,
+        Number((inv.totalAmount - inv.paidAmount).toFixed(decimals)),
+        inv.notes || '',
+      ])
+    );
   };
 
   const handleSubmitInvoice = (e: React.FormEvent) => {
     e.preventDefault();
+    const shouldPrint = printAfterSaveRef.current || pendingPrintAfterSave;
+    printAfterSaveRef.current = false;
+    setPendingPrintAfterSave(false);
+
     if (!canManagePurchases) {
       notifyToast('error', 'ليس لديك صلاحية لحفظ أو تعديل فواتير المشتريات.');
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(purDate)) {
+      notifyToast('warning', 'يرجى تحديد تاريخ صحيح للفاتورة.');
+      return;
+    }
+    if (isDateLocked) {
+      notifyToast('error', `التاريخ ${purDate} يقع ضمن الفترة المحاسبية المقفلة (حتى ${lockedUntilDate}).`);
       return;
     }
     if (draftItems.length === 0) {
@@ -369,7 +570,7 @@ export const PurchasesView: React.FC = () => {
     }
     const sup = suppliers.find((s) => s.id === purSupplierId);
     if (!sup) {
-      notifyToast('warning', 'يرجى اختيار المورد.');
+      notifyToast('warning', 'يرجى البحث عن حساب المورد واختياره أولاً.');
       return;
     }
 
@@ -385,13 +586,14 @@ export const PurchasesView: React.FC = () => {
       })
     );
 
+    const activeDocType: 'purchase' | 'purchase_return' = activeViewTab === 'return' ? 'purchase_return' : purType;
     const paidNum = Math.max(0, Math.min(draftTotal, parseFloat(purPaid) || 0));
-    const finalRef = purReferenceNo.trim() || generateRefNo(purType);
-
+    const finalRef = purReferenceNo.trim() || generateRefNo(activeDocType);
     const selectedWh = warehouses.find((w) => w.id === effectiveWarehouseId);
+    const trimmedNotes = purNotes.trim() || undefined;
 
     if (editingPurchase) {
-      updatePurchase({
+      const updatedRecord: PurchaseInvoice = {
         ...editingPurchase,
         branchId: effectiveBranchId,
         warehouseId: selectedWh?.id || effectiveWarehouseId || undefined,
@@ -399,31 +601,52 @@ export const PurchasesView: React.FC = () => {
         supplierId: sup.id,
         supplierName: sup.name,
         referenceNo: finalRef,
-        type: purType,
+        type: activeDocType,
+        invoiceDate: purDate,
+        notes: trimmedNotes,
         totalAmount: draftTotal,
         paidAmount: paidNum,
         items: cleanItems,
         userName: currentUser.name,
-      });
-      resetForm('purchase');
-      setActiveViewTab('history');
+      };
+      const ok = updatePurchase(updatedRecord);
+      if (ok) {
+        if (shouldPrint) setPreviewPurchase(updatedRecord);
+        resetForm(activeDocType);
+        setActiveViewTab('history');
+        setActiveSubTab('history');
+      }
       return;
     }
 
-    addPurchase({
+    const newPayload = {
       branchId: effectiveBranchId,
       warehouseId: selectedWh?.id || effectiveWarehouseId || undefined,
       warehouseName: selectedWh?.name || undefined,
       supplierId: sup.id,
       supplierName: sup.name,
       referenceNo: finalRef,
-      type: purType,
+      type: activeDocType,
+      invoiceDate: purDate,
+      notes: trimmedNotes,
       totalAmount: draftTotal,
       paidAmount: paidNum,
       items: cleanItems,
       userName: currentUser.name,
-    });
-    resetForm('purchase');
+    };
+    const ok = addPurchase(newPayload);
+    if (ok) {
+      if (shouldPrint) {
+        setPreviewPurchase({
+          ...newPayload,
+          id: `preview_${Date.now()}`,
+          tenantId: currentTenant.id,
+          userId: currentUser.id,
+          createdAt: `${purDate}T12:00:00.000Z`,
+        });
+      }
+      resetForm(activeDocType);
+    }
   };
 
   const handleConfirmSettle = (e: React.FormEvent) => {
@@ -550,116 +773,337 @@ export const PurchasesView: React.FC = () => {
       {/* Main Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">
-            {activeViewTab === 'create' ? 'تسجيل فاتورة مشتريات / مرتجع' : 'سجل فواتير المشتريات'}
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+            {activeViewTab === 'create' ? (
+              <span className="inline-flex w-9 h-9 rounded-xl bg-teal-700 text-white items-center justify-center shrink-0">
+                <FilePlus2 className="w-5 h-5" />
+              </span>
+            ) : activeViewTab === 'return' ? (
+              <span className="inline-flex w-9 h-9 rounded-xl bg-rose-600 text-white items-center justify-center shrink-0">
+                <RotateCcw className="w-5 h-5" />
+              </span>
+            ) : null}
+            <span>
+              {activeViewTab === 'create'
+                ? 'فاتورة مشتريات'
+                : activeViewTab === 'return'
+                ? 'مرتجع مشتريات'
+                : activeViewTab === 'orders'
+                ? 'أوامر الشراء والاستلام (PO → GRN)'
+                : 'سجل المشتريات والمرتجعات'}
+            </span>
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             {activeViewTab === 'create'
-              ? 'تسجيل فواتير ومردودات المشتريات بالباركود وتحديث كميات وأرصدة المخزون'
-              : 'استعراض سجل فواتير المشتريات والمرتجعات مع الفلاتر الزمنية وإجراءات الطباعة والتصدير'}
+              ? 'إضافة مخزون جديد وربط الفاتورة تلقائياً بتاريخها وحساب المورد والنظام المحاسبي'
+              : activeViewTab === 'return'
+              ? 'إرجاع بضاعة للمورد وخصمها من المخزون وتخفيض ذمة المورد محاسبياً بتاريخ المرتجع'
+              : activeViewTab === 'orders'
+              ? 'إدارة دورة أوامر الشراء للموردين وتحويلها إلى سند استلام وفاتورة مشتريات بضغطة واحدة'
+              : 'استعراض وطباعة وتصدير سجل فواتير المشتريات والمرتجعات مع الفلاتر الزمنية'}
           </p>
         </div>
       </div>
 
+      {activeViewTab === 'orders' && <PurchaseOrdersPanel />}
+
       {/* =========================================================
-          TAB 1: تسجيل فاتورة مشتريات / مرتجع
+          DEDICATED SCREENS: فاتورة مشتريات (create) | مرتجع مشتريات (return)
          ========================================================= */}
-      {activeViewTab === 'create' && (
+      {(activeViewTab === 'create' || activeViewTab === 'return') && (
         <form onSubmit={handleSubmitInvoice} className="space-y-4 no-print">
           {(editingPurchase || returnSourceRef) && (
             <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-xs">
               <div className="font-semibold text-amber-900 dark:text-amber-200">
                 {editingPurchase
-                  ? `وضع تعديل الفاتورة: ${editingPurchase.referenceNo} — سيتم تحديث المخزون تلقائياً بالفارق عند الحفظ.`
+                  ? `وضع تعديل ${editingPurchase.type === 'purchase_return' ? 'مرتجع المشتريات' : 'فاتورة المشتريات'}: ${editingPurchase.referenceNo} — سيتم تحديث المخزون وحساب المورد والقيود المحاسبية تلقائياً.`
                   : `إنشاء مرتجع مشتريات مستند إلى الفاتورة: ${returnSourceRef} — يمكنك تعديل الكميات والأصناف قبل الاعتماد.`}
               </div>
               <button
                 type="button"
-                onClick={() => resetForm('purchase')}
+                onClick={() => resetForm(activeViewTab === 'return' ? 'purchase_return' : 'purchase')}
                 className="px-3 py-1.5 rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-800 dark:text-amber-200 font-semibold hover:bg-amber-100 dark:hover:bg-slate-800"
               >
-                إلغاء والبدء بفاتورة جديدة
+                إلغاء والبدء بمستند جديد
               </button>
             </div>
           )}
 
-          {/* Invoice Header Metadata */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">نوع الحركة</label>
+          {isDateLocked && (
+            <div className="flex items-center gap-2 px-4 py-3 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 text-xs font-bold">
+              <Lock className="w-4 h-4 shrink-0" />
+              <span>
+                تنبيه إقفال محاسبي: التاريخ المحدد ({purDate}) يقع ضمن الفترة المقفلة حتى {lockedUntilDate}. يرجى اختيار تاريخ بعد فترة الإقفال لحفظ المستند.
+              </span>
+            </div>
+          )}
+
+          {/* Optional source invoice picker on the dedicated Return screen */}
+          {activeViewTab === 'return' && !editingPurchase && recentBranchPurchasesForReturn.length > 0 && (
+            <div className="bg-rose-50/60 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-900/60 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="font-bold text-rose-800 dark:text-rose-300 flex items-center gap-1.5">
+                <RotateCcw className="w-4 h-4" />
+                <span>استدعاء بنود من فاتورة شراء سابقة (اختياري):</span>
+              </div>
               <select
-                value={purType}
+                value=""
                 onChange={(e) => {
-                  const nextType = e.target.value as 'purchase' | 'purchase_return';
-                  setPurType(nextType);
-                  if (!editingPurchase) {
-                    setPurReferenceNo(generateRefNo(nextType));
-                  }
+                  const found = recentBranchPurchasesForReturn.find((p) => p.id === e.target.value);
+                  if (found) handleCreateReturnFromPurchase(found);
                 }}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                className="min-w-[260px] flex-1 max-w-md rounded-lg border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-950 px-3 py-1.5"
               >
-                <option value="purchase">فاتورة مشتريات (إضافة مخزون)</option>
-                <option value="purchase_return">مرتجع مشتريات (خصم مخزون)</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">رقم المرجع</label>
-              <input
-                type="text"
-                value={purReferenceNo}
-                onChange={(e) => setPurReferenceNo(e.target.value)}
-                required
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
-              />
-            </div>
-
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">الفرع</label>
-              <select
-                value={effectiveBranchId}
-                disabled={!isSuperAdmin}
-                onChange={(e) => setPurBranchId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 disabled:opacity-75"
-              >
-                {(isSuperAdmin ? branches : branches.filter((b) => b.id === currentBranch.id)).map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
+                <option value="">اختر فاتورة شراء لتحميل المورد والأصناف...</option>
+                {recentBranchPurchasesForReturn.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.referenceNo} — {p.supplierName} — {p.invoiceDate || formatDateEn(p.createdAt)} — {formatMoney(p.totalAmount)}
                   </option>
                 ))}
               </select>
             </div>
+          )}
 
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">المخزن المستلم</label>
-              <select
-                value={effectiveWarehouseId}
-                onChange={(e) => setPurWarehouseId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-              >
-                {branchWarehouses.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.name}
-                  </option>
-                ))}
-              </select>
+          {/* Invoice Header Metadata: Date, Reference, Branch, Warehouse, Searchable Supplier Account, Notes */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
+              <div className="lg:col-span-2">
+                <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
+                  {activeViewTab === 'return' ? 'تاريخ المرتجع' : 'تاريخ الفاتورة'}
+                </label>
+                <input
+                  type="date"
+                  value={purDate}
+                  onChange={(e) => setPurDate(e.target.value)}
+                  required
+                  className={`w-full rounded-lg border px-3 py-2 bg-white dark:bg-slate-950 tabular-nums ${
+                    isDateLocked
+                      ? 'border-rose-500 ring-1 ring-rose-500'
+                      : 'border-slate-300 dark:border-slate-700'
+                  }`}
+                />
+              </div>
+
+              <div className="lg:col-span-2">
+                <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
+                  {activeViewTab === 'return' ? 'رقم سند المرتجع' : 'رقم المرجع'}
+                </label>
+                <input
+                  type="text"
+                  value={purReferenceNo}
+                  onChange={(e) => setPurReferenceNo(e.target.value)}
+                  required
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
+                />
+              </div>
+
+              <div className="lg:col-span-2">
+                <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">الفرع</label>
+                <select
+                  value={effectiveBranchId}
+                  disabled={!isSuperAdmin}
+                  onChange={(e) => setPurBranchId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 disabled:opacity-75"
+                >
+                  {(isSuperAdmin ? branches : branches.filter((b) => b.id === currentBranch.id)).map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="lg:col-span-2">
+                <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
+                  {activeViewTab === 'return' ? 'المخزن المخصوم منه' : 'المخزن المستلم'}
+                </label>
+                <select
+                  value={effectiveWarehouseId}
+                  onChange={(e) => setPurWarehouseId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                >
+                  {branchWarehouses.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Searchable Supplier Account Picker */}
+              <div className="lg:col-span-4 relative" ref={supplierPickerRef}>
+                <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
+                  حساب المورد (بحث بالاسم / الهاتف / الرقم الضريبي)
+                </label>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={supplierDropdownOpen ? supplierSearch : selectedSupplier ? selectedSupplier.name : supplierSearch}
+                    onFocus={() => {
+                      setSupplierDropdownOpen(true);
+                      setSupplierSearch('');
+                    }}
+                    onChange={(e) => {
+                      setSupplierDropdownOpen(true);
+                      setSupplierSearch(e.target.value);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setSupplierDropdownOpen(false);
+                      } else if (e.key === 'Enter' && supplierDropdownOpen && matchingSuppliers.length > 0) {
+                        e.preventDefault();
+                        setPurSupplierId(matchingSuppliers[0].id);
+                        setSupplierSearch('');
+                        setSupplierDropdownOpen(false);
+                      }
+                    }}
+                    placeholder="ابحث عن حساب المورد..."
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pr-9 pl-8 py-2 focus:outline-none focus:ring-2 focus:ring-teal-600 font-semibold"
+                  />
+                  {selectedSupplier && !supplierDropdownOpen ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSupplierDropdownOpen(true);
+                        setSupplierSearch('');
+                      }}
+                      title="تغيير المورد"
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  ) : null}
+                </div>
+
+                {supplierDropdownOpen && (
+                  <div className="absolute z-30 right-0 left-0 mt-1 max-h-64 overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl divide-y divide-slate-100 dark:divide-slate-800">
+                    {matchingSuppliers.length === 0 ? (
+                      <div className="p-4 text-center text-slate-400 space-y-2">
+                        <div>لا يوجد حساب مورد مطابق للبحث.</div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSupplierDropdownOpen(false);
+                            navigateTo('suppliers', 'create');
+                          }}
+                          className="text-teal-700 dark:text-teal-400 font-bold hover:underline"
+                        >
+                          + إضافة مورد جديد
+                        </button>
+                      </div>
+                    ) : (
+                      matchingSuppliers.map((s) => {
+                        const acc = supplierAccountMap.get(s.id);
+                        const bal = acc?.currentBalance ?? s.openingBalance;
+                        const isSelected = s.id === purSupplierId;
+                        return (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onClick={() => {
+                              setPurSupplierId(s.id);
+                              setSupplierSearch('');
+                              setSupplierDropdownOpen(false);
+                            }}
+                            className={`w-full text-right px-3 py-2.5 flex items-center justify-between gap-2 transition-colors ${
+                              isSelected
+                                ? 'bg-teal-50 dark:bg-teal-950/50'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                                {s.name}
+                              </div>
+                              <div className="text-[11px] text-slate-500 flex flex-wrap gap-2 mt-0.5 tabular-nums">
+                                {s.phone && <span>هاتف: {s.phone}</span>}
+                                {s.taxNumber && <span>ضريبي: {s.taxNumber}</span>}
+                              </div>
+                            </div>
+                            <div className="text-left shrink-0">
+                              <div className="text-[10px] text-slate-400">رصيد الحساب</div>
+                              <div
+                                className={`font-bold tabular-nums ${
+                                  bal > 0.001
+                                    ? 'text-amber-600'
+                                    : bal < -0.001
+                                    ? 'text-emerald-600'
+                                    : 'text-slate-500'
+                                }`}
+                              >
+                                {formatMoney(bal)}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">المورد</label>
-              <select
-                value={purSupplierId}
-                onChange={(e) => setPurSupplierId(e.target.value)}
-                required
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-              >
-                {suppliers.length === 0 && <option value="">لا يوجد موردون</option>}
-                {suppliers.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
+            {/* Live Selected Supplier Account Strip + Notes */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 items-center">
+              <div className="lg:col-span-7">
+                {selectedSupplier && selectedSupplierAccount ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="inline-flex items-center gap-1 font-bold text-slate-800 dark:text-slate-100">
+                        <User className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                        <span>{selectedSupplier.name}</span>
+                      </span>
+                      {selectedSupplier.taxNumber && (
+                        <span className="text-[11px] text-slate-500 tabular-nums">
+                          الضريبي: {selectedSupplier.taxNumber}
+                        </span>
+                      )}
+                      <span className="text-[11px] text-slate-500 tabular-nums">
+                        مشتريات: {formatMoney(selectedSupplierAccount.totalPurchases)}
+                      </span>
+                      <span className="text-[11px] text-slate-500 tabular-nums">
+                        مرتجعات: {formatMoney(selectedSupplierAccount.totalReturns)}
+                      </span>
+                      <span className="text-[11px] font-bold tabular-nums">
+                        الرصيد الحالي:{' '}
+                        <span
+                          className={
+                            selectedSupplierAccount.currentBalance > 0.001
+                              ? 'text-amber-600'
+                              : selectedSupplierAccount.currentBalance < -0.001
+                              ? 'text-emerald-600'
+                              : 'text-slate-500'
+                          }
+                        >
+                          {formatMoney(selectedSupplierAccount.currentBalance)}
+                        </span>
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => navigateTo('suppliers', 'statement')}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-700 dark:text-teal-400 hover:underline shrink-0"
+                    >
+                      <span>كشف الحساب</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300">
+                    يرجى البحث عن حساب مورد واختياره لربط الفاتورة محاسبياً.
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-5">
+                <input
+                  type="text"
+                  value={purNotes}
+                  onChange={(e) => setPurNotes(e.target.value)}
+                  placeholder="ملاحظات / رقم فاتورة المورد الخارجية (اختياري)..."
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                />
+              </div>
             </div>
           </div>
 
@@ -900,27 +1344,77 @@ export const PurchasesView: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => resetForm(purType)}
-                    className="px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
-                  >
-                    إعادة تعيين
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-6 py-2.5 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 flex items-center gap-2"
-                  >
-                    <Check className="w-4 h-4" />
-                    <span>
-                      {editingPurchase
-                        ? 'حفظ التعديلات على الفاتورة'
-                        : purType === 'purchase'
-                          ? 'اعتماد فاتورة المشتريات'
-                          : 'اعتماد مرتجع المشتريات'}
-                    </span>
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={draftItems.length === 0}
+                      onClick={() =>
+                        exportSingleInvoiceCsv({
+                          referenceNo: purReferenceNo.trim() || generateRefNo(activeViewTab === 'return' ? 'purchase_return' : 'purchase'),
+                          type: activeViewTab === 'return' ? 'purchase_return' : 'purchase',
+                          dateStr: purDate,
+                          supplierName: selectedSupplier?.name || '',
+                          supplierTax: selectedSupplier?.taxNumber || '',
+                          branchName: branches.find((b) => b.id === effectiveBranchId)?.name || '',
+                          warehouseName: warehouses.find((w) => w.id === effectiveWarehouseId)?.name || '',
+                          notes: purNotes,
+                          totalAmount: draftTotal,
+                          paidAmount: Math.max(0, Math.min(draftTotal, parseFloat(purPaid) || 0)),
+                          items: draftItems,
+                        })
+                      }
+                      className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>تصدير CSV</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => resetForm(activeViewTab === 'return' ? 'purchase_return' : 'purchase')}
+                      className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      إعادة تعيين
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={isDateLocked}
+                      onClick={() => {
+                        printAfterSaveRef.current = true;
+                        setPendingPrintAfterSave(true);
+                      }}
+                      className="px-4 py-2.5 rounded-lg border border-teal-700 text-teal-800 dark:text-teal-300 dark:border-teal-600 font-semibold hover:bg-teal-50 dark:hover:bg-teal-950/40 flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Printer className="w-4 h-4" />
+                      <span>حفظ وطباعة</span>
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isDateLocked}
+                      onClick={() => {
+                        printAfterSaveRef.current = false;
+                        setPendingPrintAfterSave(false);
+                      }}
+                      className={`px-6 py-2.5 rounded-lg text-white font-semibold flex items-center gap-2 disabled:opacity-50 ${
+                        activeViewTab === 'return'
+                          ? 'bg-rose-600 hover:bg-rose-700'
+                          : 'bg-teal-700 hover:bg-teal-800'
+                      }`}
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>
+                        {editingPurchase
+                          ? activeViewTab === 'return'
+                            ? 'حفظ تعديلات المرتجع'
+                            : 'حفظ تعديلات الفاتورة'
+                          : activeViewTab === 'return'
+                          ? 'اعتماد مرتجع المشتريات'
+                          : 'اعتماد فاتورة المشتريات'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -974,19 +1468,26 @@ export const PurchasesView: React.FC = () => {
                     onClick={() =>
                       exportCsv(
                         `purchases-${currentTenant.slug}.csv`,
-                        ['المرجع', 'النوع', 'التاريخ', 'المورد', 'الفرع', 'الأصناف', 'الإجمالي', 'المدفوع', 'المتبقي', 'المسجل'],
-                        filteredPurchases.map((p) => [
-                          p.referenceNo,
-                          p.type === 'purchase' ? 'فاتورة شراء' : 'مرتجع مشتريات',
-                          formatDateTimeEn(p.createdAt),
-                          p.supplierName,
-                          branches.find((b) => b.id === p.branchId)?.name || '',
-                          p.items.map((it) => `${it.productName} (${it.variantName}) × ${it.qty}`).join(' | '),
-                          p.totalAmount,
-                          p.paidAmount,
-                          p.totalAmount - p.paidAmount,
-                          p.userName,
-                        ])
+                        ['المرجع', 'النوع', 'تاريخ الفاتورة', 'وقت التسجيل', 'المورد', 'الرقم الضريبي للمورد', 'الفرع', 'المخزن', 'الأصناف', 'الإجمالي', 'المدفوع', 'المتبقي', 'ملاحظات', 'المسجل'],
+                        filteredPurchases.map((p) => {
+                          const supObj = suppliers.find((s) => s.id === p.supplierId);
+                          return [
+                            p.referenceNo,
+                            p.type === 'purchase' ? 'فاتورة شراء' : 'مرتجع مشتريات',
+                            p.invoiceDate || p.createdAt.slice(0, 10),
+                            formatDateTimeEn(p.createdAt),
+                            p.supplierName,
+                            supObj?.taxNumber || '',
+                            branches.find((b) => b.id === p.branchId)?.name || '',
+                            p.warehouseName || warehouses.find((w) => w.id === p.warehouseId)?.name || '',
+                            p.items.map((it) => `${it.productName} (${it.variantName}) × ${it.qty}`).join(' | '),
+                            p.totalAmount,
+                            p.paidAmount,
+                            p.totalAmount - p.paidAmount,
+                            p.notes || '',
+                            p.userName,
+                          ];
+                        })
                       )
                     }
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800"
@@ -1150,13 +1651,20 @@ export const PurchasesView: React.FC = () => {
                           </td>
                           <td className="py-2.5 px-3 whitespace-nowrap tabular-nums">
                             <div className="font-medium text-slate-800 dark:text-slate-200">
-                              {formatDateEn(createdDate)}
+                              {p.invoiceDate || formatDateEn(createdDate)}
                             </div>
                             <div className="text-[11px] text-slate-400">
                               {formatTimeEn(createdDate)}
                             </div>
                           </td>
-                          <td className="py-2.5 px-3 font-semibold">{p.supplierName}</td>
+                          <td className="py-2.5 px-3">
+                            <div className="font-semibold">{p.supplierName}</div>
+                            {p.notes && (
+                              <div className="text-[11px] text-slate-500 truncate max-w-[180px]" title={p.notes}>
+                                {p.notes}
+                              </div>
+                            )}
+                          </td>
                           <td className="py-2.5 px-3">
                             <div>{branches.find((b) => b.id === p.branchId)?.name}</div>
                             {(p.warehouseName || p.warehouseId) && (
@@ -1190,6 +1698,30 @@ export const PurchasesView: React.FC = () => {
                               >
                                 <Eye className="w-3.5 h-3.5" />
                                 <span>معاينة</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  exportSingleInvoiceCsv({
+                                    referenceNo: p.referenceNo,
+                                    type: p.type,
+                                    dateStr: p.invoiceDate || p.createdAt.slice(0, 10),
+                                    supplierName: p.supplierName,
+                                    supplierTax: suppliers.find((s) => s.id === p.supplierId)?.taxNumber || '',
+                                    branchName: branches.find((b) => b.id === p.branchId)?.name || '',
+                                    warehouseName: p.warehouseName || warehouses.find((w) => w.id === p.warehouseId)?.name || '',
+                                    notes: p.notes,
+                                    totalAmount: p.totalAmount,
+                                    paidAmount: p.paidAmount,
+                                    items: p.items,
+                                  })
+                                }
+                                className="text-slate-600 dark:text-slate-300 font-semibold hover:underline inline-flex items-center gap-1"
+                                title="تصدير بنود الفاتورة CSV"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>CSV</span>
                               </button>
 
                               {canManagePurchases && canAccessRecord({ userId: p.userId, branchId: p.branchId }) && (
@@ -1236,6 +1768,15 @@ export const PurchasesView: React.FC = () => {
                                   <button
                                     type="button"
                                     onClick={() => {
+                                      const dStr = p.invoiceDate || p.createdAt.slice(0, 10);
+                                      if (lockedUntilDate && isDateInLockedPeriod(dStr, lockedUntilDate)) {
+                                        notifyToast(
+                                          'error',
+                                          `لا يمكن حذف الفاتورة لأن تاريخها (${dStr}) يقع ضمن فترة محاسبية مقفلة حتى ${lockedUntilDate}.`
+                                        );
+                                        setConfirmDeleteId(null);
+                                        return;
+                                      }
                                       deletePurchase(p.id);
                                       setConfirmDeleteId(null);
                                     }}
@@ -1365,10 +1906,15 @@ export const PurchasesView: React.FC = () => {
                   المرجع: <strong className="font-mono-tabular">{previewPurchase.referenceNo}</strong>
                 </div>
                 <div className="text-left tabular-nums">
-                  {formatDateTimeEn(previewPurchase.createdAt)}
+                  تاريخ المستند: <strong>{previewPurchase.invoiceDate || formatDateEn(previewPurchase.createdAt)}</strong>
                 </div>
                 <div>
                   المورد: <strong>{previewPurchase.supplierName}</strong>
+                  {suppliers.find((s) => s.id === previewPurchase.supplierId)?.taxNumber && (
+                    <span className="block text-[10px] text-slate-500 tabular-nums">
+                      الرقم الضريبي: {suppliers.find((s) => s.id === previewPurchase.supplierId)?.taxNumber}
+                    </span>
+                  )}
                 </div>
                 <div className="text-left">
                   الفرع: <strong>{branches.find((b) => b.id === previewPurchase.branchId)?.name}</strong>
@@ -1382,6 +1928,11 @@ export const PurchasesView: React.FC = () => {
                       'المخزن الافتراضي'}
                   </strong>
                 </div>
+                {previewPurchase.notes && (
+                  <div className="col-span-2 p-2 rounded bg-slate-50 border border-slate-200 text-slate-700">
+                    ملاحظات: {previewPurchase.notes}
+                  </div>
+                )}
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full border-y border-slate-200 text-right">
@@ -1409,15 +1960,15 @@ export const PurchasesView: React.FC = () => {
               </div>
               <div className="space-y-1 text-xs">
                 <div className="flex justify-between font-bold text-sm">
-                  <span>إجمالي الفاتورة</span>
+                  <span>{previewPurchase.type === 'purchase' ? 'إجمالي الفاتورة' : 'إجمالي المرتجع'}</span>
                   <span className="tabular-nums">{formatMoney(previewPurchase.totalAmount)}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span>المبلغ المدفوع</span>
+                  <span>{previewPurchase.type === 'purchase' ? 'المبلغ المدفوع' : 'المسترد نقداً'}</span>
                   <span className="tabular-nums text-emerald-700">{formatMoney(previewPurchase.paidAmount)}</span>
                 </div>
                 <div className="flex justify-between font-bold">
-                  <span>المتبقي للمورد</span>
+                  <span>{previewPurchase.type === 'purchase' ? 'المتبقي للمورد' : 'تخفيض ذمة المورد'}</span>
                   <span className="tabular-nums text-amber-700">
                     {formatMoney(previewPurchase.totalAmount - previewPurchase.paidAmount)}
                   </span>
@@ -1427,14 +1978,38 @@ export const PurchasesView: React.FC = () => {
                 <BarcodeSvg value={previewPurchase.referenceNo} height={32} width={1.4} fontSize={10} />
               </div>
             </div>
-            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 no-print">
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 no-print">
               <button
                 type="button"
                 onClick={() => printDocument()}
-                className="flex-1 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                className={`flex-1 py-2 rounded-lg text-white text-xs font-semibold flex items-center justify-center gap-1.5 ${
+                  previewPurchase.type === 'purchase_return' ? 'bg-rose-600' : 'bg-teal-700'
+                }`}
               >
                 <Printer className="w-3.5 h-3.5" />
-                <span>طباعة الفاتورة</span>
+                <span>{previewPurchase.type === 'purchase' ? 'طباعة الفاتورة' : 'طباعة إشعار المرتجع'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  exportSingleInvoiceCsv({
+                    referenceNo: previewPurchase.referenceNo,
+                    type: previewPurchase.type,
+                    dateStr: previewPurchase.invoiceDate || previewPurchase.createdAt.slice(0, 10),
+                    supplierName: previewPurchase.supplierName,
+                    supplierTax: suppliers.find((s) => s.id === previewPurchase.supplierId)?.taxNumber || '',
+                    branchName: branches.find((b) => b.id === previewPurchase.branchId)?.name || '',
+                    warehouseName: previewPurchase.warehouseName || warehouses.find((w) => w.id === previewPurchase.warehouseId)?.name || '',
+                    notes: previewPurchase.notes,
+                    totalAmount: previewPurchase.totalAmount,
+                    paidAmount: previewPurchase.paidAmount,
+                    items: previewPurchase.items,
+                  })
+                }
+                className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>تصدير CSV</span>
               </button>
               <button
                 type="button"

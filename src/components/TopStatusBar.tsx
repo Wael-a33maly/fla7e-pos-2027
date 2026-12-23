@@ -7,6 +7,7 @@ import {
   Menu,
   Moon,
   RefreshCw,
+  Search,
   Sun,
   UserCircle,
   Volume2,
@@ -24,9 +25,13 @@ import { Modal } from './ui/SharedUi';
 
 interface TopStatusBarProps {
   onToggleMobileMenu: () => void;
+  onOpenCommandPalette?: () => void;
 }
 
-export const TopStatusBar: React.FC<TopStatusBarProps> = ({ onToggleMobileMenu }) => {
+export const TopStatusBar: React.FC<TopStatusBarProps> = ({
+  onToggleMobileMenu,
+  onOpenCommandPalette,
+}) => {
   const {
     currentTenant,
     currentBranch,
@@ -122,6 +127,21 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({ onToggleMobileMenu }
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              title="بحث سريع في التطبيق (Ctrl+K)"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:bg-teal-50 hover:border-teal-300 hover:text-teal-800 dark:hover:bg-teal-950/40 dark:hover:text-teal-300 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">بحث سريع</span>
+              <kbd className="hidden lg:inline-block px-1 py-0.5 text-[10px] font-mono rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-500">
+                Ctrl+K
+              </kbd>
+            </button>
+          )}
+
           {/* Connectivity & Offline Simulation Toggle */}
           <button
             onClick={() => setSimulatedOffline(!simulatedOffline)}

@@ -269,26 +269,6 @@ export const ReportsView: React.FC = () => {
             قائمة الدخل والأرباح والخسائر (شاملة الخصومات والتوالف والتسويات)، ملخص طرق الدفع، ومقارنة أداء الفروع
           </p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs">
-            <button className="px-3 py-1.5 rounded-md font-semibold bg-white dark:bg-slate-900 shadow-sm">
-              المالية والمخزنية
-            </button>
-            <button
-              onClick={() => setActiveTab('sales_report')}
-              className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
-            >
-              مبيعات المنتجات والتباينات
-            </button>
-            <button
-              onClick={() => setActiveTab('warehouse_report')}
-              className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
-            >
-              تقارير المخازن وتنبيهات النفاد
-            </button>
-          </div>
-        </div>
       </div>
 
       {/* Filters & Export Bar */}

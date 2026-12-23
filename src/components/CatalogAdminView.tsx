@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
   Download,
   Edit3,
   Eye,
@@ -13,6 +14,7 @@ import {
   Store,
   Trash2,
   Upload,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -26,8 +28,12 @@ import {
 } from '../utils/warehouseHelpers';
 import { BarcodeSvg } from './BarcodeSvg';
 import { printDocument } from '../utils/print';
+import { OpeningBalanceEditor, getOpeningBalanceTotal } from './ui/OpeningBalanceEditor';
+import type { OpeningBalanceInstallmentRow, OpeningBalanceMode } from '../types/pos';
+import { getTodayIsoDate } from '../utils/installmentsEngine';
+import { exportStyledExcelWorkbook, readExcelFileRows } from '../utils/excelExport';
 
-type CatalogSubTab = 'products' | 'categories' | 'units' | 'branches' | 'customers';
+type CatalogSubTab = 'products' | 'categories' | 'units' | 'branches' | 'customers' | 'customers_new';
 
 export const CatalogAdminView: React.FC = () => {
   const {
@@ -36,6 +42,8 @@ export const CatalogAdminView: React.FC = () => {
     warehouses,
     currentBranch,
     isSuperAdmin,
+    isSalesRep,
+    linkedSalesRepId,
     can,
     canAccessShift,
     categories,
@@ -64,7 +72,9 @@ export const CatalogAdminView: React.FC = () => {
   } = usePos();
 
   const canCatalog = can('catalog.manage');
-  const canCustomers = can('customers.manage');
+  const canEditCommission = can('catalog.commission_edit') || can('catalog.manage');
+  const canManageCustomers = can('customers.manage');
+  const canCustomers = can('customers.view') || canManageCustomers;
 
   const scopedBranches = useMemo(
     () => (isSuperAdmin ? branches : branches.filter((b) => b.id === currentBranch.id)),
@@ -81,19 +91,25 @@ export const CatalogAdminView: React.FC = () => {
       activeSubTab === 'categories' ||
       activeSubTab === 'units' ||
       activeSubTab === 'branches' ||
-      activeSubTab === 'customers'
+      activeSubTab === 'customers' ||
+      activeSubTab === 'customers_new'
     ) {
-      if (activeSubTab === 'customers' && !canCustomers && canCatalog) {
+      const isCustTab = activeSubTab === 'customers' || activeSubTab === 'customers_new';
+      if (activeSubTab === 'customers_new' && !canManageCustomers) {
+        setSubTab(canCustomers ? 'customers' : 'products');
+        return;
+      }
+      if (isCustTab && !canCustomers && canCatalog) {
         setSubTab('products');
         return;
       }
-      if (activeSubTab !== 'customers' && !canCatalog && canCustomers) {
+      if (!isCustTab && !canCatalog && canCustomers) {
         setSubTab('customers');
         return;
       }
       setSubTab(activeSubTab);
     }
-  }, [activeSubTab, canCatalog, canCustomers]);
+  }, [activeSubTab, canCatalog, canCustomers, canManageCustomers]);
 
   const switchSubTab = (next: CatalogSubTab) => {
     setSubTab(next);
@@ -177,6 +193,10 @@ export const CatalogAdminView: React.FC = () => {
   const [custAddress, setCustAddress] = useState('');
   const [custSalesRepId, setCustSalesRepId] = useState('');
   const [custPoints, setCustPoints] = useState('0');
+  const [custOpenMode, setCustOpenMode] = useState<OpeningBalanceMode>('fixed');
+  const [custOpenFixed, setCustOpenFixed] = useState('0');
+  const [custOpenDate, setCustOpenDate] = useState(() => getTodayIsoDate());
+  const [custOpenInstallments, setCustOpenInstallments] = useState<OpeningBalanceInstallmentRow[]>([]);
 
   // Products Metrics & Filtering
   const filteredProducts = useMemo(() => {
@@ -282,9 +302,15 @@ export const CatalogAdminView: React.FC = () => {
     );
   }, [branchSearch, scopedBranches]);
 
+  const visibleCustomers = useMemo(() => {
+    if (!isSalesRep) return customers;
+    if (!linkedSalesRepId) return [];
+    return customers.filter((c) => c.salesRepId === linkedSalesRepId);
+  }, [customers, isSalesRep, linkedSalesRepId]);
+
   const filteredCustomers = useMemo(() => {
     const q = custSearch.trim().toLowerCase();
-    const list = customers.filter(
+    const list = visibleCustomers.filter(
       (c) =>
         !q ||
         c.name.toLowerCase().includes(q) ||
@@ -306,15 +332,15 @@ export const CatalogAdminView: React.FC = () => {
           return b.totalSpent - a.totalSpent;
       }
     });
-  }, [custSearch, custSort, customers]);
+  }, [custSearch, custSort, visibleCustomers]);
 
   const customerStats = useMemo(() => {
-    const count = customers.length;
-    const totalPoints = customers.reduce((s, c) => s + c.loyaltyPoints, 0);
-    const totalSpent = customers.reduce((s, c) => s + c.totalSpent, 0);
+    const count = visibleCustomers.length;
+    const totalPoints = visibleCustomers.reduce((s, c) => s + c.loyaltyPoints, 0);
+    const totalSpent = visibleCustomers.reduce((s, c) => s + c.totalSpent, 0);
     const avgSpent = count > 0 ? totalSpent / count : 0;
     return { count, totalPoints, totalSpent, avgSpent };
-  }, [customers]);
+  }, [visibleCustomers]);
 
   const openNewProductModal = () => {
     const uniqueBarcode = `629${Math.floor(1000000000 + Math.random() * 8999999999)}`;
@@ -356,6 +382,7 @@ export const CatalogAdminView: React.FC = () => {
           stockByBranch: initStockByBranch,
           stockByWarehouse: initStockByWh,
           lowStockThreshold: currentTenant.settings.lowStockDefaultThreshold,
+          salesRepCommission: 0,
           showInStore: true,
           isFeatured: false,
         },
@@ -396,6 +423,7 @@ export const CatalogAdminView: React.FC = () => {
       stockByBranch: initStockByBranch,
       stockByWarehouse: initStockByWh,
       lowStockThreshold: currentTenant.settings.lowStockDefaultThreshold,
+      salesRepCommission: 0,
       showInStore: true,
       isFeatured: false,
     };
@@ -497,31 +525,63 @@ export const CatalogAdminView: React.FC = () => {
       ...units.map((u) => ({ 'النوع': 'وحدة قياس', 'الاسم المعتمد': u.name, 'الاختصار': u.shortName })),
     ];
 
-    const XLSX = await import('xlsx');
-    const wb = XLSX.utils.book_new();
-    const wsData = XLSX.utils.json_to_sheet(templateRows);
-    wsData['!cols'] = [
-      { wch: 24 },
-      { wch: 18 },
-      { wch: 18 },
-      { wch: 12 },
-      { wch: 16 },
-      { wch: 12 },
-      { wch: 10 },
-      { wch: 10 },
-      { wch: 14 },
-      { wch: 12 },
-      { wch: 16 },
-      { wch: 16 },
+    const templateHeaders = [
+      'اسم المنتج',
+      'الاسم الانجليزي',
+      'الفئة',
+      'اسم التباين',
+      'الوحدة',
+      'الباركود',
+      'SKU',
+      'التكلفة',
+      'سعر البيع',
+      'الرصيد الافتتاحي',
+      'حد التنبيه',
+      'منتج ميزان (نعم/لا)',
+      'الحالة (نشط/متوقف)',
     ];
-    XLSX.utils.book_append_sheet(wb, wsData, 'المنتجات_والتباينات');
+    const templateMatrix = templateRows.map((row) =>
+      templateHeaders.map((h) => (row as Record<string, string | number>)[h] ?? '')
+    );
 
-    const wsRef = XLSX.utils.json_to_sheet(refRows);
-    wsRef['!cols'] = [{ wch: 14 }, { wch: 24 }, { wch: 12 }];
-    XLSX.utils.book_append_sheet(wb, wsRef, 'مرجع_الفئات_والوحدات');
+    const refHeaders = ['النوع', 'الاسم المعتمد', 'الاختصار'];
+    const refMatrix = refRows.map((row) => [
+      row['النوع'] ?? '',
+      row['الاسم المعتمد'] ?? '',
+      (row as { 'الاختصار'?: string })['الاختصار'] ?? '',
+    ]);
 
-    XLSX.writeFile(wb, `products-template-${currentTenant.slug}.xlsx`);
-    notifyToast('success', 'تم تنزيل نموذج الإكسيل بنجاح.');
+    await exportStyledExcelWorkbook({
+      filename: `products-template-${currentTenant.slug}.xlsx`,
+      title: 'نموذج استيراد المنتجات والتباينات',
+      context: {
+        companyName: currentTenant.name,
+        branchName: currentBranch.name,
+        currency: currentTenant.settings.currency,
+        decimals: currentTenant.settings.decimals,
+      },
+      sheets: [
+        {
+          name: 'المنتجات_والتباينات',
+          title: 'نموذج استيراد المنتجات والتباينات',
+          subtitle: 'أضف صفاً لكل منتج أو تباين — احتفظ برؤوس الأعمدة كما هي ثم ارفع الملف للاستيراد المباشر',
+          headers: templateHeaders,
+          rows: templateMatrix,
+          includeTotalsRow: false,
+          footerNote: 'يمكنك حذف الصفوف التوضيحية أعلاه وإدخال أصنافك الفعلية، ثم حفظ الملف ورفعه في شاشة الاستيراد.',
+        },
+        {
+          name: 'مرجع_الفئات_والوحدات',
+          title: 'مرجع الفئات ووحدات القياس المعتمدة',
+          subtitle: 'استخدم نفس الأسماء المعتمدة أدناه في ورقة المنتجات والتباينات لضمان الربط الدقيق',
+          headers: refHeaders,
+          rows: refMatrix,
+          includeTotalsRow: false,
+          footerNote: `عدد الفئات: ${categories.length}  |  عدد وحدات القياس: ${units.length}`,
+        },
+      ],
+    });
+    notifyToast('success', 'تم تنزيل نموذج الإكسيل المنسق بنجاح.');
   };
 
   const getCellValue = (row: Record<string, unknown>, keys: string[]): string => {
@@ -541,17 +601,8 @@ export const CatalogAdminView: React.FC = () => {
     setImportError('');
     setImportFileName(file.name);
     try {
-      const XLSX = await import('xlsx');
       const buffer = await file.arrayBuffer();
-      const workbook = XLSX.read(buffer, { type: 'array' });
-      const firstSheetName = workbook.SheetNames[0];
-      if (!firstSheetName) {
-        setImportError('ملف الإكسيل لا يحتوي على أي أوراق عمل.');
-        setImportRows([]);
-        return;
-      }
-      const sheet = workbook.Sheets[firstSheetName];
-      const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+      const rawRows = await readExcelFileRows(buffer, file.name);
       if (rawRows.length === 0) {
         setImportError('الملف فارغ أو لا يحتوي على صفوف بيانات صالحة.');
         setImportRows([]);
@@ -623,8 +674,12 @@ export const CatalogAdminView: React.FC = () => {
         setImportError('لم يتم العثور على أعمدة صالحة تحتوي على "اسم المنتج". يرجى استخدام النموذج المعتمد.');
       }
       setImportRows(parsed);
-    } catch {
-      setImportError('تعذر قراءة الملف. تأكد من أنه ملف Excel (.xlsx / .xls) أو CSV صالح.');
+    } catch (err) {
+      setImportError(
+        err instanceof Error && err.message.includes('.xls')
+          ? err.message
+          : 'تعذر قراءة الملف. تأكد من أنه ملف Excel (.xlsx) أو CSV صالح.'
+      );
       setImportRows([]);
     }
   };
@@ -820,8 +875,12 @@ export const CatalogAdminView: React.FC = () => {
       subtitle: 'إدارة الفروع وبيانات الاتصال وعناوين طابعات الفواتير والملصقات',
     },
     customers: {
-      title: 'سجل العملاء ونقاط الولاء',
-      subtitle: 'قاعدة بيانات العملاء المسجلين وأرصدة نقاط الولاء وإجمالي المشتريات',
+      title: 'قائمة العملاء ونقاط الولاء',
+      subtitle: 'قاعدة بيانات العملاء المسجلين وأرصدة نقاط الولاء وإجمالي المشتريات وأرصدة أول المدة',
+    },
+    customers_new: {
+      title: 'إضافة عميل جديد',
+      subtitle: 'تسجيل بطاقة عميل جديدة أو تعديل بيانات عميل مع ضبط رصيد أول المدة (مبلغ ثابت أو جدول أقساط)',
     },
   };
 
@@ -1705,204 +1764,107 @@ export const CatalogAdminView: React.FC = () => {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!custName.trim()) return;
-                const existing = customers.find((c) => c.id === editingCustomerId);
-                const selectedRep = salesReps.find((r) => r.id === custSalesRepId);
-                const c: Customer = {
-                  id: existing ? existing.id : `cus_${Date.now().toString(36)}`,
-                  tenantId: currentTenant.id,
-                  name: custName.trim(),
-                  phone: custPhone.trim(),
-                  accountNumber: custAccountNumber.trim() || undefined,
-                  address: custAddress.trim() || undefined,
-                  salesRepId: custSalesRepId || undefined,
-                  salesRepName: selectedRep?.name || undefined,
-                  loyaltyPoints: parseInt(custPoints, 10) || 0,
-                  totalSpent: existing ? existing.totalSpent : 0,
-                  createdAt: existing ? existing.createdAt : new Date().toISOString(),
-                };
-                upsertCustomer(c);
-                setEditingCustomerId(null);
-                setCustName('');
-                setCustPhone('');
-                setCustAccountNumber('');
-                setCustAddress('');
-                setCustSalesRepId('');
-                setCustPoints('0');
-              }}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 h-fit text-xs no-print"
-            >
-              <div className="flex items-center gap-2 font-bold text-sm">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 no-print">
+              <span className="font-bold text-sm flex items-center gap-2">
                 <Users className="w-4 h-4 text-teal-700" />
-                <span>{editingCustomerId ? 'تعديل بيانات العميل' : 'إضافة عميل جديد'}</span>
-              </div>
-              <div>
-                <label className="block mb-1 text-slate-500 font-semibold">اسم العميل *</label>
-                <input
-                  type="text"
-                  placeholder="اسم العميل"
-                  value={custName}
-                  onChange={(e) => setCustName(e.target.value)}
-                  required
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block mb-1 text-slate-500 font-semibold">رقم الهاتف *</label>
+                <span>قائمة العملاء ({filteredCustomers.length})</span>
+              </span>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
-                    placeholder="رقم الهاتف"
-                    value={custPhone}
-                    onChange={(e) => setCustPhone(e.target.value)}
-                    required
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                    value={custSearch}
+                    onChange={(e) => setCustSearch(e.target.value)}
+                    placeholder="بحث بالاسم أو الهاتف أو الحساب أو المندوب..."
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
                   />
                 </div>
-                <div>
-                  <label className="block mb-1 text-slate-500 font-semibold">رقم الحساب المحاسبي</label>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    placeholder="120301-001"
-                    value={custAccountNumber}
-                    onChange={(e) => setCustAccountNumber(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block mb-1 text-slate-500 font-semibold">العنوان</label>
-                <input
-                  type="text"
-                  placeholder="المدينة - المنطقة - الشارع"
-                  value={custAddress}
-                  onChange={(e) => setCustAddress(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block mb-1 text-slate-500 font-semibold">المندوب المسؤول</label>
-                  <select
-                    value={custSalesRepId}
-                    onChange={(e) => setCustSalesRepId(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-                  >
-                    <option value="">بدون مندوب محدد</option>
-                    {salesReps
-                      .filter((r) => r.active)
-                      .map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.name} ({r.code})
-                        </option>
-                      ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block mb-1 text-slate-500">نقاط الولاء</label>
-                  <input
-                    type="number"
-                    min="0"
-                    value={custPoints}
-                    onChange={(e) => setCustPoints(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
-                  />
-                </div>
-              </div>
-              <div className="flex gap-2">
-                <button type="submit" className="flex-1 py-2 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800">
-                  {editingCustomerId ? 'تحديث العميل' : 'حفظ العميل'}
+                <select
+                  value={custSort}
+                  onChange={(e) => setCustSort(e.target.value as typeof custSort)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
+                >
+                  <option value="spent_desc">الأعلى إنفاقاً</option>
+                  <option value="points_desc">الأعلى نقاطاً</option>
+                  <option value="newest">الأحدث تسجيلاً</option>
+                  <option value="name_asc">الاسم (أ - ي)</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    exportCsv(
+                      `customers-${currentTenant.slug}.csv`,
+                      ['الاسم', 'رقم الحساب', 'الهاتف', 'العنوان', 'المندوب', 'نقاط الولاء', 'إجمالي المشتريات', 'تاريخ التسجيل'],
+                      filteredCustomers.map((c) => [
+                        c.name,
+                        c.accountNumber || '',
+                        c.phone,
+                        c.address || '',
+                        c.salesRepName || salesReps.find((r) => r.id === c.salesRepId)?.name || '',
+                        c.loyaltyPoints,
+                        c.totalSpent,
+                        formatDateEn(c.createdAt),
+                      ])
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>CSV</span>
                 </button>
-                {editingCustomerId && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingCustomerId(null);
-                      setCustName('');
-                      setCustPhone('');
-                      setCustAccountNumber('');
-                      setCustAddress('');
-                      setCustSalesRepId('');
-                      setCustPoints('0');
-                    }}
-                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700"
-                  >
-                    إلغاء
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingCustomerId(null);
+                    setCustName('');
+                    setCustPhone('');
+                    setCustAccountNumber('');
+                    setCustAddress('');
+                    setCustSalesRepId('');
+                    setCustPoints('0');
+                    setCustOpenMode('fixed');
+                    setCustOpenFixed('0');
+                    setCustOpenDate(getTodayIsoDate());
+                    setCustOpenInstallments([]);
+                    switchSubTab('customers_new');
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-teal-700 text-white font-bold inline-flex items-center gap-1.5 hover:bg-teal-800"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>إضافة عميل جديد</span>
+                </button>
               </div>
-            </form>
-
-            <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-              <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 no-print">
-                <span className="font-bold text-sm">قائمة العملاء ({filteredCustomers.length})</span>
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <div className="relative">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={custSearch}
-                      onChange={(e) => setCustSearch(e.target.value)}
-                      placeholder="بحث بالاسم أو الهاتف أو الحساب أو المندوب..."
-                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
-                    />
-                  </div>
-                  <select
-                    value={custSort}
-                    onChange={(e) => setCustSort(e.target.value as typeof custSort)}
-                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
-                  >
-                    <option value="spent_desc">الأعلى إنفاقاً</option>
-                    <option value="points_desc">الأعلى نقاطاً</option>
-                    <option value="newest">الأحدث تسجيلاً</option>
-                    <option value="name_asc">الاسم (أ - ي)</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      exportCsv(
-                        `customers-${currentTenant.slug}.csv`,
-                        ['الاسم', 'رقم الحساب', 'الهاتف', 'العنوان', 'المندوب', 'نقاط الولاء', 'إجمالي المشتريات', 'تاريخ التسجيل'],
-                        filteredCustomers.map((c) => [
-                          c.name,
-                          c.accountNumber || '',
-                          c.phone,
-                          c.address || '',
-                          c.salesRepName || salesReps.find((r) => r.id === c.salesRepId)?.name || '',
-                          c.loyaltyPoints,
-                          c.totalSpent,
-                          formatDateEn(c.createdAt),
-                        ])
-                      )
-                    }
-                    className="px-3 py-1.5 rounded-lg bg-teal-700 text-white font-semibold inline-flex items-center gap-1 hover:bg-teal-800"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>CSV</span>
-                  </button>
-                </div>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-right">
-                  <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500">
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500">
+                  <tr>
+                    <th className="py-2.5 px-4">الاسم</th>
+                    <th className="py-2.5 px-4">رقم الحساب</th>
+                    <th className="py-2.5 px-4">الهاتف</th>
+                    <th className="py-2.5 px-4">المندوب</th>
+                    <th className="py-2.5 px-4">رصيد أول المدة</th>
+                    <th className="py-2.5 px-4">نقاط الولاء</th>
+                    <th className="py-2.5 px-4">إجمالي المشتريات</th>
+                    <th className="py-2.5 px-4 text-left no-print">إجراءات</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {filteredCustomers.length === 0 ? (
                     <tr>
-                      <th className="py-2.5 px-4">الاسم</th>
-                      <th className="py-2.5 px-4">رقم الحساب</th>
-                      <th className="py-2.5 px-4">الهاتف</th>
-                      <th className="py-2.5 px-4">المندوب</th>
-                      <th className="py-2.5 px-4">نقاط الولاء</th>
-                      <th className="py-2.5 px-4">إجمالي المشتريات</th>
-                      <th className="py-2.5 px-4 text-left no-print">إجراءات</th>
+                      <td colSpan={8} className="py-10 text-center text-slate-400">
+                        لا يوجد عملاء مطابقون لمعايير البحث.
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {filteredCustomers.map((c) => {
+                  ) : (
+                    filteredCustomers.map((c) => {
                       const repName = c.salesRepName || salesReps.find((r) => r.id === c.salesRepId)?.name;
+                      const openAmt =
+                        c.openingBalanceMode === 'installments' && c.openingBalanceInstallments?.length
+                          ? c.openingBalanceInstallments.reduce((s, r) => s + Number(r.amount || 0), 0)
+                          : Number(c.openingBalance || 0);
                       return (
                         <tr key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                           <td className="py-2.5 px-4">
@@ -1916,37 +1878,279 @@ export const CatalogAdminView: React.FC = () => {
                           <td className="py-2.5 px-4 font-semibold text-teal-700 dark:text-teal-400">
                             {repName || '—'}
                           </td>
+                          <td className="py-2.5 px-4 tabular-nums">
+                            <div className="font-semibold text-slate-800 dark:text-slate-200">
+                              {formatMoney(openAmt)}
+                            </div>
+                            {c.openingBalanceMode === 'installments' && c.openingBalanceInstallments?.length ? (
+                              <div className="text-[10px] text-teal-700 dark:text-teal-400">
+                                جدول ({c.openingBalanceInstallments.length} قسط)
+                              </div>
+                            ) : null}
+                          </td>
                           <td className="py-2.5 px-4 tabular-nums font-semibold text-amber-600">{c.loyaltyPoints}</td>
                           <td className="py-2.5 px-4 tabular-nums font-semibold text-teal-700 dark:text-teal-400">
                             {formatMoney(c.totalSpent)}
                           </td>
                           <td className="py-2.5 px-4 text-left space-x-3 space-x-reverse no-print whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingCustomerId(c.id);
-                                setCustName(c.name);
-                                setCustPhone(c.phone);
-                                setCustAccountNumber(c.accountNumber || '');
-                                setCustAddress(c.address || '');
-                                setCustSalesRepId(c.salesRepId || '');
-                                setCustPoints(String(c.loyaltyPoints));
-                              }}
-                              className="text-teal-700 dark:text-teal-400 font-semibold hover:underline inline-flex items-center gap-1"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                              <span>تعديل</span>
-                            </button>
-                            {renderDeleteButton(`cus_${c.id}`, () => deleteCustomer(c.id))}
+                            {canManageCustomers && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCustomerId(c.id);
+                                    setCustName(c.name);
+                                    setCustPhone(c.phone);
+                                    setCustAccountNumber(c.accountNumber || '');
+                                    setCustAddress(c.address || '');
+                                    setCustSalesRepId(c.salesRepId || '');
+                                    setCustPoints(String(c.loyaltyPoints));
+                                    setCustOpenMode(c.openingBalanceMode || 'fixed');
+                                    setCustOpenFixed(String(c.openingBalance || 0));
+                                    setCustOpenDate(c.openingBalanceDate || getTodayIsoDate());
+                                    setCustOpenInstallments(c.openingBalanceInstallments || []);
+                                    switchSubTab('customers_new');
+                                  }}
+                                  className="text-teal-700 dark:text-teal-400 font-semibold hover:underline inline-flex items-center gap-1"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                  <span>تعديل</span>
+                                </button>
+                                {can('customers.delete') && renderDeleteButton(`cus_${c.id}`, () => deleteCustomer(c.id))}
+                              </>
+                            )}
                           </td>
                         </tr>
                       );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                    })
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* =========================================================
+          TAB 6: إضافة عميل جديد / تعديل عميل (مستقلة)
+         ========================================================= */}
+      {subTab === 'customers_new' && canManageCustomers && (
+        <div className="max-w-4xl mx-auto space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 no-print">
+            <button
+              type="button"
+              onClick={() => switchSubTab('customers')}
+              className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+            >
+              <ArrowRight className="w-4 h-4" />
+              <span>العودة إلى قائمة العملاء</span>
+            </button>
+            {editingCustomerId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingCustomerId(null);
+                  setCustName('');
+                  setCustPhone('');
+                  setCustAccountNumber('');
+                  setCustAddress('');
+                  setCustSalesRepId('');
+                  setCustPoints('0');
+                  setCustOpenMode('fixed');
+                  setCustOpenFixed('0');
+                  setCustOpenDate(getTodayIsoDate());
+                  setCustOpenInstallments([]);
+                }}
+                className="px-3.5 py-2 rounded-xl border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/30 text-teal-800 dark:text-teal-300 text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>تفريغ النموذج لعميل جديد</span>
+              </button>
+            )}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!custName.trim()) return;
+              const existing = customers.find((c) => c.id === editingCustomerId);
+              const selectedRep = salesReps.find((r) => r.id === custSalesRepId);
+              const cleanedInsts =
+                custOpenMode === 'installments'
+                  ? custOpenInstallments
+                      .filter((r) => Number(r.amount) > 0 && r.dueDate)
+                      .map((r, idx) => ({ ...r, number: idx + 1 }))
+                  : undefined;
+              const openTotal = getOpeningBalanceTotal(
+                custOpenMode,
+                custOpenFixed,
+                cleanedInsts || [],
+                currentTenant.settings.decimals
+              );
+              const c: Customer = {
+                id: existing ? existing.id : `cus_${Date.now().toString(36)}`,
+                tenantId: currentTenant.id,
+                name: custName.trim(),
+                phone: custPhone.trim(),
+                accountNumber: custAccountNumber.trim() || undefined,
+                address: custAddress.trim() || undefined,
+                salesRepId: custSalesRepId || undefined,
+                salesRepName: selectedRep?.name || undefined,
+                loyaltyPoints: parseInt(custPoints, 10) || 0,
+                totalSpent: existing ? existing.totalSpent : 0,
+                openingBalance: openTotal,
+                openingBalanceMode: custOpenMode,
+                openingBalanceDate: custOpenDate || undefined,
+                openingBalanceInstallments: cleanedInsts,
+                createdAt: existing ? existing.createdAt : new Date().toISOString(),
+              };
+              upsertCustomer(c);
+              setEditingCustomerId(null);
+              setCustName('');
+              setCustPhone('');
+              setCustAccountNumber('');
+              setCustAddress('');
+              setCustSalesRepId('');
+              setCustPoints('0');
+              setCustOpenMode('fixed');
+              setCustOpenFixed('0');
+              setCustOpenDate(getTodayIsoDate());
+              setCustOpenInstallments([]);
+              switchSubTab('customers');
+            }}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5 text-xs shadow-sm"
+          >
+            <div className="flex items-center gap-2.5 border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div className="w-9 h-9 rounded-xl bg-teal-700/10 text-teal-700 dark:text-teal-400 flex items-center justify-center">
+                <UserPlus className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-extrabold text-sm sm:text-base text-slate-900 dark:text-slate-100">
+                  {editingCustomerId ? 'تعديل بطاقة العميل' : 'بطاقة إضافة عميل جديد'}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  أدخل بيانات العميل الأساسية وحدد المندوب ورصيد أول المدة إن وجد
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block mb-1.5 text-slate-600 dark:text-slate-300 font-bold">اسم العميل *</label>
+                <input
+                  type="text"
+                  placeholder="الاسم الكامل للعميل"
+                  value={custName}
+                  onChange={(e) => setCustName(e.target.value)}
+                  required
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-xs font-semibold"
+                />
+              </div>
+              <div>
+                <label className="block mb-1.5 text-slate-600 dark:text-slate-300 font-bold">رقم الهاتف *</label>
+                <input
+                  type="text"
+                  placeholder="مثال: 99001122"
+                  value={custPhone}
+                  onChange={(e) => setCustPhone(e.target.value)}
+                  required
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-xs tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block mb-1.5 text-slate-600 dark:text-slate-300 font-bold">رقم الحساب المحاسبي</label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  placeholder="120301-001"
+                  value={custAccountNumber}
+                  onChange={(e) => setCustAccountNumber(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-xs font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label className="block mb-1.5 text-slate-600 dark:text-slate-300 font-bold">المندوب المسؤول</label>
+                <select
+                  value={custSalesRepId}
+                  onChange={(e) => setCustSalesRepId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-xs"
+                >
+                  <option value="">بدون مندوب محدد</option>
+                  {salesReps
+                    .filter((r) => r.active)
+                    .map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ({r.code})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="block mb-1.5 text-slate-600 dark:text-slate-300 font-bold">العنوان</label>
+                <input
+                  type="text"
+                  placeholder="المدينة - المنطقة - الشارع"
+                  value={custAddress}
+                  onChange={(e) => setCustAddress(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block mb-1.5 text-slate-600 dark:text-slate-300 font-bold">نقاط الولاء الابتدائية</label>
+                <input
+                  type="number"
+                  min="0"
+                  value={custPoints}
+                  onChange={(e) => setCustPoints(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-xs tabular-nums"
+                />
+              </div>
+            </div>
+
+            <OpeningBalanceEditor
+              partyLabel="العميل"
+              mode={custOpenMode}
+              onModeChange={setCustOpenMode}
+              fixedAmount={custOpenFixed}
+              onFixedAmountChange={setCustOpenFixed}
+              date={custOpenDate}
+              onDateChange={setCustOpenDate}
+              installments={custOpenInstallments}
+              onInstallmentsChange={setCustOpenInstallments}
+              decimals={currentTenant.settings.decimals}
+              formatMoney={formatMoney}
+            />
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingCustomerId(null);
+                  setCustName('');
+                  setCustPhone('');
+                  setCustAccountNumber('');
+                  setCustAddress('');
+                  setCustSalesRepId('');
+                  setCustPoints('0');
+                  setCustOpenMode('fixed');
+                  setCustOpenFixed('0');
+                  setCustOpenDate(getTodayIsoDate());
+                  setCustOpenInstallments([]);
+                  switchSubTab('customers');
+                }}
+                className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 font-bold hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                إلغاء والعودة للقائمة
+              </button>
+              <button
+                type="submit"
+                className="px-6 py-2.5 rounded-xl bg-teal-700 text-white font-extrabold hover:bg-teal-800 inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{editingCustomerId ? 'حفظ التعديلات' : 'حفظ العميل'}</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
@@ -2012,6 +2216,7 @@ export const CatalogAdminView: React.FC = () => {
                         <th className="py-2.5 px-3 whitespace-nowrap">التكلفة</th>
                         <th className="py-2.5 px-3 whitespace-nowrap">السعر</th>
                         <th className="py-2.5 px-3 whitespace-nowrap">هامش الربح</th>
+                        <th className="py-2.5 px-3 whitespace-nowrap">عمولة المندوب</th>
                         <th className="py-2.5 px-3 whitespace-nowrap">المخزون (حسب الفرع)</th>
                         <th className="py-2.5 px-3 text-left whitespace-nowrap no-print">إجراء</th>
                       </tr>
@@ -2041,6 +2246,9 @@ export const CatalogAdminView: React.FC = () => {
                             </td>
                             <td className="py-2.5 px-3 tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
                               {formatMoney(margin)} ({marginPct.toFixed(0)}%)
+                            </td>
+                            <td className="py-2.5 px-3 tabular-nums font-semibold text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+                              {(v.salesRepCommission || 0) > 0 ? formatMoney(v.salesRepCommission || 0) : '—'}
                             </td>
                             <td className="py-2.5 px-3 tabular-nums text-[11px] min-w-[220px]">
                               <div className="space-y-1">
@@ -2440,19 +2648,44 @@ export const CatalogAdminView: React.FC = () => {
 
                     {/* Stock per warehouse (grouped by branch) + low stock threshold */}
                     <div className="space-y-2 pt-1">
-                      <div className="w-44">
-                        <label className="block text-[11px] text-slate-400 mb-0.5">حد تنبيه النفاد (لكل مخزن)</label>
-                        <input
-                          type="number"
-                          min="0"
-                          value={v.lowStockThreshold}
-                          onChange={(e) => {
-                            const next = [...editingProduct.variants];
-                            next[idx] = { ...v, lowStockThreshold: parseInt(e.target.value, 10) || 0 };
-                            setEditingProduct({ ...editingProduct, variants: next });
-                          }}
-                          className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
-                        />
+                      <div className="flex flex-wrap items-end gap-3">
+                        <div className="w-44">
+                          <label className="block text-[11px] text-slate-400 mb-0.5">حد تنبيه النفاد (لكل مخزن)</label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={v.lowStockThreshold}
+                            onChange={(e) => {
+                              const next = [...editingProduct.variants];
+                              next[idx] = { ...v, lowStockThreshold: parseInt(e.target.value, 10) || 0 };
+                              setEditingProduct({ ...editingProduct, variants: next });
+                            }}
+                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
+                          />
+                        </div>
+                        <div className="w-56">
+                          <label className="block text-[11px] text-indigo-700 dark:text-indigo-300 font-semibold mb-0.5">
+                            عمولة المندوب الثابتة (للقطعة)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            disabled={!canEditCommission}
+                            value={v.salesRepCommission ?? 0}
+                            onChange={(e) => {
+                              if (!canEditCommission) return;
+                              const next = [...editingProduct.variants];
+                              next[idx] = {
+                                ...v,
+                                salesRepCommission: Math.max(0, parseFloat(e.target.value) || 0),
+                              };
+                              setEditingProduct({ ...editingProduct, variants: next });
+                            }}
+                            placeholder="0"
+                            className="w-full rounded border border-indigo-300 dark:border-indigo-700 bg-indigo-50/40 dark:bg-indigo-950/30 px-2 py-1 tabular-nums font-bold text-indigo-800 dark:text-indigo-200 disabled:opacity-60"
+                          />
+                        </div>
                       </div>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                         {scopedBranches
@@ -2718,13 +2951,13 @@ export const CatalogAdminView: React.FC = () => {
                 <input
                   ref={excelInputRef}
                   type="file"
-                  accept=".xlsx,.xls,.csv"
+                  accept=".xlsx,.csv"
                   onChange={(e) => handleExcelFileChange(e.target.files?.[0] || null)}
                   className="hidden"
                 />
                 <Upload className="w-7 h-7 text-teal-700 dark:text-teal-400 mx-auto" />
                 <div className="font-semibold text-slate-800 dark:text-slate-200">
-                  {importFileName ? `الملف المختار: ${importFileName}` : 'اختر ملف إكسيل (.xlsx / .xls / .csv) لرفعه ومعاينته'}
+                  {importFileName ? `الملف المختار: ${importFileName}` : 'اختر ملف إكسيل (.xlsx / .csv) لرفعه ومعاينته'}
                 </div>
                 <button
                   type="button"

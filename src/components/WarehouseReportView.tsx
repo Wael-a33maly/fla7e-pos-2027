@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -36,10 +36,26 @@ export const WarehouseReportView: React.FC = () => {
     warehouseInvoices,
     formatMoney,
     setActiveTab,
+    activeSubTab,
     setActiveSubTab,
   } = usePos();
 
-  const [reportTab, setReportTab] = useState<ReportSubTab>('summary');
+  const [reportTab, setReportTab] = useState<ReportSubTab>(() =>
+    activeSubTab === 'summary' || activeSubTab === 'items' || activeSubTab === 'transfers' || activeSubTab === 'alerts'
+      ? activeSubTab
+      : 'summary'
+  );
+
+  useEffect(() => {
+    if (
+      activeSubTab === 'summary' ||
+      activeSubTab === 'items' ||
+      activeSubTab === 'transfers' ||
+      activeSubTab === 'alerts'
+    ) {
+      setReportTab(activeSubTab);
+    }
+  }, [activeSubTab]);
   const [branchFilter, setBranchFilter] = useState(!isSuperAdmin ? currentBranch.id : 'all');
   const effectiveBranchFilter = isSuperAdmin ? branchFilter : currentBranch.id;
   const [warehouseFilter, setWarehouseFilter] = useState<string>('all');
@@ -560,7 +576,7 @@ export const WarehouseReportView: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
             <WarehouseIcon className="w-6 h-6 text-teal-700 dark:text-teal-400" />
-            <span>تقارير المخازن الشاملة</span>
+            <span>{tabMeta.find((t) => t.id === reportTab)?.label || 'تقارير المخازن الشاملة'}</span>
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             التقييم المالي لكل مخزن وفرع، حركة الأصناف التفصيلية، التحويلات بين المخازن، وتنبيهات النفاد والأرصدة السالبة
@@ -568,28 +584,6 @@ export const WarehouseReportView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs">
-            <button
-              type="button"
-              onClick={() => setActiveTab('reports')}
-              className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
-            >
-              المالية والمخزنية
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('sales_report')}
-              className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
-            >
-              مبيعات المنتجات والتباينات
-            </button>
-            <button
-              type="button"
-              className="px-3 py-1.5 rounded-md font-semibold bg-white dark:bg-slate-900 shadow-sm"
-            >
-              تقارير المخازن وتنبيهات النفاد
-            </button>
-          </div>
           <button
             type="button"
             onClick={() => {
@@ -617,38 +611,6 @@ export const WarehouseReportView: React.FC = () => {
             <span>تصدير CSV</span>
           </button>
         </div>
-      </div>
-
-      {/* Report Sub-Tabs */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs no-print">
-        {tabMeta.map((t) => {
-          const Icon = t.icon;
-          const active = reportTab === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setReportTab(t.id)}
-              className={`flex items-center gap-1.5 px-3 py-2 rounded-lg font-semibold transition-colors ${
-                active
-                  ? 'bg-teal-700 text-white'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{t.label}</span>
-              {t.badge !== undefined && t.badge > 0 && (
-                <span
-                  className={`px-1.5 py-0.5 rounded text-[11px] tabular-nums font-bold ${
-                    active ? 'bg-white/20 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  {t.badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
       </div>
 
       {/* Shared Filters Bar */}

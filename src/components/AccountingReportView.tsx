@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertCircle,
   ArrowDownLeft,
   ArrowUpRight,
   BookOpen,
@@ -12,11 +11,10 @@ import {
   Printer,
   Search,
   TrendingUp,
-  Unlock,
   Wallet,
 } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
-import { computeAccountingSnapshot, ShiftClosingMode, UnifiedLedgerEntry } from '../utils/accountingEngine';
+import { computeAccountingSnapshot, UnifiedLedgerEntry } from '../utils/accountingEngine';
 import { formatDateTimeEn } from '../utils/formatters';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { printDocument } from '../utils/print';
@@ -65,7 +63,6 @@ export const AccountingReportView: React.FC = () => {
 
   const [branchFilter, setBranchFilter] = useState(!isSuperAdmin ? currentBranch.id : 'all');
   const effectiveBranchFilter = isSuperAdmin ? branchFilter : currentBranch.id;
-  const [shiftClosingMode, setShiftClosingMode] = useState<ShiftClosingMode>('closed_only');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [sourceFilter, setSourceFilter] = useState<'all' | UnifiedLedgerEntry['sourceModule']>('all');
@@ -104,7 +101,7 @@ export const AccountingReportView: React.FC = () => {
         branchFilter: effectiveBranchFilter,
         dateFrom: dateFrom || undefined,
         dateTo: dateTo || undefined,
-        shiftClosingMode,
+        shiftClosingMode: 'closed_only',
         chartOfAccounts: currentTenant.settings.chartOfAccounts,
         branches,
         warehouses,
@@ -136,7 +133,6 @@ export const AccountingReportView: React.FC = () => {
       scopedShifts,
       scopedVouchers,
       scopedWarehouse,
-      shiftClosingMode,
       suppliers,
       warehouses,
     ]
@@ -173,8 +169,6 @@ export const AccountingReportView: React.FC = () => {
     let bankOutflow = 0;
     let totalPnlImpact = 0;
     let postedCount = 0;
-    let pendingCount = 0;
-    let pendingTotal = 0;
 
     const byModule: Record<
       UnifiedLedgerEntry['sourceModule'],
@@ -188,14 +182,9 @@ export const AccountingReportView: React.FC = () => {
     };
 
     for (const r of filteredLedger) {
+      if (!r.isPostedInLedger) continue;
       const modStats = byModule[r.sourceModule];
       modStats.count += 1;
-
-      if (!r.isPostedInLedger) {
-        pendingCount += 1;
-        pendingTotal += r.pendingAmount || 0;
-        continue;
-      }
 
       postedCount += 1;
       totalInflow += r.inflow;
@@ -217,10 +206,8 @@ export const AccountingReportView: React.FC = () => {
 
     const round = (n: number) => Number(n.toFixed(dec));
     return {
-      totalCount: filteredLedger.length,
+      totalCount: postedCount,
       postedCount,
-      pendingCount,
-      pendingTotal: round(pendingTotal),
       totalInflow: round(totalInflow),
       totalOutflow: round(totalOutflow),
       netFlow: round(totalInflow - totalOutflow),
@@ -393,9 +380,9 @@ export const AccountingReportView: React.FC = () => {
                       r.fromAccount,
                       r.toAccount,
                       r.channelLabel,
-                      r.isPostedInLedger ? 'مقيد ومعتمد' : `معلق (${r.pendingAmount || 0})`,
-                      r.isPostedInLedger ? r.inflow : 0,
-                      r.isPostedInLedger ? r.outflow : 0,
+                      'مقيد ومعتمد',
+                      r.inflow,
+                      r.outflow,
                       r.pnlImpact,
                       r.userName,
                     ]),
@@ -404,7 +391,7 @@ export const AccountingReportView: React.FC = () => {
                       '',
                       '',
                       '',
-                      `عدد الحركات: ${dailySummary.totalCount} (${dailySummary.postedCount} معتمد / ${dailySummary.pendingCount} معلق)`,
+                      `عدد الحركات المعتمدة: ${dailySummary.postedCount}`,
                       '',
                       '',
                       '',
@@ -464,28 +451,10 @@ export const AccountingReportView: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5">
-              <button
-                type="button"
-                onClick={() => setShiftClosingMode('closed_only')}
-                className={`px-2.5 py-1 rounded-md font-semibold inline-flex items-center gap-1 ${
-                  shiftClosingMode === 'closed_only' ? 'bg-teal-700 text-white' : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                <Lock className="w-3 h-3" />
-                <span>الورديات المغلقة فقط</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShiftClosingMode('include_open')}
-                className={`px-2.5 py-1 rounded-md font-semibold inline-flex items-center gap-1 ${
-                  shiftClosingMode === 'include_open' ? 'bg-amber-600 text-white' : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                <Unlock className="w-3 h-3" />
-                <span>معاينة المفتوحة</span>
-              </button>
-            </div>
+            <span className="px-2.5 py-1 rounded-lg bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 font-semibold inline-flex items-center gap-1 border border-teal-200 dark:border-teal-800">
+              <Lock className="w-3 h-3" />
+              <span>الورديات المغلقة والمعتمدة فقط</span>
+            </span>
 
             <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5">
               <button
@@ -571,16 +540,10 @@ export const AccountingReportView: React.FC = () => {
             {formatMoney(dailySummary.totalPnlImpact)}
           </div>
           <div className="text-[11px] mt-1">
-            {snapshot.pendingOpenShifts.count > 0 && shiftClosingMode === 'closed_only' ? (
-              <span className="text-amber-700 dark:text-amber-400 font-semibold tabular-nums">
-                {snapshot.pendingOpenShifts.count} وردية مفتوحة ({formatMoney(snapshot.pendingOpenShifts.totalSalesNet)}) معلقة
-              </span>
-            ) : (
-              <span className="text-emerald-700 dark:text-emerald-400 font-semibold inline-flex items-center gap-1">
-                <CheckCircle2 className="w-3 h-3" />
-                <span>اتزان الميزان: {snapshot.trialBalance.isBalanced ? 'متزن 100%' : 'تحقق'}</span>
-              </span>
-            )}
+            <span className="text-emerald-700 dark:text-emerald-400 font-semibold inline-flex items-center gap-1">
+              <CheckCircle2 className="w-3 h-3" />
+              <span>اتزان الميزان: {snapshot.trialBalance.isBalanced ? 'متزن 100%' : 'تحقق'}</span>
+            </span>
           </div>
         </div>
       </div>
@@ -615,25 +578,6 @@ export const AccountingReportView: React.FC = () => {
           );
         })}
       </div>
-
-      {/* Pending Shifts Notice Banner (when applicable) */}
-      {snapshot.pendingOpenShifts.count > 0 && shiftClosingMode === 'closed_only' && (
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs px-3.5 py-2.5 rounded-xl bg-amber-50 text-amber-900 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800">
-          <div className="flex items-center gap-2 font-semibold">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>
-              توجد {snapshot.pendingOpenShifts.count} وردية مفتوحة حالياً بإجمالي مبيعات ({formatMoney(snapshot.pendingOpenShifts.totalSalesNet)}) لم تُغلق بعد — لا تدخل ضمن الوارد المعتمد حتى إغلاق الوردية.
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShiftClosingMode('include_open')}
-            className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 no-print"
-          >
-            معاينة أثرها مؤقتاً
-          </button>
-        </div>
-      )}
 
       {/* Unified Chronological Daily Journal Table */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
@@ -693,9 +637,7 @@ export const AccountingReportView: React.FC = () => {
                 filteredLedger.map((r, idx) => (
                   <tr
                     key={r.id}
-                    className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/30 ${
-                      !r.isPostedInLedger ? 'bg-amber-50/40 dark:bg-amber-950/10' : ''
-                    }`}
+                    className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
                   >
                     <td className="py-2 px-3 tabular-nums text-slate-400">{idx + 1}</td>
                     <td className="py-2 px-3 tabular-nums text-slate-500 whitespace-nowrap">
@@ -703,11 +645,7 @@ export const AccountingReportView: React.FC = () => {
                     </td>
                     <td className="py-2 px-3 font-semibold whitespace-nowrap">
                       <div>{r.sourceLabel}</div>
-                      {r.isShiftTotal && !r.isPostedInLedger ? (
-                        <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 text-[11px]">
-                          معلق ({formatMoney(r.pendingAmount || 0)})
-                        </span>
-                      ) : r.isShiftTotal ? (
+                      {r.isShiftTotal ? (
                         <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 text-[11px]">
                           وردية مقفولة
                         </span>
@@ -726,10 +664,10 @@ export const AccountingReportView: React.FC = () => {
                       </span>
                     </td>
                     <td className="py-2 px-3 tabular-nums font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-                      {!r.isPostedInLedger ? '0 (معلق)' : r.inflow > 0 ? formatMoney(r.inflow) : '—'}
+                      {r.inflow > 0 ? formatMoney(r.inflow) : '—'}
                     </td>
                     <td className="py-2 px-3 tabular-nums font-bold text-rose-600 whitespace-nowrap">
-                      {!r.isPostedInLedger ? '—' : r.outflow > 0 ? formatMoney(r.outflow) : '—'}
+                      {r.outflow > 0 ? formatMoney(r.outflow) : '—'}
                     </td>
                     <td
                       className={`py-2 px-3 tabular-nums font-semibold whitespace-nowrap ${
@@ -751,8 +689,7 @@ export const AccountingReportView: React.FC = () => {
               <tfoot className="bg-slate-50 dark:bg-slate-950/80 border-t-2 border-slate-200 dark:border-slate-700 font-bold">
                 <tr>
                   <td colSpan={9} className="py-2.5 px-3 text-slate-700 dark:text-slate-200">
-                    الإجماليات المعتمدة للفترة ({dailySummary.postedCount} حركة معتمدة
-                    {dailySummary.pendingCount > 0 ? ` + ${dailySummary.pendingCount} معلقة` : ''})
+                    الإجماليات المعتمدة للفترة ({dailySummary.postedCount} حركة معتمدة)
                   </td>
                   <td className="py-2.5 px-3 tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
                     {formatMoney(dailySummary.totalInflow)}

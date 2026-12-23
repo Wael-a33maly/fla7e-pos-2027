@@ -12,7 +12,9 @@ import { AppSeedBundle, INITIAL_SEED } from './src/data/seedData';
 import {
   ConflictRecord,
   Expense,
+  InstallmentPlan,
   Invoice,
+  SalesRepCommissionScheme,
   Shift,
   StoreOrder,
   StoreOrderItem,
@@ -164,12 +166,79 @@ interface ActiveUserSession {
   loginAt: string;
 }
 
+type ServerUser = User & { pinHash?: string };
+
 interface PersistedStore extends AppSeedBundle {
+  users: ServerUser[];
+  installmentPlans?: InstallmentPlan[];
+  quotations?: Array<Record<string, unknown>>;
+  loyaltyTxs?: Array<Record<string, unknown>>;
+  roleTemplates?: Array<Record<string, unknown>>;
+  salesRepCommissionSchemes?: SalesRepCommissionScheme[];
   processedIdempotencyKeys: Record<string, { invoiceId: string; createdAt: string }>;
   conflicts: ConflictRecord[];
   activeSessions: Record<string, ActiveUserSession>;
   stateRevisions?: Record<string, number>;
 }
+
+function hashUserPin(pin: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(pin, salt, 32).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifyUserPinHash(pin: string, stored?: string): boolean {
+  if (!stored || !stored.startsWith('scrypt:')) return false;
+  const parts = stored.split(':');
+  if (parts.length !== 3) return false;
+  const [, salt, hex] = parts;
+  if (!salt || !hex) return false;
+  try {
+    const derived = crypto.scryptSync(pin, salt, 32);
+    const expected = Buffer.from(hex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function verifyUserPin(pin: string, user: ServerUser): boolean {
+  const clean = String(pin || '').trim();
+  if (!clean) return false;
+  if (user.pinHash) {
+    return verifyUserPinHash(clean, user.pinHash);
+  }
+  if (user.pinCode) {
+    return timingSafeStringEqual(String(user.pinCode).trim(), clean);
+  }
+  return false;
+}
+
+function sanitizeUserForClient(u: ServerUser): User {
+  const { pinHash: _pinHash, ...rest } = u;
+  return {
+    ...rest,
+    pinCode: '',
+    hasPin: Boolean(u.pinHash || u.pinCode),
+  };
+}
+
+function isPrivateLanPrinterIp(rawIp: string): boolean {
+  const ip = String(rawIp || '').trim();
+  if (net.isIP(ip) !== 4) return false;
+  const octets = ip.split('.').map((n) => Number(n));
+  if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = octets;
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  return false;
+}
+
+const ALLOWED_PRINTER_PORTS = new Set([515, 631, 9100, 9101, 9102, 9103, 9104, 9105, 9106, 9107, 9108, 9109]);
 
 function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStore; dirty: boolean } {
   const primaryTenantId = INITIAL_SEED.tenants[0].id;
@@ -203,11 +272,16 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
   }
 
   parsed.users = (parsed.users || []).map((u) => {
-    if (u.role !== 'super_admin' && u.branchId === 'all') {
+    let next = u;
+    if (next.role !== 'super_admin' && next.branchId === 'all') {
       storeDirty = true;
-      return { ...u, branchId: parsed.branches?.[0]?.id || 'br_nakheel_salmiya' };
+      next = { ...next, branchId: parsed.branches?.[0]?.id || 'br_nakheel_salmiya' };
     }
-    return u;
+    if (!next.pinHash && next.pinCode && /^\d{4,10}$/.test(String(next.pinCode).trim())) {
+      storeDirty = true;
+      next = { ...next, pinHash: hashUserPin(String(next.pinCode).trim()), pinCode: '' };
+    }
+    return next;
   });
   if (!Array.isArray(parsed.warehouses)) {
     parsed.warehouses = structuredClone(INITIAL_SEED.warehouses);
@@ -249,6 +323,26 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
   }
   if (!parsed.activeSessions || typeof parsed.activeSessions !== 'object') {
     parsed.activeSessions = {};
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.installmentPlans)) {
+    parsed.installmentPlans = [];
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.quotations)) {
+    parsed.quotations = [];
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.loyaltyTxs)) {
+    parsed.loyaltyTxs = [];
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.roleTemplates)) {
+    parsed.roleTemplates = [];
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.salesRepCommissionSchemes)) {
+    parsed.salesRepCommissionSchemes = [];
     storeDirty = true;
   }
   const primaryTenant = parsed.tenants?.[0];
@@ -390,10 +484,15 @@ function buildMysqlSnapshot(
     products: store.products || [],
     paymentMethods: store.paymentMethods || [],
     salesReps: store.salesReps || [],
+    salesRepCommissionSchemes: store.salesRepCommissionSchemes || [],
     customers: store.customers || [],
     suppliers: store.suppliers || [],
     shifts: store.shifts || [],
     invoices: store.invoices || [],
+    installmentPlans: store.installmentPlans || [],
+    quotations: store.quotations || [],
+    loyaltyTxs: store.loyaltyTxs || [],
+    roleTemplates: store.roleTemplates || [],
     purchases: store.purchases || [],
     warehouseInvoices: store.warehouseInvoices || [],
     expenses: store.expenses || [],
@@ -408,6 +507,14 @@ function buildMysqlSnapshot(
     auditLogs: store.auditLogs || [],
     conflicts: store.conflicts || [],
     pushRules: store.pushRules || [],
+    storeSettings: store.storeSettings || {},
+    storeSlides: store.storeSlides || [],
+    storeOffers: store.storeOffers || [],
+    storeCoupons: store.storeCoupons || [],
+    storeDeliveryZones: store.storeDeliveryZones || [],
+    storeDrivers: store.storeDrivers || [],
+    storeCustomers: (store.storeCustomers || []) as unknown as Array<Record<string, unknown>>,
+    storeOrders: store.storeOrders || [],
     processedIdempotencyKeys: store.processedIdempotencyKeys || {},
     activeSessions: store.activeSessions || {},
     installLockJson: extra?.installLockJson,
@@ -691,10 +798,11 @@ async function startServer() {
 
   // Strict PIN-only login verification (timing-safe comparison + lockout + security notification)
   app.post('/api/v1/auth/verify-pin', pinRateLimiter, (req, res) => {
-    const { tenantId, userId, pinCode, sessionId, deviceId, deviceLabel } = req.body as {
+    const { tenantId, userId, pinCode, issueSession, sessionId, deviceId, deviceLabel } = req.body as {
       tenantId?: string;
       userId?: string;
       pinCode?: string;
+      issueSession?: boolean;
       sessionId?: string;
       deviceId?: string;
       deviceLabel?: string;
@@ -731,9 +839,7 @@ async function startServer() {
       ? scopedUsers.filter((u) => u.id === userId)
       : scopedUsers;
 
-    const matchedUsers = candidateUsers.filter(
-      (u) => Boolean(u.pinCode) && timingSafeStringEqual(String(u.pinCode).trim(), cleanPin)
-    );
+    const matchedUsers = candidateUsers.filter((u) => verifyUserPin(cleanPin, u));
 
     if (matchedUsers.length === 0) {
       const nextCount = (failBucket && failBucket.resetAt > now ? failBucket.count : 0) + 1;
@@ -800,10 +906,13 @@ async function startServer() {
 
     const verified = activeMatches[0];
     let sessionData: ActiveUserSession | null = null;
-    if (sessionId) {
+    if (issueSession || sessionId) {
+      const resolvedSessionId = issueSession
+        ? `sess_${crypto.randomBytes(24).toString('base64url')}`
+        : String(sessionId).trim();
       sessionData = {
-        sessionId: String(sessionId),
-        deviceId: String(deviceId || ''),
+        sessionId: resolvedSessionId,
+        deviceId: String(deviceId || '').slice(0, 120),
         deviceLabel: String(deviceLabel || 'متصفح / جهاز آخر').slice(0, 120),
         loginAt: new Date().toISOString(),
       };
@@ -826,13 +935,14 @@ async function startServer() {
     });
   });
 
-  // Single Active Session per User (Auto-kick previous devices immediately on new login)
-  app.post('/api/v1/auth/login-session', (req, res) => {
-    const { userId, sessionId, deviceId, deviceLabel } = req.body as {
+  // Single Active Session per User (Auto-kick previous devices only with valid credential or matching session)
+  app.post('/api/v1/auth/login-session', pinRateLimiter, (req, res) => {
+    const { userId, sessionId, deviceId, deviceLabel, pinCode } = req.body as {
       userId?: string;
       sessionId?: string;
       deviceId?: string;
       deviceLabel?: string;
+      pinCode?: string;
     };
     if (!userId || !sessionId) {
       res.status(422).json({ success: false, message: 'معرف المستخدم ومعرف الجلسة مطلوبان.' });
@@ -845,10 +955,37 @@ async function startServer() {
     }
     const previous = db.activeSessions[userId];
     const replacedOther = Boolean(previous && previous.sessionId !== sessionId);
+    if (replacedOther) {
+      const providedPin = String(pinCode || '').trim();
+      const hasValidPin = Boolean(providedPin && verifyUserPin(providedPin, existingUser));
+      let hasAdminSwitchAuth = false;
+      if (!hasValidPin) {
+        const caller = getVerifiedCaller(req, existingUser.tenantId);
+        if (caller.ok) {
+          if (caller.user.role === 'super_admin') {
+            hasAdminSwitchAuth = true;
+          } else if (
+            caller.user.role === 'branch_manager' &&
+            existingUser.branchId === caller.user.branchId &&
+            existingUser.role !== 'super_admin'
+          ) {
+            hasAdminSwitchAuth = true;
+          }
+        }
+      }
+      if (!hasValidPin && !hasAdminSwitchAuth) {
+        res.status(401).json({
+          success: false,
+          code: 'PIN_REQUIRED_FOR_SESSION_REPLACE',
+          message: 'يلزم التحقق من رمز الدخول لاستبدال جلسة نشطة على جهاز آخر.',
+        });
+        return;
+      }
+    }
     const session: ActiveUserSession = {
       sessionId,
       deviceId: deviceId || '',
-      deviceLabel: deviceLabel || 'متصفح / جهاز آخر',
+      deviceLabel: String(deviceLabel || 'متصفح / جهاز آخر').slice(0, 120),
       loginAt: new Date().toISOString(),
     };
     db.activeSessions[userId] = session;
@@ -922,6 +1059,8 @@ async function startServer() {
   });
 
   app.post('/api/v1/tenants', rateLimiter, (req, res) => {
+    const caller = requireVerifiedSession(req, res, undefined, ['super_admin']);
+    if (!caller) return;
     const body = req.body;
     if (!body?.name || !body?.slug) {
       res.status(422).json({ success: false, message: 'اسم الشركة والرمز مطلوبان.' });
@@ -971,6 +1110,8 @@ async function startServer() {
 
   app.post('/api/v1/tenants/:id/reset', rateLimiter, (req, res) => {
     const { id } = req.params;
+    const caller = requireVerifiedSession(req, res, id, ['super_admin']);
+    if (!caller) return;
     const { targets } = req.body as { targets: string[] };
     if (!Array.isArray(targets)) {
       res.status(422).json({ success: false, message: 'يرجى تحديد العناصر المطلوب تصفيرها.' });
@@ -1157,15 +1298,20 @@ async function startServer() {
       tenant: db.tenants.find((t) => t.id === tenantId),
       branches: db.branches.filter((b) => b.tenantId === tenantId),
       warehouses: (db.warehouses || []).filter((w) => w.tenantId === tenantId),
-      users: db.users.filter((u) => u.tenantId === tenantId),
+      users: db.users.filter((u) => u.tenantId === tenantId).map(sanitizeUserForClient),
       categories: db.categories.filter((c) => c.tenantId === tenantId),
       units: db.units.filter((u) => u.tenantId === tenantId),
       products: db.products.filter((p) => p.tenantId === tenantId),
       paymentMethods: db.paymentMethods.filter((pm) => pm.tenantId === tenantId),
       salesReps: (db.salesReps || []).filter((sr) => sr.tenantId === tenantId),
+      salesRepCommissionSchemes: (db.salesRepCommissionSchemes || []).filter((sc) => sc.tenantId === tenantId),
       customers: db.customers.filter((c) => c.tenantId === tenantId),
       shifts: db.shifts.filter((s) => s.tenantId === tenantId),
       invoices: db.invoices.filter((i) => i.tenantId === tenantId),
+      installmentPlans: (db.installmentPlans || []).filter((p) => p.tenantId === tenantId),
+      quotations: (db.quotations || []).filter((q) => String(q.tenantId || '') === tenantId),
+      loyaltyTxs: (db.loyaltyTxs || []).filter((tx) => String(tx.tenantId || '') === tenantId),
+      roleTemplates: (db.roleTemplates || []).filter((rt) => !rt.tenantId || String(rt.tenantId) === tenantId || String(rt.tenantId) === 'global'),
       suppliers: db.suppliers.filter((s) => s.tenantId === tenantId),
       purchases: db.purchases.filter((p) => p.tenantId === tenantId),
       warehouseInvoices: db.warehouseInvoices.filter((w) => w.tenantId === tenantId),
@@ -1259,15 +1405,20 @@ async function startServer() {
         tenant: db.tenants.find((t) => t.id === tenantId),
         branches: db.branches.filter((b) => b.tenantId === tenantId),
         warehouses: (db.warehouses || []).filter((w) => w.tenantId === tenantId),
-        users: db.users.filter((u) => u.tenantId === tenantId),
+        users: db.users.filter((u) => u.tenantId === tenantId).map(sanitizeUserForClient),
         categories: db.categories.filter((c) => c.tenantId === tenantId),
         units: db.units.filter((u) => u.tenantId === tenantId),
         products: db.products.filter((p) => p.tenantId === tenantId),
         paymentMethods: db.paymentMethods.filter((pm) => pm.tenantId === tenantId),
         salesReps: (db.salesReps || []).filter((sr) => sr.tenantId === tenantId),
+        salesRepCommissionSchemes: (db.salesRepCommissionSchemes || []).filter((sc) => sc.tenantId === tenantId),
         customers: db.customers.filter((c) => c.tenantId === tenantId),
         shifts: db.shifts.filter((s) => s.tenantId === tenantId),
         invoices: db.invoices.filter((i) => i.tenantId === tenantId),
+        installmentPlans: (db.installmentPlans || []).filter((p) => p.tenantId === tenantId),
+        quotations: (db.quotations || []).filter((q) => String(q.tenantId || '') === tenantId),
+        loyaltyTxs: (db.loyaltyTxs || []).filter((tx) => String(tx.tenantId || '') === tenantId),
+        roleTemplates: (db.roleTemplates || []).filter((rt) => !rt.tenantId || String(rt.tenantId) === tenantId || String(rt.tenantId) === 'global'),
         suppliers: db.suppliers.filter((s) => s.tenantId === tenantId),
         purchases: db.purchases.filter((p) => p.tenantId === tenantId),
         warehouseInvoices: db.warehouseInvoices.filter((w) => w.tenantId === tenantId),
@@ -1296,6 +1447,7 @@ async function startServer() {
           email: c.email,
           address: c.address,
           zoneId: c.zoneId,
+          savedAddresses: Array.isArray(c.savedAddresses) ? c.savedAddresses : [],
           createdAt: c.createdAt,
         })),
         storeOrders: (db.storeOrders || []).filter((o) => o.tenantId === tenantId),
@@ -1335,13 +1487,29 @@ async function startServer() {
       }
     }
 
-    const isPrivileged =
-      !callerUser ||
-      callerUser.role === 'super_admin' ||
-      callerUser.role === 'tenant_admin' ||
-      callerUser.role === 'branch_manager';
+    const tenantHasUsers = db.users.some((u) => u.tenantId === tenantId);
+    if (tenantHasUsers && !callerUser) {
+      res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED',
+        message: 'يلزم تسجيل الدخول لحفظ التعديلات على النظام.',
+      });
+      return;
+    }
 
-    const payload = req.body as Partial<AppSeedBundle>;
+    const isPrivileged =
+      Boolean(callerUser) &&
+      (callerUser!.role === 'super_admin' ||
+        callerUser!.role === 'tenant_admin' ||
+        callerUser!.role === 'branch_manager');
+
+    const payload = req.body as Partial<AppSeedBundle> & {
+      installmentPlans?: InstallmentPlan[];
+      quotations?: Array<Record<string, unknown>>;
+      loyaltyTxs?: Array<Record<string, unknown>>;
+      roleTemplates?: Array<Record<string, unknown>>;
+      salesRepCommissionSchemes?: SalesRepCommissionScheme[];
+    };
     const mergeByTenant = <T extends { tenantId: string }>(existing: T[], incoming?: T[]) => {
       if (!Array.isArray(incoming)) return existing;
       return [...existing.filter((x) => x.tenantId !== tenantId), ...incoming.map((x) => ({ ...x, tenantId }))];
@@ -1373,17 +1541,61 @@ async function startServer() {
     if (isPrivileged) {
       db.branches = mergeByTenant(db.branches, payload.branches);
       db.warehouses = mergeByTenant(db.warehouses || [], payload.warehouses);
-      db.users = mergeByTenant(db.users, payload.users);
+      if (Array.isArray(payload.users)) {
+        const existingUsersMap = new Map(
+          db.users.filter((u) => u.tenantId === tenantId).map((u) => [u.id, u])
+        );
+        const mergedUsers: ServerUser[] = payload.users.map((u) => {
+          const prev = existingUsersMap.get(u.id);
+          const cleanPin = String(u.pinCode || '').trim();
+          const pinHash =
+            cleanPin && /^\d{4,10}$/.test(cleanPin) ? hashUserPin(cleanPin) : prev?.pinHash;
+          return {
+            ...u,
+            tenantId,
+            pinCode: '',
+            pinHash,
+          };
+        });
+        db.users = [...db.users.filter((u) => u.tenantId !== tenantId), ...mergedUsers];
+      }
       db.paymentMethods = mergeByTenant(db.paymentMethods, payload.paymentMethods);
       db.apiKeys = mergeByTenant(db.apiKeys, payload.apiKeys);
       db.webhooks = mergeByTenant(db.webhooks, payload.webhooks);
       if (Array.isArray(payload.pushRules)) db.pushRules = payload.pushRules;
+      if (Array.isArray(payload.roleTemplates)) {
+        db.roleTemplates = payload.roleTemplates.map((rt) => ({
+          ...rt,
+          tenantId: rt.tenantId || tenantId,
+        }));
+      }
     }
     db.categories = mergeByTenant(db.categories, payload.categories);
     db.units = mergeByTenant(db.units, payload.units);
     db.products = mergeByTenant(db.products, payload.products);
     db.salesReps = mergeByTenant(db.salesReps || [], payload.salesReps);
+    if (Array.isArray(payload.salesRepCommissionSchemes)) {
+      db.salesRepCommissionSchemes = mergeByTenant(
+        db.salesRepCommissionSchemes || [],
+        payload.salesRepCommissionSchemes
+      );
+    }
     db.customers = mergeByTenant(db.customers, payload.customers);
+    if (Array.isArray(payload.installmentPlans)) {
+      db.installmentPlans = mergeByTenant(db.installmentPlans || [], payload.installmentPlans);
+    }
+    if (Array.isArray(payload.quotations)) {
+      db.quotations = [
+        ...(db.quotations || []).filter((q) => String(q.tenantId || '') !== tenantId),
+        ...payload.quotations.map((q) => ({ ...q, tenantId })),
+      ];
+    }
+    if (Array.isArray(payload.loyaltyTxs)) {
+      db.loyaltyTxs = [
+        ...(db.loyaltyTxs || []).filter((tx) => String(tx.tenantId || '') !== tenantId),
+        ...payload.loyaltyTxs.map((tx) => ({ ...tx, tenantId })),
+      ];
+    }
     db.shifts = mergeUserIsolated(db.shifts, payload.shifts);
     if (Array.isArray(payload.invoices)) {
       const seenUuids = new Set<string>();
@@ -1475,6 +1687,106 @@ async function startServer() {
   });
 
   // =========================================================================
+  // FAST TARGETED DELTA SYNC ENDPOINTS (Installments, Quotations, Loyalty, Roles)
+  // Avoids full tenant-state snapshot rewrites for speed & conflict safety
+  // =========================================================================
+  app.get('/api/v1/installments', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const plans = (db.installmentPlans || []).filter((p) => p.tenantId === tenantId);
+    const scoped =
+      caller.role === 'sales_rep' && caller.salesRepId
+        ? plans.filter((p) => p.salesRepId === caller.salesRepId)
+        : plans;
+    res.json({ success: true, data: scoped });
+  });
+
+  app.put('/api/v1/installments', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    if (caller.role === 'sales_rep') {
+      res.status(403).json({ success: false, message: 'حساب المندوب للقراءة فقط في خطط التقسيط.' });
+      return;
+    }
+    const incoming = req.body?.plans;
+    if (!Array.isArray(incoming)) {
+      res.status(422).json({ success: false, message: 'قائمة خطط التقسيط مطلوبة.' });
+      return;
+    }
+    const others = (db.installmentPlans || []).filter((p) => p.tenantId !== tenantId);
+    db.installmentPlans = [...others, ...incoming.map((p: InstallmentPlan) => ({ ...p, tenantId }))];
+    const nextRev = bumpTenantRevision(tenantId);
+    saveStore();
+    broadcastTenantEvent(tenantId, 'state.updated', { revision: nextRev, keys: ['installmentPlans'], actorId: caller.id });
+    res.json({ success: true, revision: nextRev, count: incoming.length });
+  });
+
+  app.get('/api/v1/quotations', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const list = (db.quotations || []).filter((q) => String(q.tenantId || '') === tenantId);
+    res.json({ success: true, data: list });
+  });
+
+  app.put('/api/v1/quotations', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const incoming = req.body?.quotations;
+    if (!Array.isArray(incoming)) {
+      res.status(422).json({ success: false, message: 'قائمة عروض الأسعار مطلوبة.' });
+      return;
+    }
+    const others = (db.quotations || []).filter((q) => String(q.tenantId || '') !== tenantId);
+    db.quotations = [...others, ...incoming.map((q: Record<string, unknown>) => ({ ...q, tenantId }))];
+    saveStore();
+    res.json({ success: true, count: incoming.length });
+  });
+
+  app.get('/api/v1/loyalty-txs', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const list = (db.loyaltyTxs || []).filter((tx) => String(tx.tenantId || '') === tenantId);
+    res.json({ success: true, data: list });
+  });
+
+  app.put('/api/v1/loyalty-txs', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const incoming = req.body?.loyaltyTxs;
+    if (!Array.isArray(incoming)) {
+      res.status(422).json({ success: false, message: 'قائمة حركات الولاء مطلوبة.' });
+      return;
+    }
+    const others = (db.loyaltyTxs || []).filter((tx) => String(tx.tenantId || '') !== tenantId);
+    db.loyaltyTxs = [...others, ...incoming.map((tx: Record<string, unknown>) => ({ ...tx, tenantId }))];
+    saveStore();
+    res.json({ success: true, count: incoming.length });
+  });
+
+  app.put('/api/v1/role-templates', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const incoming = req.body?.roleTemplates;
+    if (!Array.isArray(incoming)) {
+      res.status(422).json({ success: false, message: 'قوالب الصلاحيات مطلوبة.' });
+      return;
+    }
+    db.roleTemplates = incoming.map((rt: Record<string, unknown>) => ({
+      ...rt,
+      tenantId: rt.tenantId || tenantId,
+    }));
+    saveStore();
+    res.json({ success: true, count: incoming.length });
+  });
+
+  // =========================================================================
   // PUBLIC E-COMMERCE STOREFRONT API (/api/v1/public/store/*)
   // Exposes strictly sanitized public catalog data — ZERO costs, PINs, or secrets
   // =========================================================================
@@ -1492,6 +1804,107 @@ async function startServer() {
     const keyBuf = Buffer.from(keyHex, 'hex');
     if (derived.length !== keyBuf.length) return false;
     return crypto.timingSafeEqual(derived, keyBuf);
+  };
+
+  const STORE_SESSION_SECRET_PATH = path.join(path.dirname(INSTALL_LOCK_PATH), 'store-session.secret');
+  let cachedStoreSessionSecret: string | null = null;
+  const getStoreSessionSecret = (): string => {
+    if (process.env.STORE_SESSION_SECRET && process.env.STORE_SESSION_SECRET.length >= 16) {
+      return process.env.STORE_SESSION_SECRET;
+    }
+    if (cachedStoreSessionSecret) return cachedStoreSessionSecret;
+    try {
+      if (fs.existsSync(STORE_SESSION_SECRET_PATH)) {
+        const raw = fs.readFileSync(STORE_SESSION_SECRET_PATH, 'utf-8').trim();
+        if (raw.length >= 32) {
+          cachedStoreSessionSecret = raw;
+          return raw;
+        }
+      }
+      const dir = path.dirname(STORE_SESSION_SECRET_PATH);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const fresh = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(STORE_SESSION_SECRET_PATH, fresh, { mode: 0o600 });
+      cachedStoreSessionSecret = fresh;
+      return fresh;
+    } catch {
+      cachedStoreSessionSecret = crypto.randomBytes(32).toString('hex');
+      return cachedStoreSessionSecret;
+    }
+  };
+
+  const getPasswordVersion = (passwordHash?: string): string =>
+    crypto.createHash('sha256').update(String(passwordHash || '')).digest('hex').slice(0, 16);
+
+  const issueStoreCustomerToken = (customer: { id: string; tenantId: string; passwordHash?: string }): string => {
+    const payloadObj = {
+      cid: customer.id,
+      tid: customer.tenantId,
+      pv: getPasswordVersion(customer.passwordHash),
+      exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    };
+    const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+    const sig = crypto.createHmac('sha256', getStoreSessionSecret()).update(payloadB64).digest('base64url');
+    return `${payloadB64}.${sig}`;
+  };
+
+  const sanitizeCustomerPublic = (customer: NonNullable<typeof db.storeCustomers>[number]) => ({
+    id: customer.id,
+    name: customer.name,
+    phone: customer.phone,
+    email: customer.email || '',
+    address: customer.address || '',
+    zoneId: customer.zoneId || '',
+    savedAddresses: Array.isArray(customer.savedAddresses)
+      ? customer.savedAddresses
+      : customer.address
+      ? [
+          {
+            id: 'addr_default',
+            label: 'العنوان الافتراضي',
+            address: customer.address,
+            zoneId: customer.zoneId || '',
+            isDefault: true,
+          },
+        ]
+      : [],
+    createdAt: customer.createdAt,
+  });
+
+  const authenticateStoreCustomer = (req: Request) => {
+    const authHeader = String(req.headers.authorization || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const token = bearer || String(req.headers['x-store-customer-token'] || '').trim();
+    if (!token || !token.includes('.')) return null;
+    const [payloadB64, sigB64] = token.split('.');
+    if (!payloadB64 || !sigB64) return null;
+    const expected = crypto.createHmac('sha256', getStoreSessionSecret()).update(payloadB64).digest();
+    let provided: Buffer;
+    try {
+      provided = Buffer.from(sigB64, 'base64url');
+    } catch {
+      return null;
+    }
+    if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        cid?: string;
+        tid?: string;
+        pv?: string;
+        exp?: number;
+      };
+      if (!parsed.cid || !parsed.tid || !parsed.exp || Date.now() > parsed.exp) return null;
+      const customer = (db.storeCustomers || []).find(
+        (c) => c.id === parsed.cid && c.tenantId === parsed.tid
+      );
+      if (!customer) return null;
+      if (parsed.pv !== getPasswordVersion(customer.passwordHash)) return null;
+      return customer;
+    } catch {
+      return null;
+    }
   };
 
   const resolvePublicStoreTenant = (slugOrId?: string) => {
@@ -1617,7 +2030,7 @@ async function startServer() {
         logoDataUrl: tenant.settings.logoDataUrl || '',
         currency: tenant.settings.currency,
         decimals: tenant.settings.decimals,
-        taxRate: tenant.settings.taxRate,
+        taxRate: tenant.settings.taxEnabled === false ? 0 : tenant.settings.taxRate,
         phone: settings.contactPhone || tenant.settings.companyPhone || '',
         whatsappNumber: settings.whatsappNumber || tenant.settings.companyPhone || '',
         email: settings.contactEmail || tenant.settings.companyEmail || '',
@@ -1676,14 +2089,27 @@ async function startServer() {
       res.status(409).json({ success: false, message: 'رقم الهاتف مسجل بالفعل، يمكنك تسجيل الدخول.' });
       return;
     }
+    const cleanAddr = String(address || '').trim().slice(0, 300);
+    const cleanZone = String(zoneId || '');
     const newAccount = {
       id: `sc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       tenantId: tenant.id,
       name: cleanName,
       phone: cleanPhone,
       email: String(email || '').trim().slice(0, 160),
-      address: String(address || '').trim().slice(0, 300),
-      zoneId: String(zoneId || ''),
+      address: cleanAddr,
+      zoneId: cleanZone,
+      savedAddresses: cleanAddr
+        ? [
+            {
+              id: `addr_${Date.now().toString(36)}`,
+              label: 'المنزل',
+              address: cleanAddr,
+              zoneId: cleanZone,
+              isDefault: true,
+            },
+          ]
+        : [],
       passwordHash: hashCustomerPassword(cleanPassword),
       createdAt: new Date().toISOString(),
     };
@@ -1691,14 +2117,8 @@ async function startServer() {
     saveStore();
     res.json({
       success: true,
-      customer: {
-        id: newAccount.id,
-        name: newAccount.name,
-        phone: newAccount.phone,
-        email: newAccount.email,
-        address: newAccount.address,
-        zoneId: newAccount.zoneId,
-      },
+      token: issueStoreCustomerToken(newAccount),
+      customer: sanitizeCustomerPublic(newAccount),
     });
   });
 
@@ -1723,14 +2143,127 @@ async function startServer() {
     }
     res.json({
       success: true,
-      customer: {
-        id: customer.id,
-        name: customer.name,
-        phone: customer.phone,
-        email: customer.email || '',
-        address: customer.address || '',
-        zoneId: customer.zoneId || '',
-      },
+      token: issueStoreCustomerToken(customer),
+      customer: sanitizeCustomerPublic(customer),
+    });
+  });
+
+  // Authenticated Store Customer Dashboard Endpoints
+  app.get('/api/v1/public/store/account/me', rateLimiter, (req, res) => {
+    const customer = authenticateStoreCustomer(req);
+    if (!customer) {
+      res.status(401).json({ success: false, message: 'انتهت جلسة الدخول، يرجى تسجيل الدخول مجدداً.' });
+      return;
+    }
+    const normPhone = customer.phone.replace(/[^\d+]/g, '');
+    const tail = normPhone.slice(-8);
+    const orders = (db.storeOrders || [])
+      .filter((o) => {
+        if (o.tenantId !== customer.tenantId) return false;
+        if (o.customerId && o.customerId === customer.id) return true;
+        const oPhone = String(o.customerPhone || '').replace(/[^\d+]/g, '');
+        return Boolean(tail.length >= 6 && oPhone && (oPhone === normPhone || oPhone.endsWith(tail)));
+      })
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    res.json({
+      success: true,
+      customer: sanitizeCustomerPublic(customer),
+      orders,
+    });
+  });
+
+  app.put('/api/v1/public/store/account/profile', rateLimiter, (req, res) => {
+    const customer = authenticateStoreCustomer(req);
+    if (!customer) {
+      res.status(401).json({ success: false, message: 'انتهت جلسة الدخول، يرجى تسجيل الدخول مجدداً.' });
+      return;
+    }
+    const { name, email } = req.body as { name?: string; email?: string };
+    const cleanName = String(name || '').trim().slice(0, 120);
+    if (cleanName.length < 2) {
+      res.status(422).json({ success: false, message: 'يرجى إدخال اسم صحيح (حرفين على الأقل).' });
+      return;
+    }
+    customer.name = cleanName;
+    if (email !== undefined) {
+      customer.email = String(email || '').trim().slice(0, 160);
+    }
+    saveStore();
+    res.json({ success: true, customer: sanitizeCustomerPublic(customer) });
+  });
+
+  app.put('/api/v1/public/store/account/addresses', rateLimiter, (req, res) => {
+    const customer = authenticateStoreCustomer(req);
+    if (!customer) {
+      res.status(401).json({ success: false, message: 'انتهت جلسة الدخول، يرجى تسجيل الدخول مجدداً.' });
+      return;
+    }
+    const { addresses } = req.body as {
+      addresses?: Array<{
+        id?: string;
+        label?: string;
+        address?: string;
+        zoneId?: string;
+        notes?: string;
+        isDefault?: boolean;
+      }>;
+    };
+    if (!Array.isArray(addresses)) {
+      res.status(422).json({ success: false, message: 'صيغة العناوين غير صالحة.' });
+      return;
+    }
+    const cleaned = addresses
+      .slice(0, 10)
+      .map((a, idx) => ({
+        id: String(a.id || `addr_${Date.now().toString(36)}_${idx}`).slice(0, 64),
+        label: String(a.label || 'عنوان').trim().slice(0, 60) || 'عنوان',
+        address: String(a.address || '').trim().slice(0, 300),
+        zoneId: String(a.zoneId || '').slice(0, 80),
+        notes: String(a.notes || '').trim().slice(0, 200),
+        isDefault: Boolean(a.isDefault),
+      }))
+      .filter((a) => a.address.length >= 3);
+
+    if (cleaned.length > 0 && !cleaned.some((a) => a.isDefault)) {
+      cleaned[0].isDefault = true;
+    }
+    const def = cleaned.find((a) => a.isDefault);
+    customer.savedAddresses = cleaned;
+    customer.address = def ? def.address : '';
+    customer.zoneId = def ? def.zoneId || '' : '';
+    saveStore();
+    res.json({ success: true, customer: sanitizeCustomerPublic(customer) });
+  });
+
+  app.post('/api/v1/public/store/account/change-password', pinRateLimiter, (req, res) => {
+    const customer = authenticateStoreCustomer(req);
+    if (!customer) {
+      res.status(401).json({ success: false, message: 'انتهت جلسة الدخول، يرجى تسجيل الدخول مجدداً.' });
+      return;
+    }
+    const { currentPassword, newPassword } = req.body as {
+      currentPassword?: string;
+      newPassword?: string;
+    };
+    if (!verifyCustomerPassword(String(currentPassword || ''), customer.passwordHash)) {
+      res.status(401).json({ success: false, message: 'كلمة المرور الحالية غير صحيحة.' });
+      return;
+    }
+    const cleanNew = String(newPassword || '');
+    if (cleanNew.length < 4) {
+      res.status(422).json({ success: false, message: 'كلمة المرور الجديدة يجب أن تكون 4 أحرف على الأقل.' });
+      return;
+    }
+    if (cleanNew === String(currentPassword || '')) {
+      res.status(422).json({ success: false, message: 'يرجى اختيار كلمة مرور جديدة مختلفة عن الحالية.' });
+      return;
+    }
+    customer.passwordHash = hashCustomerPassword(cleanNew);
+    saveStore();
+    res.json({
+      success: true,
+      token: issueStoreCustomerToken(customer),
+      message: 'تم تغيير كلمة المرور بنجاح.',
     });
   });
 
@@ -1940,7 +2473,7 @@ async function startServer() {
     }
 
     const netBeforeTax = roundMoney(Math.max(0, afterOfferSubtotal - cartDiscount - couponDiscount));
-    const taxRate = Math.max(0, Number(tenant.settings.taxRate || 0));
+    const taxRate = tenant.settings.taxEnabled === false ? 0 : Math.max(0, Number(tenant.settings.taxRate || 0));
     const tax = taxRate > 0 ? roundMoney((netBeforeTax * taxRate) / 100) : 0;
     const netTotal = roundMoney(netBeforeTax + tax + deliveryFee);
 
@@ -2517,11 +3050,39 @@ async function startServer() {
     });
   });
 
-  // Raw TCP IP:9100 Thermal Label Printer Dispatch
+  // Raw TCP IP:9100 Thermal Label Printer Dispatch (strictly private LAN IPv4 + allowed printer ports)
   app.post('/api/v1/labels/print-raw', rateLimiter, resolveTenant, async (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
     const { ip, port = 9100, payload } = req.body as { ip: string; port?: number; payload: string };
-    if (!ip || !payload) {
+    const cleanIp = String(ip || '').trim();
+    const numericPort = Number(port);
+    if (!cleanIp || !payload) {
       res.status(422).json({ success: false, message: 'عنوان IP للطابعة ومحتوى الأوامر مطلوبان.' });
+      return;
+    }
+    if (!isPrivateLanPrinterIp(cleanIp)) {
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_PRINTER_IP',
+        message: 'يُسمح فقط بعناوين الطابعات الشبكية الخاصة ضمن الشبكة المحلية (LAN).',
+      });
+      return;
+    }
+    if (!Number.isInteger(numericPort) || !ALLOWED_PRINTER_PORTS.has(numericPort)) {
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_PRINTER_PORT',
+        message: 'منفذ الطابعة غير معتمد (المنفذ الافتراضي 9100).',
+      });
+      return;
+    }
+    if (typeof payload !== 'string' || payload.length > 262_144) {
+      res.status(413).json({
+        success: false,
+        message: 'حجم حزمة الطباعة يتجاوز الحد الأقصى المسموح (256 كيلوبايت).',
+      });
       return;
     }
 
@@ -2530,7 +3091,7 @@ async function startServer() {
         const socket = new net.Socket();
         let settled = false;
         socket.setTimeout(1800);
-        socket.connect(port, ip, () => {
+        socket.connect(numericPort, cleanIp, () => {
           socket.write(payload, 'utf8', () => {
             if (!settled) {
               settled = true;

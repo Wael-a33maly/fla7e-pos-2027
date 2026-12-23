@@ -4,7 +4,7 @@
 @layer base {
   html,
   body {
-    overflow-x: hidden;
+    overflow-x: clip;
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
   }
@@ -53,6 +53,15 @@
     position: sticky;
     top: 0;
     z-index: 10;
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
   }
 }
 
@@ -110,4 +119,50 @@
     overflow: visible !important;
     padding: 0 !important;
   }
+
+  .installment-receipt-print-wrap {
+    page: installment-receipt;
+    width: 210mm !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  .installment-receipt-page-break {
+    page-break-before: always !important;
+    break-before: page !important;
+  }
+
+  .installment-receipt-card {
+    width: 210mm !important;
+    height: 99mm !important;
+    max-height: 99mm !important;
+    min-height: 99mm !important;
+    margin: 0 !important;
+    padding: 4.5mm 7mm !important;
+    box-sizing: border-box !important;
+    overflow: hidden !important;
+    border-radius: 0 !important;
+    border-left: none !important;
+    border-right: none !important;
+    border-top: none !important;
+    border-bottom: 1px dashed #64748b !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: space-between !important;
+  }
+
+  .installment-receipt-card-single {
+    border-bottom: 1px dashed #64748b !important;
+  }
+}
+
+@page installment-receipt {
+  size: A4 portrait;
+  margin: 0mm;
 }

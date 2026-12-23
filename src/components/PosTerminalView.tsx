@@ -4,6 +4,7 @@ import {
   BadgePercent,
   Barcode,
   Calculator,
+  CalendarClock,
   Camera,
   Check,
   Clock,
@@ -41,6 +42,7 @@ import {
   resolveInvoiceCategory,
 } from '../services/printTemplates';
 import {
+  InstallmentPlan,
   Invoice,
   InvoiceCategory,
   InvoiceItem,
@@ -60,11 +62,22 @@ import {
   STORE_PAYMENT_STATUS_LABELS,
 } from '../utils/storeHelpers';
 import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
+import { computeMarginPercent } from '../utils/businessAnalytics';
+import { publishCustomerDisplay } from '../utils/customerDisplaySync';
 import { InvoicePrintDocument } from './InvoicePrintDocument';
 import { ZReportModal } from './ZReportModal';
 import { printDocument } from '../utils/print';
 import { CameraBarcodeModal } from './CameraBarcodeModal';
 import { evaluateSafeArithmetic, getNextSequentialInvoiceNumber } from '../utils/safeMath';
+import { getEffectiveTaxRate } from '../utils/accountingCore';
+import {
+  buildInstallmentSchedule,
+  getInstallmentSequenceLabel,
+  getTodayIsoDate,
+  roundMoney,
+} from '../utils/installmentsEngine';
+import { InstallmentPrintModal } from './installments/InstallmentPrintModal';
+import { SearchablePicker } from './ui/SearchablePicker';
 import {
   buildScopedStorageKey,
   readStorageJson,
@@ -140,6 +153,7 @@ export const PosTerminalView: React.FC = () => {
     formatMoney,
     openShift,
     completeInvoice,
+    createInstallmentPlan,
     holdInvoice,
     resumeHeldInvoice,
     addQuickCustomer,
@@ -259,6 +273,20 @@ export const PosTerminalView: React.FC = () => {
   const [invoiceNotesEn, setInvoiceNotesEn] = useState<string>('');
   const [selectedSalesRepId, setSelectedSalesRepId] = useState<string>('');
   const [receiptPreviewFormat, setReceiptPreviewFormat] = useState<InvoicePrintFormat>('thermal');
+
+  // Dedicated Installment checkout modal state (triggered from button under cart)
+  const installmentsEnabled = Boolean(currentTenant.settings.installmentsEnabled);
+  const [showInstallmentModal, setShowInstallmentModal] = useState(false);
+  const [instDownPayment, setInstDownPayment] = useState<string>('0');
+  const [instDownPaymentMethodId, setInstDownPaymentMethodId] = useState<string>('');
+  const [instFirstDueDate, setInstFirstDueDate] = useState<string>(() => {
+    const d = new Date();
+    d.setMonth(d.getMonth() + 1);
+    return getTodayIsoDate(d);
+  });
+  const [instCount, setInstCount] = useState<string>('12');
+  const [instAmount, setInstAmount] = useState<string>('');
+  const [createdInstallmentPlan, setCreatedInstallmentPlan] = useState<InstallmentPlan | null>(null);
 
   // Modals
   const [openingCashInput, setOpeningCashInput] = useState('0');
@@ -500,9 +528,52 @@ export const PosTerminalView: React.FC = () => {
     return Number(Math.min(subtotal, raw).toFixed(currentTenant.settings.decimals));
   }, [canDiscount, currentTenant.settings.decimals, discountMode, numericDiscountInput, subtotal]);
 
+  const effectiveTaxRate = getEffectiveTaxRate(currentTenant.settings);
   const taxableBase = Math.max(0, Number((subtotal - effectiveDiscount).toFixed(currentTenant.settings.decimals)));
-  const tax = Number(((taxableBase * currentTenant.settings.taxRate) / 100).toFixed(currentTenant.settings.decimals));
+  const tax = Number(((taxableBase * effectiveTaxRate) / 100).toFixed(currentTenant.settings.decimals));
   const netTotal = Number((taxableBase + tax).toFixed(currentTenant.settings.decimals));
+
+  // Broadcast live cart & completed-sale state to standalone ?customerDisplay=1 screen
+  useEffect(() => {
+    const isCompleted = cart.length === 0 && Boolean(lastCompletedSale);
+    publishCustomerDisplay({
+      tenantName: currentTenant.name,
+      branchName: currentBranch.name,
+      logoDataUrl: currentTenant.settings.logoDataUrl,
+      currency: currentTenant.settings.currency,
+      decimals: currentTenant.settings.decimals,
+      status: cart.length > 0 ? 'active' : isCompleted ? 'completed' : 'idle',
+      items: cart.map((l) => ({
+        id: l.variant.id,
+        name: `${l.product.name} (${l.variant.name})`,
+        qty: l.qty,
+        unitPrice: l.variant.price,
+        lineTotal: Number((l.variant.price * l.qty).toFixed(currentTenant.settings.decimals)),
+        imageUrl: l.product.imageUrl,
+      })),
+      subtotal,
+      discount: effectiveDiscount,
+      tax,
+      taxRate: effectiveTaxRate,
+      netTotal: isCompleted && lastCompletedSale ? lastCompletedSale.invoice.netTotal : netTotal,
+      change: isCompleted && lastCompletedSale ? lastCompletedSale.changeDue : undefined,
+      invoiceNumber: isCompleted && lastCompletedSale ? lastCompletedSale.invoice.invoiceNumber : undefined,
+      updatedAt: Date.now(),
+    });
+  }, [
+    cart,
+    currentBranch.name,
+    currentTenant.name,
+    currentTenant.settings.currency,
+    currentTenant.settings.decimals,
+    currentTenant.settings.logoDataUrl,
+    effectiveDiscount,
+    effectiveTaxRate,
+    lastCompletedSale,
+    netTotal,
+    subtotal,
+    tax,
+  ]);
 
   useEffect(() => {
     setSelectedPrintFormat(currentTenant.settings.defaultPrintFormat || 'thermal');
@@ -774,6 +845,30 @@ export const PosTerminalView: React.FC = () => {
   const parsedTendered = parseFloat(cashTendered) || 0;
   const changeDue = cashAllocated > 0 && parsedTendered > cashAllocated ? parsedTendered - cashAllocated : 0;
 
+  const installmentPreview = useMemo(() => {
+    if (!installmentsEnabled || !showInstallmentModal) return null;
+    const dp = parseFloat(instDownPayment) || 0;
+    const cnt = parseInt(instCount, 10) || 0;
+    const amt = parseFloat(instAmount) || 0;
+    return buildInstallmentSchedule({
+      totalAmount: netTotal,
+      downPayment: dp,
+      count: cnt,
+      installmentAmount: amt,
+      firstDueDate: instFirstDueDate,
+      decimals: currentTenant.settings.decimals,
+    });
+  }, [
+    currentTenant.settings.decimals,
+    instAmount,
+    instCount,
+    instDownPayment,
+    instFirstDueDate,
+    installmentsEnabled,
+    netTotal,
+    showInstallmentModal,
+  ]);
+
   const openCheckoutModal = () => {
     if (cart.length === 0) {
       notifyToast('warning', 'السلة فارغة.');
@@ -785,6 +880,28 @@ export const PosTerminalView: React.FC = () => {
     setSelectedPrintFormat(currentTenant.settings.defaultPrintFormat || 'thermal');
     setCashTendered(String(netTotal.toFixed(currentTenant.settings.decimals)));
     setShowCheckoutModal(true);
+  };
+
+  const openInstallmentModal = () => {
+    if (!installmentsEnabled) return;
+    if (cart.length === 0) {
+      notifyToast('warning', 'السلة فارغة.');
+      return;
+    }
+    if (!activeShift) {
+      notifyToast('error', 'لا يمكن البيع قبل فتح وردية.');
+      return;
+    }
+    if (!instDownPaymentMethodId && nonCreditActiveMethods.length > 0) {
+      setInstDownPaymentMethodId(nonCreditActiveMethods[0].id);
+    }
+    const dp = parseFloat(instDownPayment) || 0;
+    const cnt = Math.max(1, parseInt(instCount, 10) || 12);
+    const rem = Math.max(0, netTotal - dp);
+    if ((!instAmount || Number(instAmount) <= 0) && rem > 0) {
+      setInstAmount(String(roundMoney(rem / cnt, currentTenant.settings.decimals)));
+    }
+    setShowInstallmentModal(true);
   };
 
   const handleCheckout = async () => {
@@ -906,6 +1023,161 @@ export const PosTerminalView: React.FC = () => {
         setCreditDueDate('');
         setInvoiceNotes('');
         setInvoiceNotesEn('');
+        removeStorageKey(cartDraftKey);
+      }
+    } finally {
+      setIsSubmittingSale(false);
+    }
+  };
+
+  const handleInstallmentCheckout = async () => {
+    if (isSubmittingSale) return;
+    if (!installmentsEnabled) return;
+    if (!activeShift) {
+      notifyToast('error', 'لا يمكن البيع قبل فتح وردية.');
+      return;
+    }
+    if (cart.length === 0) {
+      notifyToast('warning', 'السلة فارغة.');
+      return;
+    }
+    if (!selectedCustomerId) {
+      notifyToast('error', 'يرجى اختيار العميل لإصدار فاتورة بالتقسيط.');
+      return;
+    }
+    if (!installmentPreview || !installmentPreview.valid) {
+      notifyToast('error', installmentPreview?.error || 'يرجى التحقق من بيانات خطة التقسيط.');
+      return;
+    }
+
+    const items: InvoiceItem[] = cart.map((line) => ({
+      productId: line.product.id,
+      variantId: line.variant.id,
+      productName: line.product.name,
+      productNameEn: line.product.nameEn || undefined,
+      variantName: line.variant.name,
+      unitName: units.find((u) => u.id === line.variant.unitId)?.shortName || 'حبة',
+      barcode: line.variant.barcode,
+      qty: line.qty,
+      unitPrice: line.variant.price,
+      cost: line.variant.cost,
+      lineTotal: Number((line.variant.price * line.qty).toFixed(currentTenant.settings.decimals)),
+    }));
+
+    const creditMethod = paymentMethods.find((m) => m.type === 'credit');
+    const dpAmount = roundMoney(parseFloat(instDownPayment) || 0, currentTenant.settings.decimals);
+    const dpPm =
+      nonCreditActiveMethods.find((m) => m.id === instDownPaymentMethodId) ||
+      nonCreditActiveMethods[0];
+    const financedRemaining = roundMoney(netTotal - dpAmount, currentTenant.settings.decimals);
+
+    const payments: InvoicePayment[] = [
+      ...(dpAmount > 0 && dpPm
+        ? [
+            {
+              paymentMethodId: dpPm.id,
+              methodName: `${dpPm.name} (مقدم تقسيط)`,
+              amount: dpAmount,
+            },
+          ]
+        : []),
+      ...(financedRemaining > 0
+        ? [
+            {
+              paymentMethodId: creditMethod?.id || 'pm_credit',
+              methodName: `${creditMethod?.name || 'آجل'} (تقسيط)`,
+              amount: financedRemaining,
+            },
+          ]
+        : []),
+    ];
+
+    const cust = customers.find((c) => c.id === selectedCustomerId);
+    const effectiveRepId = selectedSalesRepId || cust?.salesRepId || '';
+    const repObj = effectiveRepId ? salesReps.find((r) => r.id === effectiveRepId) : undefined;
+    const branchPrefix = currentBranch.code.split('-')[0];
+    const isDualOffline = !isOnline && !currentTenant.settings.offlineSingleInvoiceNumber;
+    const existingBranchNums = invoices
+      .filter((i) => i.branchId === currentBranch.id)
+      .flatMap((i) => [i.invoiceNumber, i.offlineInvoiceNumber || ''])
+      .filter(Boolean);
+    const invNum = getNextSequentialInvoiceNumber(branchPrefix, existingBranchNums, isDualOffline);
+
+    setIsSubmittingSale(true);
+    try {
+      const created = await completeInvoice({
+        branchId: currentBranch.id,
+        warehouseId: activeWarehouse?.id,
+        warehouseName: activeWarehouse?.name,
+        shiftId: activeShift.id,
+        userId: currentUser.id,
+        userName: currentUser.name,
+        customerId: cust?.id || null,
+        customerName: cust?.name || null,
+        salesRepId: repObj?.id || (effectiveRepId || undefined),
+        salesRepName: repObj?.name || cust?.salesRepName || undefined,
+        invoiceNumber: invNum,
+        ...(isDualOffline ? { offlineInvoiceNumber: invNum } : {}),
+        type: 'sale',
+        invoiceCategory: 'cash',
+        isInstallment: true,
+        printFormat: 'a4',
+        collectionStatus:
+          dpAmount >= netTotal - 0.001
+            ? 'collected'
+            : dpAmount > 0
+            ? 'partial'
+            : 'pending',
+        collectedAmount: dpAmount,
+        collectedAt: dpAmount > 0 ? new Date().toISOString() : undefined,
+        dueDate: installmentPreview.installments[installmentPreview.installments.length - 1]?.dueDate,
+        invoiceNotes: invoiceNotes.trim() || undefined,
+        invoiceNotesEn: invoiceNotesEn.trim() || undefined,
+        status: 'completed',
+        subtotal,
+        discount: effectiveDiscount,
+        tax,
+        netTotal,
+        items,
+        payments,
+      });
+
+      if (created) {
+        const createdPlan = createInstallmentPlan({
+          invoiceId: created.id,
+          invoiceOverride: created,
+          downPayment: dpAmount,
+          downPaymentMethodId: dpPm?.id,
+          downPaymentMethodName: dpPm?.name,
+          installmentCount: parseInt(instCount, 10) || 1,
+          installmentAmount: parseFloat(instAmount) || 0,
+          firstDueDate: instFirstDueDate,
+          salesRepId: repObj?.id || effectiveRepId || undefined,
+          notes: invoiceNotes.trim() || undefined,
+          alreadyPaidDownPayment: true,
+        });
+
+        setShowInstallmentModal(false);
+        if (createdPlan) {
+          setCreatedInstallmentPlan(createdPlan);
+        } else {
+          setReceiptInvoice(created);
+        }
+        setLastCompletedSale({ invoice: created, changeDue: 0 });
+        setCart([]);
+        setAppliedOfferEntries([]);
+        setClearedCartSnapshot(null);
+        setDiscountInput('');
+        setDiscountMode('amount');
+        setSelectedCustomerId('');
+        setSelectedSalesRepId('');
+        setInvoiceCategory('cash');
+        setCreditDueDate('');
+        setInvoiceNotes('');
+        setInvoiceNotesEn('');
+        setInstDownPayment('0');
+        setInstCount('12');
+        setInstAmount('');
         removeStorageKey(cartDraftKey);
       }
     } finally {
@@ -2145,6 +2417,11 @@ export const PosTerminalView: React.FC = () => {
                 const isLowAfterSale =
                   projectedAfterSale >= 0 &&
                   projectedAfterSale <= Math.max(0, line.variant.lowStockThreshold || 0);
+                const minMarginThreshold = Number(currentTenant.settings.minMarginPercent ?? 0);
+                const itemMarginPct =
+                  line.variant.cost > 0 ? computeMarginPercent(line.variant.price, line.variant.cost) : null;
+                const isLowMargin =
+                  minMarginThreshold > 0 && itemMarginPct !== null && itemMarginPct < minMarginThreshold;
                 const isHighlighted = lastAddedVariantId === line.variant.id;
                 return (
                   <div
@@ -2193,6 +2470,11 @@ export const PosTerminalView: React.FC = () => {
                                 : `قرب النفاد (متبقي ${projectedAfterSale})`}
                             </span>
                           )
+                        )}
+                        {isLowMargin && itemMarginPct !== null && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[11px] font-bold">
+                            هامش منخفض ({itemMarginPct.toFixed(1)}%)
+                          </span>
                         )}
                       </div>
                     </div>
@@ -2303,9 +2585,9 @@ export const PosTerminalView: React.FC = () => {
                 <span className="tabular-nums">-{formatMoney(effectiveDiscount)}</span>
               </div>
             )}
-            {currentTenant.settings.taxRate > 0 && (
+            {effectiveTaxRate > 0 && (
               <div className="flex justify-between text-slate-600 dark:text-slate-400">
-                <span>الضريبة ({currentTenant.settings.taxRate}%)</span>
+                <span>الضريبة ({effectiveTaxRate}%)</span>
                 <span className="tabular-nums">{formatMoney(tax)}</span>
               </div>
             )}
@@ -2329,6 +2611,21 @@ export const PosTerminalView: React.FC = () => {
               </span>
               <span className="tabular-nums font-bold">{formatMoney(netTotal)}</span>
             </button>
+
+            {installmentsEnabled && (
+              <button
+                type="button"
+                onClick={openInstallmentModal}
+                disabled={cart.length === 0}
+                className="w-full py-2.5 px-4 rounded-xl border border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-200 text-xs font-extrabold hover:bg-teal-100 dark:hover:bg-teal-900/50 disabled:opacity-45 flex items-center justify-between transition-colors"
+              >
+                <span className="flex items-center gap-2">
+                  <CalendarClock className="w-4 h-4" />
+                  <span>بيع بالتقسيط (جدول أقساط)</span>
+                </span>
+                <span className="tabular-nums font-bold">{formatMoney(netTotal)}</span>
+              </button>
+            )}
 
             <div className="grid grid-cols-2 gap-2">
               {can('pos.hold') && (
@@ -2853,6 +3150,296 @@ export const PosTerminalView: React.FC = () => {
         </div>
       )}
 
+      {/* Dedicated Installment Sale Modal (triggered ONLY from button under cart) */}
+      {showInstallmentModal && installmentsEnabled && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="بيع بالتقسيط وإنشاء جدول الأقساط"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isSubmittingSale) setShowInstallmentModal(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-2.5 sm:p-4"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-2xl max-h-[92dvh] flex flex-col overflow-hidden shadow-xl">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-teal-50/50 dark:bg-teal-950/25">
+              <div>
+                <h3 className="font-extrabold text-base text-slate-900 dark:text-slate-100">
+                  إتمام البيع بالتقسيط وإنشاء جدول الأقساط
+                </h3>
+                <div className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums">
+                  عدد الأصناف: {totalCartItems} · صافي الفاتورة: {formatMoney(netTotal)}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="إغلاق نافذة التقسيط"
+                onClick={() => setShowInstallmentModal(false)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs overflow-y-auto flex-1">
+              <div className="p-3.5 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-teal-900 dark:text-teal-200 font-bold">إجمالي الفاتورة للتقسيط</div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums mt-0.5">
+                    فرعي: {formatMoney(subtotal)} {effectiveDiscount > 0 ? `· خصم: -${formatMoney(effectiveDiscount)}` : ''}{' '}
+                    {tax > 0 ? `· ضريبة: ${formatMoney(tax)}` : ''}
+                  </div>
+                </div>
+                <div className="text-2xl font-extrabold text-teal-700 dark:text-teal-300 tabular-nums">
+                  {formatMoney(netTotal)}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <SearchablePicker
+                  label="العميل (إلزامي للتقسيط)"
+                  required
+                  value={selectedCustomerId}
+                  onChange={(val) => {
+                    setSelectedCustomerId(val);
+                    const c = customers.find((x) => x.id === val);
+                    if (c?.salesRepId && !selectedSalesRepId) {
+                      setSelectedSalesRepId(c.salesRepId);
+                    }
+                  }}
+                  options={customers.map((c) => ({
+                    value: c.id,
+                    label: c.name,
+                    sublabel: c.phone || undefined,
+                    badge: c.accountNumber || undefined,
+                    keywords: `${c.name} ${c.phone || ''} ${c.accountNumber || ''}`,
+                  }))}
+                  placeholder="ابحث باسم العميل أو الهاتف أو رقم الحساب..."
+                  error={!selectedCustomerId}
+                  onQuickAdd={() => setShowAddCustomer(true)}
+                  quickAddLabel="إضافة عميل جديد"
+                />
+
+                <SearchablePicker
+                  label="المندوب المسؤول"
+                  value={selectedSalesRepId}
+                  onChange={(val) => setSelectedSalesRepId(val)}
+                  options={salesReps
+                    .filter((r) => r.active)
+                    .map((r) => ({
+                      value: r.id,
+                      label: r.name,
+                      badge: r.code,
+                      sublabel: r.phone || undefined,
+                    }))}
+                  placeholder="تلقائي من ملف العميل أو ابحث..."
+                />
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div>
+                  <label className="block mb-1 font-bold text-slate-700 dark:text-slate-300">
+                    المقدم (الدفعة الأولى)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={instDownPayment}
+                    onChange={(e) => setInstDownPayment(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-bold tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 font-bold text-slate-700 dark:text-slate-300">
+                    طريقة دفع المقدم
+                  </label>
+                  <select
+                    value={instDownPaymentMethodId}
+                    onChange={(e) => setInstDownPaymentMethodId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-2 font-semibold"
+                  >
+                    {nonCreditActiveMethods.map((pm) => (
+                      <option key={pm.id} value={pm.id}>
+                        {pm.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block mb-1 font-bold text-slate-700 dark:text-slate-300">
+                    عدد الأقساط
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="120"
+                    value={instCount}
+                    onChange={(e) => setInstCount(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-bold tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 font-bold text-slate-700 dark:text-slate-300">
+                    قيمة القسط الواحد
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={instAmount}
+                    onChange={(e) => setInstAmount(e.target.value)}
+                    placeholder="مثال: 100"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-bold tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                <div>
+                  <label className="block mb-1 font-bold text-slate-700 dark:text-slate-300">
+                    تاريخ أول قسط *
+                  </label>
+                  <input
+                    type="date"
+                    value={instFirstDueDate}
+                    onChange={(e) => setInstFirstDueDate(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-bold tabular-nums"
+                  />
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                  <span className="text-slate-500 font-semibold">المبلغ المتبقي للتقسيط:</span>
+                  <span className="font-extrabold text-sm text-teal-700 dark:text-teal-400 tabular-nums">
+                    {formatMoney(Math.max(0, netTotal - (parseFloat(instDownPayment) || 0)))}
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <label className="block mb-1 font-bold text-slate-700 dark:text-slate-300">
+                  ملاحظات الفاتورة والخطة
+                </label>
+                <input
+                  type="text"
+                  value={invoiceNotes}
+                  onChange={(e) => setInvoiceNotes(e.target.value)}
+                  placeholder="ملاحظات اختيارية تظهر على الفاتورة وجدول الأقساط..."
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2"
+                />
+              </div>
+
+              {installmentPreview && (
+                installmentPreview.valid ? (
+                  <div className="rounded-xl border border-teal-200 dark:border-teal-800 bg-white dark:bg-slate-950/40 p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-extrabold text-slate-800 dark:text-slate-200">
+                        معاينة جدول الأقساط ({installmentPreview.installments.length} قسط)
+                      </span>
+                      <span className="tabular-nums text-slate-600 dark:text-slate-400">
+                        {installmentPreview.installments.length > 1
+                          ? `${installmentPreview.installments.length - 1} قسط × ${formatMoney(
+                              installmentPreview.baseInstallmentAmount
+                            )} + الأخير ${formatMoney(installmentPreview.lastInstallmentAmount)}`
+                          : `قسط وحيد: ${formatMoney(installmentPreview.lastInstallmentAmount)}`}
+                      </span>
+                    </div>
+                    {installmentPreview.differenceOnLast !== 0 && (
+                      <div
+                        className={`text-[11px] font-bold px-2.5 py-1.5 rounded-lg ${
+                          installmentPreview.differenceOnLast < 0
+                            ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+                            : 'bg-sky-50 text-sky-800 dark:bg-sky-950/40 dark:text-sky-300'
+                        }`}
+                      >
+                        {installmentPreview.differenceOnLast < 0
+                          ? `تم خصم العجز (${formatMoney(Math.abs(installmentPreview.differenceOnLast))}) من القسط الأخير ليصبح ${formatMoney(installmentPreview.lastInstallmentAmount)}.`
+                          : `تم إضافة الزيادة (${formatMoney(installmentPreview.differenceOnLast)}) على القسط الأخير ليصبح ${formatMoney(installmentPreview.lastInstallmentAmount)}.`}
+                      </div>
+                    )}
+                    <div className="max-h-44 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+                      <table className="w-full text-[11px]">
+                        <thead className="bg-slate-50 dark:bg-slate-800 sticky top-0">
+                          <tr>
+                            <th className="py-1.5 px-2.5 text-right">التسلسل</th>
+                            <th className="py-1.5 px-2.5 text-right">الاستحقاق</th>
+                            <th className="py-1.5 px-2.5 text-left">القيمة</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {installmentPreview.installments.map((it) => (
+                            <tr
+                              key={it.number}
+                              className={`border-t border-slate-100 dark:border-slate-800 ${
+                                it.isLastAdjusted ? 'bg-amber-50/70 dark:bg-amber-950/20 font-bold' : ''
+                              }`}
+                            >
+                              <td className="py-1.5 px-2.5">
+                                {getInstallmentSequenceLabel(
+                                  it.number,
+                                  installmentPreview.installments.length
+                                )}
+                                {it.isLastAdjusted ? ' (معدّل)' : ''}
+                              </td>
+                              <td className="py-1.5 px-2.5 tabular-nums" dir="ltr">
+                                {it.dueDate}
+                              </td>
+                              <td className="py-1.5 px-2.5 text-left font-bold tabular-nums">
+                                {formatMoney(it.amount)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[11px] font-bold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
+                    {installmentPreview.error}
+                  </div>
+                )
+              )}
+
+              <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                <strong className="text-slate-800 dark:text-slate-200">المعالجة المحاسبية: </strong>
+                يُقيّد المقدم ({formatMoney(parseFloat(instDownPayment) || 0)}) فوراً على الخزينة/البنك، ويُرحَّل المتبقي ({formatMoney(Math.max(0, netTotal - (parseFloat(instDownPayment) || 0)))}) إلى ذمم العملاء (120301) وتُخصَم الأقساط منه بسندات قبض عند التحصيل (وتُرحَّل فواتير الوردية لدفتر الأستاذ عند إغلاق الوردية).
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowInstallmentModal(false)}
+                className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                رجوع للسلة
+              </button>
+              <button
+                type="button"
+                onClick={handleInstallmentCheckout}
+                disabled={isSubmittingSale || !selectedCustomerId || !installmentPreview?.valid}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-teal-700 text-white text-sm font-bold hover:bg-teal-800 disabled:opacity-45 flex items-center justify-center gap-2 transition-colors"
+              >
+                <Check className="w-4 h-4" />
+                <span>
+                  {isSubmittingSale
+                    ? 'جاري إصدار فاتورة التقسيط...'
+                    : 'اعتماد فاتورة التقسيط وطباعة الجدول والإيصالات'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Installment Plan Schedule & Receipts Modal after Checkout */}
+      {createdInstallmentPlan && (
+        <InstallmentPrintModal
+          plan={createdInstallmentPlan}
+          initialMode="schedule"
+          onClose={() => setCreatedInstallmentPlan(null)}
+        />
+      )}
+
       {/* Full Z-Report Modal for Shift Details & Shift Closing */}
       {zReportMode && (
         <ZReportModal
@@ -3255,9 +3842,33 @@ export const PosTerminalView: React.FC = () => {
                 ))
               )}
             </div>
-            <div className="pt-4 border-t border-slate-800 flex items-center justify-between">
-              <span className="text-lg text-slate-300">الإجمالي المستحق</span>
-              <span className="text-3xl font-bold text-teal-400 tabular-nums">{formatMoney(netTotal)}</span>
+            <div className="pt-4 border-t border-slate-800 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-lg text-slate-300">الإجمالي المستحق</span>
+                <span className="text-3xl font-bold text-teal-400 tabular-nums">{formatMoney(netTotal)}</span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-xs">
+                <span className="text-slate-400 truncate">
+                  رابط الشاشة المستقلة للعميل (مزامنة فورية):{' '}
+                  <code className="text-teal-300 font-mono">/?customerDisplay=1</code>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url =
+                      typeof window !== 'undefined'
+                        ? `${window.location.origin}/?customerDisplay=1`
+                        : '/?customerDisplay=1';
+                    navigator.clipboard?.writeText(url).then(
+                      () => notifyToast('success', 'تم نسخ رابط شاشة العميل المباشرة لفتحه على الشاشة الثانية.'),
+                      () => notifyToast('info', url)
+                    );
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-600 text-white font-semibold shrink-0"
+                >
+                  نسخ رابط الشاشة الثانية
+                </button>
+              </div>
             </div>
           </div>
         </div>

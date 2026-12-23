@@ -28,6 +28,7 @@ import { usePos } from '../context/PosContext';
 import { InvoicePaperSize, PrintPageMargins } from '../types/pos';
 import { formatDateTimeEn } from '../utils/formatters';
 import { SetupWizardView } from './SetupWizardView';
+import { AutoBackupPanel } from './settings/AutoBackupPanel';
 
 type SettingsTabKey = 'company' | 'printing' | 'pos_sales' | 'hosting' | 'security';
 
@@ -392,7 +393,9 @@ export const SettingsView: React.FC = () => {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">إعدادات التطبيق</h1>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">
+            {availableTabs.find((t) => t.key === activeTab)?.label || 'إعدادات التطبيق'}
+          </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             تحكم منظم في بيانات الشركة، حجم الورق وهوامش الطباعة، نقطة البيع، حزمة الاستضافة، والأمان
           </p>
@@ -408,29 +411,6 @@ export const SettingsView: React.FC = () => {
             <span>حفظ الإعدادات</span>
           </button>
         )}
-      </div>
-
-      {/* Category Tabs Bar */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-1.5 flex flex-wrap gap-1.5">
-        {visibleTabs.map((tab) => {
-          const Icon = tab.icon;
-          const isActive = activeTab === tab.key;
-          return (
-            <button
-              key={tab.key}
-              type="button"
-              onClick={() => setActiveTab(tab.key)}
-              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap ${
-                isActive
-                  ? 'bg-teal-700 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span>{tab.label}</span>
-            </button>
-          );
-        })}
       </div>
 
       {/* TAB 1: Company & Branding */}
@@ -927,15 +907,116 @@ export const SettingsView: React.FC = () => {
                 </select>
               </div>
               <div>
-                <label className="block mb-1 text-slate-500">نسبة الضريبة %</label>
+                <label className="flex items-center justify-between gap-2 mb-1 text-slate-600 dark:text-slate-300 font-semibold">
+                  <span>تفعيل الضريبة (VAT)</span>
+                  <input
+                    type="checkbox"
+                    checked={form.taxEnabled ?? Number(form.taxRate || 0) > 0}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      setForm({
+                        ...form,
+                        taxEnabled: enabled,
+                        taxRate: enabled ? (form.taxRate > 0 ? form.taxRate : 15) : 0,
+                      });
+                    }}
+                    className="accent-teal-700 w-4 h-4"
+                  />
+                </label>
                 <input
                   type="number"
                   step="any"
+                  min="0"
+                  max="100"
+                  disabled={!(form.taxEnabled ?? Number(form.taxRate || 0) > 0)}
                   value={form.taxRate}
                   onChange={(e) => setForm({ ...form, taxRate: Number(e.target.value) })}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                  placeholder="0"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums disabled:opacity-50"
                 />
+                <div className="text-[11px] text-slate-500 mt-1">
+                  {(form.taxEnabled ?? Number(form.taxRate || 0) > 0)
+                    ? 'مفعّلة في نقاط البيع والمتجر وتقرير الإقرار الضريبي.'
+                    : 'معطّلة — لا تُحتسب أي ضريبة في الفواتير أو المتجر أو التقارير.'}
+                </div>
               </div>
+            </div>
+
+            {/* Accounting Controls: Period Lock & Fiscal Year */}
+            <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-3">
+              <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                الضوابط المحاسبية وإقفال الفترات المالية
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block mb-1 text-slate-500">تاريخ إقفال الفترة المالية (اختياري)</label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="date"
+                      value={form.accountingPeriodLockDate || ''}
+                      onChange={(e) =>
+                        setForm({ ...form, accountingPeriodLockDate: e.target.value || undefined })
+                      }
+                      className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                    />
+                    {form.accountingPeriodLockDate && (
+                      <button
+                        type="button"
+                        onClick={() => setForm({ ...form, accountingPeriodLockDate: undefined })}
+                        className="px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        فتح
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 mt-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const now = new Date();
+                        const prevMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0);
+                        const iso = `${prevMonthEnd.getFullYear()}-${String(prevMonthEnd.getMonth() + 1).padStart(2, '0')}-${String(prevMonthEnd.getDate()).padStart(2, '0')}`;
+                        setForm({ ...form, accountingPeriodLockDate: iso });
+                      }}
+                      className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 hover:underline"
+                    >
+                      إقفال حتى نهاية الشهر الماضي
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="block mb-1 text-slate-500">شهر بداية السنة المالية</label>
+                  <select
+                    value={form.fiscalYearStartMonth || 1}
+                    onChange={(e) =>
+                      setForm({ ...form, fiscalYearStartMonth: Number(e.target.value) })
+                    }
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                  >
+                    {[
+                      'يناير (1)',
+                      'فبراير (2)',
+                      'مارس (3)',
+                      'أبريل (4)',
+                      'مايو (5)',
+                      'يونيو (6)',
+                      'يوليو (7)',
+                      'أغسطس (8)',
+                      'سبتمبر (9)',
+                      'أكتوبر (10)',
+                      'نوفمبر (11)',
+                      'ديسمبر (12)',
+                    ].map((label, idx) => (
+                      <option key={label} value={idx + 1}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                يمنع الإقفال تسجيل أو عكس أو حذف أي سند محاسبي بتاريخ يقع في أو قبل تاريخ الإقفال المحدد لحماية القوائم المالية المعتمدة.
+              </p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1009,6 +1090,23 @@ export const SettingsView: React.FC = () => {
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">
                   عند التفعيل يحتفظ رقم الفاتورة الأصلي بنفس التسلسل بعد المزامنة.
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 p-3.5 rounded-xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/40 dark:bg-teal-950/20 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(form.installmentsEnabled)}
+                onChange={(e) => setForm({ ...form, installmentsEnabled: e.target.checked })}
+                className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+              <div>
+                <div className="font-bold text-teal-900 dark:text-teal-200">
+                  تفعيل موديول التقسيط وإدارة الأقساط
+                </div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                  عند التنشيط يُفعَّل خيار البيع بالتقسيط في شاشة البيع (POS) مع إنشاء جداول الأقساط وتحصيلها وطباعة الإيصالات المتسلسلة وإظهار قسم «التقسيط والأقساط» وتقاريره في القائمة الجانبية.
                 </div>
               </div>
             </label>
@@ -1227,6 +1325,8 @@ export const SettingsView: React.FC = () => {
               </div>
             )}
           </div>
+
+          <AutoBackupPanel />
         </div>
       )}
 

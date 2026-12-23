@@ -162,24 +162,6 @@ export const SalesProductVariantReportView: React.FC = () => {
             تحليل مفصل للكميات المباعة والمرتجعات والإيرادات الصافية بعد الخصم وهوامش الربح لكل تباين وباركود
           </p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs">
-          <button
-            onClick={() => setActiveTab('reports')}
-            className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
-          >
-            المالية والمخزنية
-          </button>
-          <button className="px-3 py-1.5 rounded-md font-semibold bg-white dark:bg-slate-900 shadow-sm">
-            مبيعات المنتجات والتباينات
-          </button>
-          <button
-            onClick={() => setActiveTab('warehouse_report')}
-            className="px-3 py-1.5 rounded-md font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900"
-          >
-            تقارير المخازن وتنبيهات النفاد
-          </button>
-        </div>
       </div>
 
       {/* Filters, Sorting, Print & Export */}

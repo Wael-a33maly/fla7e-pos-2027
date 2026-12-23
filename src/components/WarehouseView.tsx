@@ -12,11 +12,13 @@ import {
   Download,
   Eye,
   FilePlus2,
+  Hash,
   History,
   Layers,
   Lock,
   Printer,
   Scale,
+  ScanBarcode,
   Search,
   Trash2,
   Warehouse,
@@ -29,6 +31,7 @@ import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../u
 import { BarcodeSvg } from './BarcodeSvg';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { WarehouseManagementPanel } from './WarehouseManagementPanel';
+import { InventoryProPanel } from './warehouse/InventoryProPanel';
 import { printDocument } from '../utils/print';
 
 type WarehouseSubTab =
@@ -41,7 +44,10 @@ type WarehouseSubTab =
   | 'waste'
   | 'transfer'
   | 'history'
-  | 'movements';
+  | 'movements'
+  | 'stocktake'
+  | 'batches'
+  | 'serials';
 
 interface DraftWarehouseItem {
   productId: string;
@@ -161,7 +167,10 @@ export const WarehouseView: React.FC = () => {
       activeSubTab === 'waste' ||
       activeSubTab === 'transfer' ||
       activeSubTab === 'history' ||
-      activeSubTab === 'movements'
+      activeSubTab === 'movements' ||
+      activeSubTab === 'stocktake' ||
+      activeSubTab === 'batches' ||
+      activeSubTab === 'serials'
     ) {
       setViewTab(activeSubTab);
     }
@@ -1161,6 +1170,9 @@ export const WarehouseView: React.FC = () => {
     { id: 'transfer', label: 'تحويل مخزني', icon: ArrowLeftRight, visible: canTransfer },
     { id: 'history', label: 'سجل السندات', icon: History, visible: true },
     { id: 'movements', label: 'دفتر الحركات', icon: ArrowDownUp, visible: true },
+    { id: 'stocktake', label: 'الجرد بالباركود', icon: ScanBarcode, visible: canAdjustment },
+    { id: 'batches', label: 'التشغيلات والصلاحية', icon: Calendar, visible: true },
+    { id: 'serials', label: 'السيريال والضمان', icon: Hash, visible: true },
   ];
 
   const isVoucherTab =
@@ -1251,30 +1263,10 @@ export const WarehouseView: React.FC = () => {
         )}
       </div>
 
-      {/* Sub-Tabs Navigation */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs no-print">
-        {tabItems
-          .filter((t) => t.visible)
-          .map((t) => {
-            const Icon = t.icon;
-            const active = viewTab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => switchTab(t.id)}
-                className={`flex items-center gap-1.5 px-3 py-2 rounded-lg font-semibold transition-colors ${
-                  active
-                    ? 'bg-teal-700 text-white'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-      </div>
+      {/* INVENTORY PRO TABS */}
+      {(viewTab === 'stocktake' || viewTab === 'batches' || viewTab === 'serials') && (
+        <InventoryProPanel mode={viewTab} />
+      )}
 
       {/* WAREHOUSES MANAGEMENT TAB */}
       {viewTab === 'warehouses' && (

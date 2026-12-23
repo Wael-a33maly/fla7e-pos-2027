@@ -6,6 +6,7 @@ import {
   CommissionCollectionItem,
   Customer,
   Expense,
+  InstallmentPlan,
   Invoice,
   PaymentMethod,
   Product,
@@ -88,6 +89,7 @@ export const DEFAULT_CHART_OF_ACCOUNTS: ChartAccountNode[] = [
   { id: 'coa_110201', code: '120201', name: 'الحساب البنكي ومبيعات الشبكة (كي نت/بطاقات)', parentId: 'coa_1202', level: 4, type: 'asset', normalBalance: 'debit', subGroup: 'current_asset', isGroup: false, systemKey: 'bank_main', closingSection: 'balance_sheet', isSystem: true, active: true },
   { id: 'coa_110301', code: '120301', name: 'حسابات العملاء (مبيعات آجلة)', parentId: 'coa_1203', level: 4, type: 'asset', normalBalance: 'debit', subGroup: 'current_asset', isGroup: false, systemKey: 'customers_ar', closingSection: 'balance_sheet', isSystem: true, active: true },
   { id: 'coa_110401', code: '120401', name: 'مخزون البضاعة بالمستودعات', parentId: 'coa_1204', level: 4, type: 'asset', normalBalance: 'debit', subGroup: 'current_asset', isGroup: false, systemKey: 'inventory', closingSection: 'balance_sheet', isSystem: true, active: true },
+  { id: 'coa_110402', code: '120402', name: 'ضريبة القيمة المضافة للمدخلات (VAT Input)', parentId: 'coa_1204', level: 4, type: 'asset', normalBalance: 'debit', subGroup: 'current_asset', isGroup: false, systemKey: 'vat_input', closingSection: 'balance_sheet', isSystem: true, active: true },
 
   // =========================================================================
   // 2. LIABILITIES & EQUITY (21 الخصوم الثابتة | 22 الخصوم المتداولة | 23 حقوق الملكية)
@@ -125,6 +127,7 @@ export const DEFAULT_CHART_OF_ACCOUNTS: ChartAccountNode[] = [
   { id: 'coa_420101', code: '320101', name: 'إيرادات إضافية ومتنوعة (سندات قبض)', parentId: 'coa_3201', level: 4, type: 'revenue', normalBalance: 'credit', isGroup: false, systemKey: 'other_revenue', closingSection: 'profit_loss', isSystem: true, active: true },
   { id: 'coa_420102', code: '320102', name: 'فائض تسويات الجرد المخزني', parentId: 'coa_3201', level: 4, type: 'revenue', normalBalance: 'credit', isGroup: false, systemKey: 'inventory_surplus', closingSection: 'profit_loss', isSystem: true, active: true },
   { id: 'coa_320103', code: '320103', name: 'زيادة الصندوق النقدي في الورديات', parentId: 'coa_3201', level: 4, type: 'revenue', normalBalance: 'credit', isGroup: false, systemKey: 'cash_variance_gain', closingSection: 'profit_loss', isSystem: true, active: true },
+  { id: 'coa_320104_del', code: '320104', name: 'إيرادات التوصيل والشحن (المتجر الإلكتروني)', parentId: 'coa_3201', level: 4, type: 'revenue', normalBalance: 'credit', isGroup: false, systemKey: 'delivery_revenue', closingSection: 'profit_loss', isSystem: true, active: true },
 
   // =========================================================================
   // 4. COSTS — صافي المشتريات (منفصلة عن المصروفات!)
@@ -463,6 +466,10 @@ export interface AnalyticalAccounts {
     fixedBonusAmount: number;
     salesCommissionEstimate: number;
     collectionCommissionEstimate: number;
+    installmentProductFixedCommission: number;
+    installmentCollectionsAmount: number;
+    installmentCollectionCommissionRate: number;
+    installmentCollectionCommissionEstimate: number;
     active: boolean;
     customerCount: number;
     invoiceCount: number;
@@ -598,6 +605,7 @@ export function computeAccountingSnapshot(params: {
   shifts: Shift[];
   salesReps?: SalesRep[];
   salesRepCommissionSchemes?: SalesRepCommissionScheme[];
+  installmentPlans?: InstallmentPlan[];
   decimals?: number;
 }): AccountingSnapshot {
   const {
@@ -620,6 +628,7 @@ export function computeAccountingSnapshot(params: {
     shifts,
     salesReps = [],
     salesRepCommissionSchemes = [],
+    installmentPlans = [],
     decimals = 3,
   } = params;
 
@@ -832,9 +841,7 @@ export function computeAccountingSnapshot(params: {
   const filteredShifts = shifts.filter((s) => inFilter(s.branchId, s.closedAt || s.openedAt));
 
   for (const s of filteredShifts) {
-    const bStat = ensureBranchStat(s.branchId);
-    if (s.status === 'closed') bStat.closedShiftCount += 1;
-    else bStat.openShiftCount += 1;
+    const isPosted = s.status === 'closed' || shiftClosingMode === 'include_open';
 
     const shiftInvoices = invoices.filter(
       (i) => i.shiftId === s.id && i.branchId === s.branchId && i.status === 'completed'
@@ -844,6 +851,7 @@ export function computeAccountingSnapshot(params: {
     let saleSubtotal = 0;
     let saleDiscount = 0;
     let saleTax = 0;
+    let saleDeliveryFee = 0;
     let saleNet = 0;
     let saleCash = 0;
     let saleBank = 0;
@@ -863,6 +871,10 @@ export function computeAccountingSnapshot(params: {
 
     if (shiftInvoices.length > 0) {
       for (const inv of shiftInvoices) {
+        // Unpaid online orders are recorded operationally but NOT recognized financially until payment is confirmed
+        if (inv.isOnlineOrder && inv.onlinePaymentStatus !== 'paid' && (!inv.payments || inv.payments.length === 0)) {
+          continue;
+        }
         const isSale = inv.type === 'sale';
         const sign = isSale ? 1 : -1;
         const invCogs = inv.items.reduce((sum, it) => sum + it.cost * it.qty, 0);
@@ -889,6 +901,7 @@ export function computeAccountingSnapshot(params: {
           saleSubtotal += inv.subtotal;
           saleDiscount += inv.discount;
           saleTax += inv.tax;
+          saleDeliveryFee += Number(inv.deliveryFee || 0);
           saleNet += inv.netTotal;
           saleCash += cashP;
           saleBank += bankP;
@@ -933,7 +946,17 @@ export function computeAccountingSnapshot(params: {
     const netUnderCollectionSales = saleUnderCollection - retUnderCollection;
     const netShiftSales = saleNet - retNet;
 
-    const isPosted = s.status === 'closed' || shiftClosingMode === 'include_open';
+    if (!isPosted) {
+      // Internally preserve unposted COGS so inventory asset value and Balance Sheet remain balanced
+      // until the shift is closed, without exposing any open-shift rows, balances, or counters.
+      openShiftUnpostedCogs += shiftCogs;
+      continue;
+    }
+
+    const bStat = ensureBranchStat(s.branchId);
+    if (s.status === 'closed') bStat.closedShiftCount += 1;
+    else bStat.openShiftCount += 1;
+
     const branchName = branches.find((b) => b.id === s.branchId)?.name || s.branchId;
     const shiftRef = `SHF-${s.id.slice(-6).toUpperCase()}`;
     const shiftDate = s.closedAt || s.openedAt;
@@ -959,58 +982,6 @@ export function computeAccountingSnapshot(params: {
       variance: s.closingCash !== null ? round(s.closingCash - s.expectedCash) : 0,
       isPostedInLedger: isPosted,
     });
-
-    if (!isPosted) {
-      pendingOpenShifts.count += 1;
-      pendingOpenShifts.totalSalesNet += netShiftSales;
-      pendingOpenShifts.totalExpenses += shiftExpTotal;
-      pendingOpenShifts.cashIn += netCashSales;
-      pendingOpenShifts.bankIn += netBankSales;
-      pendingOpenShifts.creditIn += netCreditSales;
-      pendingOpenShifts.underCollectionIn += netUnderCollectionSales;
-      openShiftUnpostedCogs += shiftCogs;
-
-      ledger.push({
-        id: `led_shf_${s.id}`,
-        createdAt: shiftDate,
-        branchId: s.branchId,
-        sourceModule: 'pos',
-        sourceLabel: 'إجمالي وردية (مفتوحة)',
-        referenceNo: shiftRef,
-        description: `وردية ${s.userName} (${branchName}) — ${shiftInvoices.length || s.invoiceCount} فاتورة · بانتظار إغلاق الوردية لقفل المبلغ في الأستاذ`,
-        fromAccount: 'مبيعات POS قيد التشغيل (معلق)',
-        toAccount: 'صناديق وبنوك قيد الجرد',
-        channel: netCashSales >= netBankSales ? 'cash' : 'bank',
-        channelLabel: 'معلق بالوردية المفتوحة',
-        inflow: 0,
-        outflow: 0,
-        pnlImpact: 0,
-        isShiftTotal: true,
-        shiftStatus: 'open',
-        isPostedInLedger: false,
-        pendingAmount: round(netShiftSales - shiftExpTotal),
-        userId: s.userId,
-        userName: s.userName,
-      });
-
-      postLine({
-        id: `gl_shf_open_${s.id}`,
-        entryId: `led_shf_${s.id}`,
-        createdAt: shiftDate,
-        branchId: s.branchId,
-        account: getSysAcc('cash_main'),
-        sourceModule: 'pos_shift',
-        sourceLabel: 'وردية مفتوحة (معلق)',
-        referenceNo: shiftRef,
-        description: `إجمالي وردية مفتوحة: ${s.userName} (${branchName}) — لا يُغلق بالأستاذ إلا بعد إغلاق الوردية`,
-        debit: 0,
-        credit: 0,
-        isClosedPosted: false,
-        pendingAmount: round(netShiftSales - shiftExpTotal),
-        userName: s.userName,
-      });
-      continue;
-    }
 
     // Posted Shift Totals
     grossSales += saleNet;
@@ -1225,6 +1196,23 @@ export function computeAccountingSnapshot(params: {
           description: `ضريبة القيمة المضافة — وردية ${s.userName}`,
           debit: 0,
           credit: saleTax,
+          isClosedPosted: true,
+          userName: s.userName,
+        });
+      }
+      if (saleDeliveryFee > 0) {
+        postLine({
+          id: `gl_shf_sdel_${s.id}`,
+          entryId,
+          createdAt: shiftDate,
+          branchId: s.branchId,
+          account: getSysAcc('delivery_revenue'),
+          sourceModule: 'pos_shift',
+          sourceLabel: 'إيرادات توصيل المتجر',
+          referenceNo: shiftRef,
+          description: `رسوم توصيل طلبات المتجر — وردية ${s.userName}`,
+          debit: 0,
+          credit: saleDeliveryFee,
           isClosedPosted: true,
           userName: s.userName,
         });
@@ -1463,6 +1451,444 @@ export function computeAccountingSnapshot(params: {
         credit: shortage,
         isClosedPosted: true,
         userName: s.userName,
+      });
+    }
+  }
+
+  // =========================================================================
+  // 1b. STANDALONE INSTALLMENT INVOICES (issued outside POS shifts)
+  // =========================================================================
+  const standaloneInstallmentInvoices = invoices.filter(
+    (inv) =>
+      inv.status === 'completed' &&
+      inv.type === 'sale' &&
+      Boolean(inv.isInstallment) &&
+      !inv.shiftId &&
+      inFilter(inv.branchId, inv.invoiceDate || inv.createdAt)
+  );
+
+  for (const inv of standaloneInstallmentInvoices) {
+    const invDate = inv.invoiceDate || inv.createdAt;
+    const invRef = inv.invoiceNumber;
+    const entryId = `led_inst_inv_${inv.id}`;
+    const invCogs = inv.items.reduce((sum, it) => sum + Number(it.cost || 0) * Number(it.qty || 0), 0);
+
+    let cashP = 0;
+    let bankP = 0;
+    let creditP = 0;
+    let underColP = 0;
+    for (const p of inv.payments || []) {
+      const pmType = classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods);
+      if (pmType === 'cash') cashP += p.amount;
+      else if (pmType === 'credit') creditP += p.amount;
+      else if (pmType === 'under_collection') underColP += p.amount;
+      else bankP += p.amount;
+    }
+
+    const bStat = ensureBranchStat(inv.branchId);
+    bStat.netSales += inv.netTotal;
+    bStat.cogs += invCogs;
+
+    grossSales += inv.netTotal;
+    salesDiscounts += inv.discount;
+    salesTax += inv.tax;
+    cogs += invCogs;
+    posCashIn += cashP;
+    posBankIn += bankP;
+    posCreditSales += creditP;
+    posUnderCollectionSales += underColP;
+
+    if (inv.customerId && creditP > 0) {
+      customerCreditSalesMap.set(
+        inv.customerId,
+        (customerCreditSalesMap.get(inv.customerId) || 0) + creditP
+      );
+    }
+
+    const branchName = branches.find((b) => b.id === inv.branchId)?.name || inv.branchId;
+    const chParts: string[] = [];
+    if (cashP > 0) chParts.push(`مقدم نقدي ${round(cashP).toFixed(decimals)}`);
+    if (bankP > 0) chParts.push(`مقدم بنكي ${round(bankP).toFixed(decimals)}`);
+    if (creditP > 0) chParts.push(`أقساط آجلة ${round(creditP).toFixed(decimals)}`);
+
+    ledger.push({
+      id: entryId,
+      createdAt: invDate,
+      branchId: inv.branchId,
+      sourceModule: 'pos',
+      sourceLabel: 'فاتورة تقسيط مستقلة',
+      referenceNo: invRef,
+      description: `فاتورة تقسيط للعميل ${inv.customerName || 'عميل'} (${branchName})${
+        chParts.length ? ` · ${chParts.join(' | ')}` : ''
+      }`,
+      fromAccount: 'حساب مبيعات نقاط البيع (310101)',
+      toAccount: creditP > 0 ? 'ذمم العملاء (120301) والمقدم' : 'الصندوق / البنك',
+      channel: creditP >= cashP && creditP >= bankP ? 'credit' : bankP > cashP ? 'bank' : 'cash',
+      channelLabel: chParts.join(' + ') || 'تقسيط',
+      inflow: round(inv.netTotal),
+      outflow: 0,
+      pnlImpact: round(inv.netTotal - invCogs),
+      isPostedInLedger: true,
+      userId: inv.userId,
+      userName: inv.userName,
+    });
+
+    if (cashP > 0) {
+      postLine({
+        id: `gl_inst_cash_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('cash_main'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'فاتورة تقسيط مستقلة',
+        referenceNo: invRef,
+        description: `مقدم نقدي — فاتورة تقسيط ${invRef}`,
+        debit: cashP,
+        credit: 0,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (bankP > 0) {
+      postLine({
+        id: `gl_inst_bank_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('bank_main'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'فاتورة تقسيط مستقلة',
+        referenceNo: invRef,
+        description: `مقدم بنكي — فاتورة تقسيط ${invRef}`,
+        debit: bankP,
+        credit: 0,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (creditP > 0) {
+      postLine({
+        id: `gl_inst_ar_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('customers_ar'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'فاتورة تقسيط مستقلة',
+        referenceNo: invRef,
+        description: `ذمة عميل بالأقساط — ${inv.customerName || ''} (${invRef})`,
+        debit: creditP,
+        credit: 0,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (underColP > 0) {
+      postLine({
+        id: `gl_inst_ucol_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('cash_under_collection'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'فاتورة تقسيط مستقلة',
+        referenceNo: invRef,
+        description: `تحت التحصيل — فاتورة تقسيط ${invRef}`,
+        debit: underColP,
+        credit: 0,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (inv.discount > 0) {
+      postLine({
+        id: `gl_inst_disc_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('sales_discounts'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'فاتورة تقسيط مستقلة',
+        referenceNo: invRef,
+        description: `خصم مسموح — فاتورة تقسيط ${invRef}`,
+        debit: inv.discount,
+        credit: 0,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    postLine({
+      id: `gl_inst_rev_${inv.id}`,
+      entryId,
+      createdAt: invDate,
+      branchId: inv.branchId,
+      account: getSysAcc('sales_revenue'),
+      sourceModule: 'pos_shift',
+      sourceLabel: 'فاتورة تقسيط مستقلة',
+      referenceNo: invRef,
+      description: `إيراد مبيعات تقسيط — ${invRef}`,
+      debit: 0,
+      credit: inv.subtotal,
+      isClosedPosted: true,
+      userName: inv.userName,
+    });
+    if (inv.tax > 0) {
+      postLine({
+        id: `gl_inst_tax_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('vat_payable'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'فاتورة تقسيط مستقلة',
+        referenceNo: invRef,
+        description: `ضريبة القيمة المضافة — فاتورة تقسيط ${invRef}`,
+        debit: 0,
+        credit: inv.tax,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (invCogs > 0) {
+      postLine({
+        id: `gl_inst_cogs_d_${inv.id}`,
+        entryId: `${entryId}_cogs`,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('cogs'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'تكلفة مبيعات تقسيط',
+        referenceNo: invRef,
+        description: `تكلفة البضاعة المباعة — فاتورة تقسيط ${invRef}`,
+        debit: invCogs,
+        credit: 0,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+      postLine({
+        id: `gl_inst_cogs_c_${inv.id}`,
+        entryId: `${entryId}_cogs`,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('inventory'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'تكلفة مبيعات تقسيط',
+        referenceNo: invRef,
+        description: `خصم المخزون — فاتورة تقسيط ${invRef}`,
+        debit: 0,
+        credit: invCogs,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+  }
+
+  // =========================================================================
+  // 1c. STANDALONE INSTALLMENT RETURNS (issued outside POS shifts)
+  // =========================================================================
+  const standaloneInstallmentReturns = invoices.filter(
+    (inv) =>
+      inv.status === 'completed' &&
+      inv.type === 'return' &&
+      Boolean(inv.isInstallment || inv.installmentPlanId) &&
+      !inv.shiftId &&
+      inFilter(inv.branchId, inv.invoiceDate || inv.createdAt)
+  );
+
+  for (const inv of standaloneInstallmentReturns) {
+    const invDate = inv.invoiceDate || inv.createdAt;
+    const invRef = inv.invoiceNumber;
+    const entryId = `led_inst_ret_${inv.id}`;
+    const invCogs = inv.items.reduce((sum, it) => sum + Number(it.cost || 0) * Number(it.qty || 0), 0);
+    const retNetSubtotal = Math.max(0, round(inv.subtotal - inv.discount));
+
+    let cashP = 0;
+    let bankP = 0;
+    let creditP = 0;
+    let underColP = 0;
+    for (const p of inv.payments || []) {
+      const pmType = classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods);
+      if (pmType === 'cash') cashP += p.amount;
+      else if (pmType === 'credit') creditP += p.amount;
+      else if (pmType === 'under_collection') underColP += p.amount;
+      else bankP += p.amount;
+    }
+    if ((inv.payments || []).length === 0 && inv.netTotal > 0) {
+      creditP = inv.netTotal;
+    }
+
+    const bStat = ensureBranchStat(inv.branchId);
+    bStat.netSales -= inv.netTotal;
+    bStat.cogs -= invCogs;
+
+    salesReturns += inv.netTotal;
+    salesTax -= inv.tax;
+    cogs -= invCogs;
+    posCashIn -= cashP;
+    posBankIn -= bankP;
+    posCreditSales -= creditP;
+    posUnderCollectionSales -= underColP;
+
+    if (inv.customerId && creditP > 0) {
+      customerCreditSalesMap.set(
+        inv.customerId,
+        (customerCreditSalesMap.get(inv.customerId) || 0) - creditP
+      );
+    }
+
+    ledger.push({
+      id: entryId,
+      createdAt: invDate,
+      branchId: inv.branchId,
+      sourceModule: 'pos',
+      sourceLabel: 'مرتجع فاتورة تقسيط مستقلة',
+      referenceNo: invRef,
+      description: `مرتجع تقسيط للعميل ${inv.customerName || 'عميل'} — ${invRef}`,
+      fromAccount: 'ذمم العملاء (120301) / الصندوق',
+      toAccount: 'مرتجعات المبيعات (310102)',
+      channel: creditP >= cashP && creditP >= bankP ? 'credit' : bankP > cashP ? 'bank' : 'cash',
+      channelLabel: 'مرتجع تقسيط',
+      inflow: 0,
+      outflow: round(inv.netTotal),
+      pnlImpact: round(-inv.netTotal + invCogs),
+      isPostedInLedger: true,
+      userId: inv.userId,
+      userName: inv.userName,
+    });
+
+    if (retNetSubtotal > 0) {
+      postLine({
+        id: `gl_inst_rrev_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('sales_returns'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'مرتجع فاتورة تقسيط',
+        referenceNo: invRef,
+        description: `عكس إيراد مبيعات تقسيط — ${invRef}`,
+        debit: retNetSubtotal,
+        credit: 0,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (inv.tax > 0) {
+      postLine({
+        id: `gl_inst_rtax_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('vat_payable'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'مرتجع فاتورة تقسيط',
+        referenceNo: invRef,
+        description: `عكس ضريبة القيمة المضافة — ${invRef}`,
+        debit: inv.tax,
+        credit: 0,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (cashP > 0) {
+      postLine({
+        id: `gl_inst_rcash_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('cash_main'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'مرتجع فاتورة تقسيط',
+        referenceNo: invRef,
+        description: `صرف مرتجع تقسيط نقدي — ${invRef}`,
+        debit: 0,
+        credit: cashP,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (bankP > 0) {
+      postLine({
+        id: `gl_inst_rbank_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('bank_main'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'مرتجع فاتورة تقسيط',
+        referenceNo: invRef,
+        description: `صرف مرتجع تقسيط بنكي — ${invRef}`,
+        debit: 0,
+        credit: bankP,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (creditP > 0) {
+      postLine({
+        id: `gl_inst_rar_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('customers_ar'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'مرتجع فاتورة تقسيط',
+        referenceNo: invRef,
+        description: `تخفيض ذمة العميل بالأقساط — ${inv.customerName || ''} (${invRef})`,
+        debit: 0,
+        credit: creditP,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (underColP > 0) {
+      postLine({
+        id: `gl_inst_rucol_${inv.id}`,
+        entryId,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('cash_under_collection'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'مرتجع فاتورة تقسيط',
+        referenceNo: invRef,
+        description: `عكس تحت التحصيل — ${invRef}`,
+        debit: 0,
+        credit: underColP,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+    }
+    if (invCogs > 0) {
+      postLine({
+        id: `gl_inst_rcogs_d_${inv.id}`,
+        entryId: `${entryId}_cogs`,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('inventory'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'إعادة مخزون مرتجع تقسيط',
+        referenceNo: invRef,
+        description: `إرجاع بضاعة للمخزون — مرتجع تقسيط ${invRef}`,
+        debit: invCogs,
+        credit: 0,
+        isClosedPosted: true,
+        userName: inv.userName,
+      });
+      postLine({
+        id: `gl_inst_rcogs_c_${inv.id}`,
+        entryId: `${entryId}_cogs`,
+        createdAt: invDate,
+        branchId: inv.branchId,
+        account: getSysAcc('cogs'),
+        sourceModule: 'pos_shift',
+        sourceLabel: 'عكس تكلفة مرتجع تقسيط',
+        referenceNo: invRef,
+        description: `عكس تكلفة البضاعة المباعة — مرتجع تقسيط ${invRef}`,
+        debit: 0,
+        credit: invCogs,
+        isClosedPosted: true,
+        userName: inv.userName,
       });
     }
   }
@@ -1891,12 +2317,97 @@ export function computeAccountingSnapshot(params: {
     acc.systemKey === 'bank_main' || acc.parentId === 'coa_1202' || acc.code.startsWith('1202');
 
   accountingVouchers
-    .filter((v) => inFilter(v.branchId, v.createdAt))
+    .filter((v) => v.status !== 'draft' && inFilter(v.branchId, v.createdAt))
     .forEach((v) => {
+      const entryId = `led_acc_${v.id}`;
+
+      // Compound Multi-Line Journal Entry support (posts exact debit/credit per line)
+      if (v.lines && v.lines.length >= 2) {
+        let compoundInflow = 0;
+        let compoundOutflow = 0;
+        let compoundPnl = 0;
+        const totalLineDebit = v.lines.reduce((s, ln) => s + Number(ln.debit || 0), 0);
+        const label = v.reversedVoucherId ? 'قيد عكسي مركّب' : 'قيد يومية مركّب';
+        const debitNames: string[] = [];
+        const creditNames: string[] = [];
+
+        v.lines.forEach((ln, idx) => {
+          const lineAcc = resolveAccountByLabelOrId(ln.accountId, ln.accountName, v, ln.debit > 0 ? 'to' : 'from');
+          const d = Number(ln.debit || 0);
+          const c = Number(ln.credit || 0);
+          if (d <= 0 && c <= 0) return;
+
+          if (d > 0) debitNames.push(lineAcc.name);
+          if (c > 0) creditNames.push(lineAcc.name);
+
+          if (isCashAccount(lineAcc) || isBankAccount(lineAcc)) {
+            compoundInflow += d;
+            compoundOutflow += c;
+          }
+          if (lineAcc.type === 'revenue') compoundPnl += c - d;
+          if (lineAcc.type === 'expense') compoundPnl += c - d;
+
+          if (v.partyId) {
+            if (lineAcc.systemKey === 'customers_ar') {
+              if (d > 0) {
+                customerCreditSalesMap.set(v.partyId, (customerCreditSalesMap.get(v.partyId) || 0) + d);
+              }
+              if (c > 0) {
+                customerReceiptsMap.set(v.partyId, (customerReceiptsMap.get(v.partyId) || 0) + c);
+              }
+            } else if (lineAcc.systemKey === 'suppliers_ap') {
+              if (d > 0) {
+                supplierVoucherPaymentsMap.set(v.partyId, (supplierVoucherPaymentsMap.get(v.partyId) || 0) + d);
+              }
+              if (c > 0) {
+                supplierVoucherRefundsMap.set(v.partyId, (supplierVoucherRefundsMap.get(v.partyId) || 0) + c);
+              }
+            }
+          }
+
+          postLine({
+            id: `gl_acc_ln_${v.id}_${idx}`,
+            entryId,
+            createdAt: v.createdAt,
+            branchId: v.branchId,
+            account: lineAcc,
+            sourceModule: 'accounting',
+            sourceLabel: label,
+            referenceNo: v.voucherNumber,
+            description: `${ln.memo || v.category || v.notes || label}`,
+            debit: d,
+            credit: c,
+            isClosedPosted: true,
+            userName: v.userName,
+          });
+        });
+
+        journalTotal += totalLineDebit;
+        ledger.push({
+          id: entryId,
+          createdAt: v.createdAt,
+          branchId: v.branchId,
+          sourceModule: 'accounting',
+          sourceLabel: label,
+          referenceNo: v.voucherNumber,
+          description: `${v.category || label}${v.notes ? ` — ${v.notes}` : ''}`,
+          fromAccount: creditNames.slice(0, 2).join(' + ') || 'متعدد دائن',
+          toAccount: debitNames.slice(0, 2).join(' + ') || 'متعدد مدين',
+          channel: v.channel,
+          channelLabel: label,
+          inflow: compoundInflow,
+          outflow: compoundOutflow,
+          pnlImpact: compoundPnl,
+          isPostedInLedger: true,
+          userId: v.userId,
+          userName: v.userName,
+        });
+        return;
+      }
+
       const fromAcc = resolveAccountByLabelOrId(v.fromAccountId, v.fromAccount, v, 'from');
       const toAcc = resolveAccountByLabelOrId(v.toAccountId, v.toAccount, v, 'to');
       const bStat = ensureBranchStat(v.branchId);
-      const entryId = `led_acc_${v.id}`;
 
       if (v.type === 'receipt') {
         receiptTotal += v.amount;
@@ -1951,6 +2462,10 @@ export function computeAccountingSnapshot(params: {
           supplierPaymentsViaVouchers += v.amount;
           if (v.partyId) {
             supplierVoucherPaymentsMap.set(v.partyId, (supplierVoucherPaymentsMap.get(v.partyId) || 0) + v.amount);
+          }
+        } else if (v.partyType === 'customer' || toAcc.systemKey === 'customers_ar') {
+          if (v.partyId) {
+            customerCreditSalesMap.set(v.partyId, (customerCreditSalesMap.get(v.partyId) || 0) + v.amount);
           }
         } else if (v.partyType === 'owner' || toAcc.systemKey === 'owner_drawings') {
           ownerDrawings += v.amount;
@@ -2074,9 +2589,62 @@ export function computeAccountingSnapshot(params: {
   // =========================================================================
   // 5. OPENING RECONCILIATIONS (SUPPLIER BALANCES & CATALOG BASELINE INVENTORY)
   // =========================================================================
+  const getPartyOpeningAmount = (party: {
+    openingBalance?: number;
+    openingBalanceMode?: 'fixed' | 'installments';
+    openingBalanceInstallments?: Array<{ amount: number }>;
+  }): number => {
+    if (
+      party.openingBalanceMode === 'installments' &&
+      Array.isArray(party.openingBalanceInstallments) &&
+      party.openingBalanceInstallments.length > 0
+    ) {
+      return round(party.openingBalanceInstallments.reduce((s, r) => s + Number(r.amount || 0), 0));
+    }
+    return round(Number(party.openingBalance || 0));
+  };
+
+  const customerOpeningTotal =
+    branchFilter === 'all' && !dateFrom && !dateTo
+      ? customers.reduce((sum, c) => sum + Math.max(0, getPartyOpeningAmount(c)), 0)
+      : 0;
+
+  if (customerOpeningTotal > 0) {
+    postLine({
+      id: 'gl_open_cus_d',
+      entryId: 'open_cus',
+      createdAt: new Date(0).toISOString(),
+      branchId: branchFilter === 'all' ? branches[0]?.id || 'all' : branchFilter,
+      account: getSysAcc('customers_ar'),
+      sourceModule: 'opening',
+      sourceLabel: 'أرصدة افتتاحية',
+      referenceNo: 'OPEN-AR',
+      description: 'الأرصدة الافتتاحية المستحقة على العملاء',
+      debit: customerOpeningTotal,
+      credit: 0,
+      isClosedPosted: true,
+      userName: 'النظام المحاسبي',
+    });
+    postLine({
+      id: 'gl_open_cus_c',
+      entryId: 'open_cus',
+      createdAt: new Date(0).toISOString(),
+      branchId: branchFilter === 'all' ? branches[0]?.id || 'all' : branchFilter,
+      account: getSysAcc('capital'),
+      sourceModule: 'opening',
+      sourceLabel: 'أرصدة افتتاحية',
+      referenceNo: 'OPEN-AR',
+      description: 'مقابل الأرصدة الافتتاحية للعملاء',
+      debit: 0,
+      credit: customerOpeningTotal,
+      isClosedPosted: true,
+      userName: 'النظام المحاسبي',
+    });
+  }
+
   const supplierOpeningTotal =
     branchFilter === 'all' && !dateFrom && !dateTo
-      ? suppliers.reduce((sum, s) => sum + s.openingBalance, 0)
+      ? suppliers.reduce((sum, s) => sum + Math.max(0, getPartyOpeningAmount(s)), 0)
       : 0;
 
   if (supplierOpeningTotal > 0) {
@@ -2304,6 +2872,7 @@ export function computeAccountingSnapshot(params: {
 
   // Profit & Loss Account (حساب الأرباح والخسائر — المصروفات مفصولة عن التكاليف)
   const otherRevAcc = getComputedSys('other_revenue');
+  const deliveryRevAcc = getComputedSys('delivery_revenue');
   const invSurplusAcc = getComputedSys('inventory_surplus');
   const cashVarGainAcc = getComputedSys('cash_variance_gain');
   const shiftExpAcc = getComputedSys('shift_expenses');
@@ -2322,7 +2891,7 @@ export function computeAccountingSnapshot(params: {
     .filter((a) => !a.isGroup && !a.systemKey && a.type === 'revenue' && Math.abs(a.balance) > 0.0001)
     .reduce((s, a) => s + a.balance, 0);
 
-  const plOtherRev = round(otherRevAcc.balance + customRevenues);
+  const plOtherRev = round(otherRevAcc.balance + deliveryRevAcc.balance + customRevenues);
   const plInvSurplus = invSurplusAcc.balance;
   const plCashVarGain = cashVarGainAcc.balance;
   const plTotalCredits = round(tbGrossProfit + plOtherRev + plInvSurplus + plCashVarGain);
@@ -2457,20 +3026,21 @@ export function computeAccountingSnapshot(params: {
 
   // Analytical Sub-Ledgers
   const analyticalCustomers: AnalyticalAccounts['customers'] = customers.map((c) => {
+    const op = branchFilter === 'all' ? getPartyOpeningAmount(c) : 0;
     const cs = round(customerCreditSalesMap.get(c.id) || 0);
     const rec = round(customerReceiptsMap.get(c.id) || 0);
     return {
       customerId: c.id,
       customerName: c.name,
       phone: c.phone,
-      creditSales: cs,
+      creditSales: round(op + cs),
       receipts: rec,
-      netReceivable: round(cs - rec),
+      netReceivable: round(op + cs - rec),
     };
   });
 
   const analyticalSuppliers: AnalyticalAccounts['suppliers'] = suppliers.map((sup) => {
-    const op = branchFilter === 'all' ? sup.openingBalance : 0;
+    const op = branchFilter === 'all' ? getPartyOpeningAmount(sup) : 0;
     const netPur = round(supplierNetPurchasesMap.get(sup.id) || 0);
     const paidPur = round(supplierPaidOnPurMap.get(sup.id) || 0);
     const vPay = round(supplierVoucherPaymentsMap.get(sup.id) || 0);
@@ -2620,6 +3190,39 @@ export function computeAccountingSnapshot(params: {
   const repById = new Map(salesReps.map((r) => [r.id, r]));
   const invoiceByNumber = new Map(invoices.map((i) => [i.invoiceNumber, i]));
   const invoiceById = new Map(invoices.map((i) => [i.id, i]));
+  const installmentInvoiceIds = new Set(
+    installmentPlans.filter((p) => p.status !== 'cancelled').map((p) => p.invoiceId)
+  );
+  const installmentPlanByInvoiceId = new Map(
+    installmentPlans.filter((p) => p.status !== 'cancelled').map((p) => [p.invoiceId, p])
+  );
+  const variantFixedCommMap = new Map<string, number>();
+  products.forEach((p) => {
+    p.variants.forEach((v) => {
+      variantFixedCommMap.set(`${p.id}::${v.id}`, Math.max(0, Number(v.salesRepCommission) || 0));
+    });
+  });
+
+  const isInstallmentInvoice = (inv: Invoice): boolean =>
+    Boolean(inv.isInstallment || inv.installmentPlanId || installmentInvoiceIds.has(inv.id));
+
+  const calcInvoiceFixedCommission = (inv: Invoice): number => {
+    let sum = 0;
+    for (const it of inv.items || []) {
+      const unitComm =
+        it.salesRepCommission !== undefined
+          ? Math.max(0, Number(it.salesRepCommission) || 0)
+          : variantFixedCommMap.get(`${it.productId}::${it.variantId}`) ?? 0;
+      sum += unitComm * Math.max(0, Number(it.qty) || 0);
+    }
+    if (sum === 0) {
+      const plan = installmentPlanByInvoiceId.get(inv.id);
+      if (plan?.productFixedCommissionTotal) {
+        return Math.max(0, Number(plan.productFixedCommissionTotal) || 0);
+      }
+    }
+    return round(sum);
+  };
 
   interface RepAcc {
     salesRepId: string;
@@ -2635,6 +3238,11 @@ export function computeAccountingSnapshot(params: {
     creditCollections: number;
     underCollectionReceipts: number;
     otherReceipts: number;
+    installmentGrossSales: number;
+    installmentReturnsTotal: number;
+    installmentCashSales: number;
+    installmentProductFixedCommission: number;
+    installmentCollectionsAmount: number;
   }
   const repMap = new Map<string, RepAcc>();
   const ensureRepAcc = (repId: string, fallbackName?: string): RepAcc => {
@@ -2657,6 +3265,11 @@ export function computeAccountingSnapshot(params: {
       creditCollections: 0,
       underCollectionReceipts: 0,
       otherReceipts: 0,
+      installmentGrossSales: 0,
+      installmentReturnsTotal: 0,
+      installmentCashSales: 0,
+      installmentProductFixedCommission: 0,
+      installmentCollectionsAmount: 0,
     };
     repMap.set(repId, init);
     return init;
@@ -2734,16 +3347,27 @@ export function computeAccountingSnapshot(params: {
       const repAcc = ensureRepAcc(repId, fallbackRepName);
       const mAcc = ensureMatrix(repId, custId, fallbackRepName);
 
+      const isInstInv = isInstallmentInvoice(inv);
+      const fixedComm = isInstInv ? calcInvoiceFixedCommission(inv) : 0;
+
       if (isSale) {
         repAcc.invoiceCount += 1;
         repAcc.grossSales += inv.netTotal;
         mAcc.invoiceCount += 1;
         mAcc.netSales += inv.netTotal;
+        if (isInstInv) {
+          repAcc.installmentGrossSales += inv.netTotal;
+          repAcc.installmentProductFixedCommission += fixedComm;
+        }
       } else {
         repAcc.returnCount += 1;
         repAcc.returnsTotal += inv.netTotal;
         mAcc.returnsTotal += inv.netTotal;
         mAcc.netSales -= inv.netTotal;
+        if (isInstInv) {
+          repAcc.installmentReturnsTotal += inv.netTotal;
+          repAcc.installmentProductFixedCommission -= fixedComm;
+        }
       }
 
       if (cat === 'credit') {
@@ -2755,11 +3379,14 @@ export function computeAccountingSnapshot(params: {
       } else {
         repAcc.cashSales += sign * inv.netTotal;
         mAcc.cashSales += sign * inv.netTotal;
+        if (isInstInv) {
+          repAcc.installmentCashSales += sign * inv.netTotal;
+        }
       }
     });
 
   accountingVouchers
-    .filter((v) => v.type === 'receipt' && inFilter(v.branchId, v.createdAt))
+    .filter((v) => v.type === 'receipt' && v.status !== 'draft' && v.status !== 'voided' && inFilter(v.branchId, v.createdAt))
     .forEach((v) => {
       const linkedInv =
         (v.linkedInvoiceId ? invoiceById.get(v.linkedInvoiceId) : undefined) ||
@@ -2772,6 +3399,14 @@ export function computeAccountingSnapshot(params: {
 
       const linkedCat = linkedInv ? detectInvoiceCat(linkedInv) : null;
       const fromLbl = `${v.fromAccount || ''} ${v.category || ''}`;
+      const isInstallmentReceipt =
+        v.category === 'تحصيل قسط فاتورة' ||
+        (Boolean(linkedInv && isInstallmentInvoice(linkedInv)) && fromLbl.includes('قسط'));
+
+      if (isInstallmentReceipt) {
+        repAcc.installmentCollectionsAmount += v.amount;
+      }
+
       if (
         linkedCat === 'cash_under_collection' ||
         v.fromAccountId === 'coa_110103' ||
@@ -2818,17 +3453,39 @@ export function computeAccountingSnapshot(params: {
       );
       const commRate = rep?.commissionRate ?? 0;
       const scheme = rep?.commissionSchemeId ? schemeById.get(rep.commissionSchemeId) : undefined;
+      const instFixedComm = Math.max(0, round(acc.installmentProductFixedCommission));
+      const instCollections = Math.max(0, round(acc.installmentCollectionsAmount));
+      const instCollRate = Math.max(0, Number(rep?.installmentCollectionCommissionRate) || 0);
+      const instCollComm = round((instCollections * instCollRate) / 100);
+      // Prevent double counting: whenever installment commissions apply for this rep,
+      // exclude installment invoices and installment receipt vouchers from the regular scheme/fallback base.
+      const excludeInstallmentsFromRegular = instFixedComm > 0 || instCollRate > 0;
+      const regularNetSales = excludeInstallmentsFromRegular
+        ? Math.max(0, round(netSales - (acc.installmentGrossSales - acc.installmentReturnsTotal)))
+        : netSales;
+      const regularCashSales = excludeInstallmentsFromRegular
+        ? Math.max(0, round(acc.cashSales - acc.installmentCashSales))
+        : acc.cashSales;
+      const regularCreditCollections = excludeInstallmentsFromRegular
+        ? Math.max(0, round(acc.creditCollections - instCollections))
+        : acc.creditCollections;
+      const regularReceiptsCollected = excludeInstallmentsFromRegular
+        ? Math.max(0, round(acc.receiptsCollected - instCollections))
+        : acc.receiptsCollected;
       const breakdown = calculateSalesRepCommission({
         rep,
         scheme,
-        netSales,
-        cashSales: acc.cashSales,
-        creditCollections: acc.creditCollections,
+        netSales: regularNetSales,
+        cashSales: regularCashSales,
+        creditCollections: regularCreditCollections,
         underCollectionReceipts: acc.underCollectionReceipts,
         otherReceipts: acc.otherReceipts,
-        receiptsCollected: acc.receiptsCollected,
+        receiptsCollected: regularReceiptsCollected,
         decimals,
       });
+      const totalCommissionEstimate = round(
+        breakdown.totalCommission + instFixedComm + instCollComm
+      );
       const customerCount = customers.filter((c) => c.salesRepId === acc.salesRepId).length;
       return {
         salesRepId: acc.salesRepId,
@@ -2851,6 +3508,10 @@ export function computeAccountingSnapshot(params: {
         fixedBonusAmount: breakdown.fixedBonus,
         salesCommissionEstimate: breakdown.salesCommission,
         collectionCommissionEstimate: breakdown.collectionCommission,
+        installmentProductFixedCommission: instFixedComm,
+        installmentCollectionsAmount: instCollections,
+        installmentCollectionCommissionRate: instCollRate,
+        installmentCollectionCommissionEstimate: instCollComm,
         active: rep ? rep.active : true,
         customerCount,
         invoiceCount: acc.invoiceCount,
@@ -2863,7 +3524,7 @@ export function computeAccountingSnapshot(params: {
         netSales,
         receiptsCollected: round(acc.receiptsCollected),
         creditOutstanding: creditOut,
-        commissionEstimate: breakdown.totalCommission,
+        commissionEstimate: totalCommissionEstimate,
       };
     })
     .sort((a, b) => b.netSales - a.netSales);

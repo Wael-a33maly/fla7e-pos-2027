@@ -16,6 +16,9 @@ export const DEFAULT_STORE_SOCIAL_LINKS: StoreSocialLinks = {
   tiktok: { enabled: false, url: '' },
   snapchat: { enabled: false, url: '' },
   instagram: { enabled: false, url: '' },
+  x: { enabled: false, url: '' },
+  youtube: { enabled: false, url: '' },
+  website: { enabled: false, url: '' },
 };
 
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
@@ -42,6 +45,9 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
     tiktok: { enabled: false, url: '' },
     snapchat: { enabled: false, url: '' },
     instagram: { enabled: false, url: '' },
+    x: { enabled: false, url: '' },
+    youtube: { enabled: false, url: '' },
+    website: { enabled: false, url: '' },
   },
   paymentMethods: {
     cod: true,

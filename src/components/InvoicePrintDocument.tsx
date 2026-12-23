@@ -155,7 +155,14 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
             </div>
           )}
           <div>الكاشير: {invoice.userName}</div>
-          <div className="text-left tabular-nums">{formatDateTimeEn(invoice.createdAt)}</div>
+          <div className="text-left tabular-nums">
+            {invoice.invoiceDate || formatDateTimeEn(invoice.createdAt)}
+          </div>
+          {invoice.parentInvoiceNumber && (
+            <div className="col-span-2 text-rose-700 font-semibold">
+              مرجع الفاتورة الأصلية: <strong className="font-mono-tabular">{invoice.parentInvoiceNumber}</strong>
+            </div>
+          )}
           {tpl.showCustomerCard && (
             <div className="col-span-2">العميل: {invoice.customerName || 'عميل نقدي'}</div>
           )}
@@ -422,7 +429,18 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
             <span className="font-mono-tabular font-bold text-slate-900">{invoice.invoiceNumber}</span>
 
             <span className="text-slate-500 font-semibold">تاريخ الفاتورة:</span>
-            <span className="tabular-nums text-slate-800">{formatDateTimeEn(invoice.createdAt)}</span>
+            <span className="tabular-nums text-slate-800">
+              {invoice.invoiceDate && invoice.invoiceDate !== invoice.createdAt.slice(0, 10)
+                ? invoice.invoiceDate
+                : `${invoice.invoiceDate || invoice.createdAt.slice(0, 10)} · ${formatDateTimeEn(invoice.createdAt).split(' ').slice(1).join(' ')}`}
+            </span>
+
+            {invoice.parentInvoiceNumber && (
+              <>
+                <span className="text-slate-500 font-semibold">الفاتورة الأصلية:</span>
+                <span className="font-mono-tabular font-semibold text-rose-700">{invoice.parentInvoiceNumber}</span>
+              </>
+            )}
 
             <span className="text-slate-500 font-semibold">طريقة الدفع:</span>
             <span className="font-bold" style={{ color: accent }}>

@@ -9,6 +9,7 @@ import {
   Lock,
   Printer,
   Receipt,
+  RotateCcw,
   Search,
   Trash2,
   X,
@@ -44,6 +45,8 @@ export const InvoicesShiftsView: React.FC = () => {
     currentUser,
     isSuperAdmin,
     isBranchManager,
+    isSalesRep,
+    linkedSalesRepId,
     canAccessShift,
     canAccessRecord,
     can,
@@ -53,6 +56,7 @@ export const InvoicesShiftsView: React.FC = () => {
     closeShift,
     activeSubTab,
     setActiveSubTab,
+    navigateTo,
   } = usePos();
 
   const [tab, setTab] = useState<InvoicesShiftsTab>('invoices');
@@ -110,13 +114,25 @@ export const InvoicesShiftsView: React.FC = () => {
 
   const effectiveBranchFilter = isSuperAdmin ? branchFilter : currentBranch.id;
 
+  const effectiveSalesRepFilter = isSalesRep ? linkedSalesRepId || '__none__' : salesRepFilter;
+
   const scopedInvoices = useMemo(() => {
     const q = search.trim().toLowerCase();
     const fromTime = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null;
     const toTime = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null;
 
     const list = invoices.filter((inv) => {
-      if (!canAccessRecord(inv)) return false;
+      const cust = inv.customerId ? customers.find((c) => c.id === inv.customerId) : undefined;
+      if (
+        !canAccessRecord({
+          userId: inv.userId,
+          branchId: inv.branchId,
+          salesRepId: inv.salesRepId || cust?.salesRepId,
+          customerId: inv.customerId || undefined,
+        })
+      ) {
+        return false;
+      }
       if (effectiveBranchFilter !== 'all' && inv.branchId !== effectiveBranchFilter) return false;
       if (invoiceTypeFilter !== 'all' && inv.type !== invoiceTypeFilter) return false;
       if (invoiceStatusFilter !== 'all' && inv.status !== invoiceStatusFilter) return false;
@@ -124,10 +140,9 @@ export const InvoicesShiftsView: React.FC = () => {
       const cat = resolveInvoiceCategory(inv);
       if (invoiceCategoryFilter !== 'all' && cat !== invoiceCategoryFilter) return false;
 
-      if (salesRepFilter !== 'all') {
-        const cust = inv.customerId ? customers.find((c) => c.id === inv.customerId) : undefined;
+      if (effectiveSalesRepFilter !== 'all') {
         const repId = inv.salesRepId || cust?.salesRepId || 'unassigned';
-        if (repId !== salesRepFilter) return false;
+        if (repId !== effectiveSalesRepFilter) return false;
       }
 
       const collectedAmt = Number(inv.collectedAmount ?? (cat === 'cash' ? inv.netTotal : 0));
@@ -169,12 +184,12 @@ export const InvoicesShiftsView: React.FC = () => {
     dateFrom,
     dateTo,
     effectiveBranchFilter,
+    effectiveSalesRepFilter,
     invoiceCategoryFilter,
     invoiceSort,
     invoiceStatusFilter,
     invoiceTypeFilter,
     invoices,
-    salesRepFilter,
     search,
   ]);
 
@@ -399,6 +414,16 @@ export const InvoicesShiftsView: React.FC = () => {
               : 'استخراج وطباعة تقارير Z-Report الإحصائية لإغلاق الورديات اليومية'}
           </p>
         </div>
+        {tab === 'invoices' && can('pos.return') && (
+          <button
+            type="button"
+            onClick={() => navigateTo('sales_returns', 'create')}
+            className="px-3.5 py-2 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>فاتورة مرتجع مبيعات</span>
+          </button>
+        )}
       </div>
 
       {/* =========================================================
@@ -598,17 +623,24 @@ export const InvoicesShiftsView: React.FC = () => {
                   </select>
                 )}
                 <select
-                  value={salesRepFilter}
+                  value={effectiveSalesRepFilter}
+                  disabled={isSalesRep}
                   onChange={(e) => setSalesRepFilter(e.target.value)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 disabled:opacity-75"
                 >
-                  <option value="all">كل المناديب</option>
-                  {salesReps.map((r) => (
+                  {!isSalesRep && <option value="all">كل المناديب</option>}
+                  {(isSalesRep
+                    ? salesReps.filter((r) => linkedSalesRepId && r.id === linkedSalesRepId)
+                    : salesReps
+                  ).map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.name}
                     </option>
                   ))}
-                  <option value="unassigned">بدون مندوب</option>
+                  {!isSalesRep && <option value="unassigned">بدون مندوب</option>}
+                  {isSalesRep && !linkedSalesRepId && (
+                    <option value="__none__">غير مرتبط ببطاقة مندوب</option>
+                  )}
                 </select>
                 <select
                   value={invoiceSort}

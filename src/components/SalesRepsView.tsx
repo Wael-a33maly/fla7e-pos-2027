@@ -92,6 +92,8 @@ export const SalesRepsView: React.FC = () => {
     branches,
     currentBranch,
     isSuperAdmin,
+    isSalesRep,
+    linkedSalesRepId,
     can,
     canAccessRecord,
     invoices,
@@ -106,6 +108,7 @@ export const SalesRepsView: React.FC = () => {
     shifts,
     salesReps,
     salesRepCommissionSchemes,
+    installmentPlans,
     upsertSalesRep,
     deleteSalesRep,
     upsertCommissionScheme,
@@ -118,11 +121,17 @@ export const SalesRepsView: React.FC = () => {
     notifyToast,
   } = usePos();
 
-  const canView = can('sales_reps.view');
+  const canView = can('sales_reps.view') || can('sales_reps.view_own');
+  const canViewCommissions =
+    can('sales_reps.commissions') ||
+    can('sales_reps.commissions_view') ||
+    can('sales_reps.view') ||
+    can('sales_reps.view_own');
   const canManage = can('sales_reps.manage');
-  const canCollect = can('accounting.receipt');
-  const canJournal = can('accounting.journal');
-  const canPay = can('accounting.payment');
+  const canManageCommissions = can('sales_reps.commissions') || can('sales_reps.manage');
+  const canCollect = !isSalesRep && can('accounting.receipt');
+  const canJournal = !isSalesRep && can('accounting.journal');
+  const canPay = !isSalesRep && can('accounting.payment');
 
   const viewTab: SalesRepSubTab =
     activeSubTab === 'sales_reps_dashboard' ||
@@ -143,6 +152,7 @@ export const SalesRepsView: React.FC = () => {
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
   const [repFilter, setRepFilter] = useState<string>('all');
+  const effectiveRepFilter = isSalesRep ? linkedSalesRepId || '__none__' : repFilter;
   const [search, setSearch] = useState('');
 
   // Cross-matrix & Invoice filters
@@ -161,6 +171,7 @@ export const SalesRepsView: React.FC = () => {
   const [repBranchId, setRepBranchId] = useState(currentBranch.id);
   const [repSchemeId, setRepSchemeId] = useState('');
   const [repCommission, setRepCommission] = useState('0');
+  const [repInstCollectionRate, setRepInstCollectionRate] = useState('0');
   const [repActive, setRepActive] = useState(true);
   const [confirmDeleteRepId, setConfirmDeleteRepId] = useState<string | null>(null);
 
@@ -250,7 +261,15 @@ export const SalesRepsView: React.FC = () => {
   }, [customFrom, customTo, datePreset]);
 
   const scopedInvoices = useMemo(
-    () => invoices.filter((i) => canAccessRecord(i)),
+    () =>
+      invoices.filter((i) =>
+        canAccessRecord({
+          userId: i.userId,
+          branchId: i.branchId,
+          salesRepId: i.salesRepId,
+          customerId: i.customerId || undefined,
+        })
+      ),
     [canAccessRecord, invoices]
   );
   const scopedPurchases = useMemo(
@@ -266,12 +285,34 @@ export const SalesRepsView: React.FC = () => {
     [canAccessRecord, warehouseInvoices]
   );
   const scopedVouchers = useMemo(
-    () => accountingVouchers.filter((v) => canAccessRecord({ userId: v.userId, branchId: v.branchId })),
+    () =>
+      accountingVouchers.filter((v) =>
+        canAccessRecord({
+          userId: v.userId,
+          branchId: v.branchId,
+          salesRepId: v.salesRepId,
+          customerId: v.partyType === 'customer' ? v.partyId : undefined,
+        })
+      ),
     [accountingVouchers, canAccessRecord]
   );
   const scopedShifts = useMemo(
     () => shifts.filter((s) => canAccessRecord({ userId: s.userId, branchId: s.branchId })),
     [canAccessRecord, shifts]
+  );
+  const scopedInstallmentPlans = useMemo(
+    () =>
+      isSalesRep
+        ? installmentPlans.filter((p) => linkedSalesRepId && p.salesRepId === linkedSalesRepId)
+        : installmentPlans,
+    [installmentPlans, isSalesRep, linkedSalesRepId]
+  );
+  const visibleSalesReps = useMemo(
+    () =>
+      isSalesRep
+        ? salesReps.filter((r) => linkedSalesRepId && r.id === linkedSalesRepId)
+        : salesReps,
+    [isSalesRep, linkedSalesRepId, salesReps]
   );
 
   const snapshot = useMemo(
@@ -280,7 +321,7 @@ export const SalesRepsView: React.FC = () => {
         branchFilter: effectiveBranchFilter,
         dateFrom: dateFrom || undefined,
         dateTo: dateTo || undefined,
-        shiftClosingMode: 'include_open',
+        shiftClosingMode: 'closed_only',
         chartOfAccounts: currentTenant.settings.chartOfAccounts,
         branches,
         customers,
@@ -293,8 +334,9 @@ export const SalesRepsView: React.FC = () => {
         suppliers,
         products,
         shifts: scopedShifts,
-        salesReps,
+        salesReps: visibleSalesReps,
         salesRepCommissionSchemes,
+        installmentPlans: scopedInstallmentPlans,
         decimals: currentTenant.settings.decimals,
       }),
     [
@@ -305,6 +347,7 @@ export const SalesRepsView: React.FC = () => {
       dateFrom,
       dateTo,
       effectiveBranchFilter,
+      installmentPlans,
       paymentMethods,
       products,
       salesRepCommissionSchemes,
@@ -325,7 +368,7 @@ export const SalesRepsView: React.FC = () => {
       branchFilter: effectiveBranchFilter,
       dateFrom: range.from,
       dateTo: range.to,
-      shiftClosingMode: 'include_open',
+      shiftClosingMode: 'closed_only',
       chartOfAccounts: currentTenant.settings.chartOfAccounts,
       branches,
       customers,
@@ -340,6 +383,7 @@ export const SalesRepsView: React.FC = () => {
       shifts: scopedShifts,
       salesReps,
       salesRepCommissionSchemes,
+      installmentPlans,
       decimals: currentTenant.settings.decimals,
     });
   }, [
@@ -349,6 +393,7 @@ export const SalesRepsView: React.FC = () => {
     currentTenant.settings.decimals,
     customers,
     effectiveBranchFilter,
+    installmentPlans,
     paymentMethods,
     products,
     salesRepCommissionSchemes,
@@ -399,7 +444,7 @@ export const SalesRepsView: React.FC = () => {
 
   const filteredRepStats = useMemo(() => {
     return snapshot.analytical.salesReps.filter((r) => {
-      if (repFilter !== 'all' && r.salesRepId !== repFilter) return false;
+      if (effectiveRepFilter !== 'all' && r.salesRepId !== effectiveRepFilter) return false;
       if (!search.trim()) return true;
       const q = search.trim().toLowerCase();
       return (
@@ -409,7 +454,7 @@ export const SalesRepsView: React.FC = () => {
         r.phone.toLowerCase().includes(q)
       );
     });
-  }, [repFilter, search, snapshot.analytical.salesReps]);
+  }, [effectiveRepFilter, search, snapshot.analytical.salesReps]);
 
   const dashboardTotals = useMemo(() => {
     const dec = currentTenant.settings.decimals;
@@ -528,7 +573,7 @@ export const SalesRepsView: React.FC = () => {
 
     return Array.from(map.values())
       .filter((r) => {
-        if (repFilter !== 'all' && r.salesRepId !== repFilter) return false;
+        if (effectiveRepFilter !== 'all' && r.salesRepId !== effectiveRepFilter) return false;
         if (r.salesRepId === 'unassigned' && r.saleCount === 0 && r.returnCount === 0 && r.receiptsCollected === 0) {
           return false;
         }
@@ -547,9 +592,9 @@ export const SalesRepsView: React.FC = () => {
   }, [
     currentTenant.settings.decimals,
     effectiveBranchFilter,
+    effectiveRepFilter,
     fromTs,
     repById,
-    repFilter,
     salesReps,
     scopedInvoices,
     scopedVouchers,
@@ -567,7 +612,7 @@ export const SalesRepsView: React.FC = () => {
         if (toTs !== null && ts > toTs) return false;
 
         const rId = resolveRepIdForInvoice(inv);
-        if (repFilter !== 'all' && rId !== repFilter) return false;
+        if (effectiveRepFilter !== 'all' && rId !== effectiveRepFilter) return false;
         if (invTypeFilter !== 'all' && inv.type !== invTypeFilter) return false;
 
         const cat = resolveInvoiceCategory(inv);
@@ -591,9 +636,9 @@ export const SalesRepsView: React.FC = () => {
     catFilter,
     colStatusFilter,
     effectiveBranchFilter,
+    effectiveRepFilter,
     fromTs,
     invTypeFilter,
-    repFilter,
     scopedInvoices,
     search,
     toTs,
@@ -610,7 +655,7 @@ export const SalesRepsView: React.FC = () => {
         if (toTs !== null && ts > toTs) return false;
 
         const rId = resolveRepIdForVoucher(v);
-        if (repFilter !== 'all' && rId !== repFilter) return false;
+        if (effectiveRepFilter !== 'all' && rId !== effectiveRepFilter) return false;
         if (!q) return true;
         const rName = (v.salesRepName || repById.get(rId)?.name || '').toLowerCase();
         return (
@@ -622,7 +667,7 @@ export const SalesRepsView: React.FC = () => {
         );
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [effectiveBranchFilter, fromTs, repById, repFilter, scopedVouchers, search, toTs]);
+  }, [effectiveBranchFilter, effectiveRepFilter, fromTs, repById, scopedVouchers, search, toTs]);
 
   const pendingReceivableInvoices = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -636,7 +681,7 @@ export const SalesRepsView: React.FC = () => {
         if (remaining <= 0.001) return false;
         if (effectiveBranchFilter !== 'all' && inv.branchId !== effectiveBranchFilter) return false;
         const rId = resolveRepIdForInvoice(inv);
-        if (repFilter !== 'all' && rId !== repFilter) return false;
+        if (effectiveRepFilter !== 'all' && rId !== effectiveRepFilter) return false;
         if (!q) return true;
         const rName = resolveRepNameForInvoice(inv).toLowerCase();
         return (
@@ -646,12 +691,12 @@ export const SalesRepsView: React.FC = () => {
         );
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [effectiveBranchFilter, repFilter, scopedInvoices, search]);
+  }, [effectiveBranchFilter, effectiveRepFilter, scopedInvoices, search]);
 
   const filteredMatrixRows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return snapshot.analytical.repCustomerMatrix.filter((m) => {
-      if (repFilter !== 'all' && m.salesRepId !== repFilter) return false;
+      if (effectiveRepFilter !== 'all' && m.salesRepId !== effectiveRepFilter) return false;
       if (onlyOutstandingMatrix && m.outstandingBalance <= 0.001) return false;
       if (!q) return true;
       return (
@@ -661,7 +706,7 @@ export const SalesRepsView: React.FC = () => {
         m.customerPhone.toLowerCase().includes(q)
       );
     });
-  }, [onlyOutstandingMatrix, repFilter, search, snapshot.analytical.repCustomerMatrix]);
+  }, [effectiveRepFilter, onlyOutstandingMatrix, search, snapshot.analytical.repCustomerMatrix]);
 
   const openNewRepModal = () => {
     const nextNum = salesReps.length + 1;
@@ -673,6 +718,7 @@ export const SalesRepsView: React.FC = () => {
     setRepBranchId(effectiveBranchFilter !== 'all' ? effectiveBranchFilter : currentBranch.id);
     setRepSchemeId(salesRepCommissionSchemes.find((s) => s.active)?.id || '');
     setRepCommission('0');
+    setRepInstCollectionRate('0');
     setRepActive(true);
     setShowRepModal(true);
   };
@@ -686,6 +732,9 @@ export const SalesRepsView: React.FC = () => {
     setRepBranchId(rep.branchId);
     setRepSchemeId(rep.commissionSchemeId || '');
     setRepCommission(rep.commissionRate ? String(rep.commissionRate) : '0');
+    setRepInstCollectionRate(
+      rep.installmentCollectionCommissionRate ? String(rep.installmentCollectionCommissionRate) : '0'
+    );
     setRepActive(rep.active);
     setShowRepModal(true);
   };
@@ -711,6 +760,7 @@ export const SalesRepsView: React.FC = () => {
       branchId: repBranchId || currentBranch.id,
       commissionSchemeId: repSchemeId || undefined,
       commissionRate: Math.max(0, parseFloat(repCommission) || 0),
+      installmentCollectionCommissionRate: Math.max(0, parseFloat(repInstCollectionRate) || 0),
       active: repActive,
       createdAt: existingRep?.createdAt || new Date().toISOString(),
     });
@@ -914,6 +964,9 @@ export const SalesRepsView: React.FC = () => {
       salesCommissionEstimate: number;
       collectionCommissionEstimate: number;
       fixedBonusAmount: number;
+      installmentProductFixedCommission?: number;
+      installmentCollectionCommissionEstimate?: number;
+      installmentCollectionCommissionRate?: number;
     },
     deltaAmount?: number,
     alreadyAccrued = 0
@@ -941,6 +994,16 @@ export const SalesRepsView: React.FC = () => {
     if (repStat.salesCommissionEstimate > 0) parts.push(`مبيعات: ${formatMoney(repStat.salesCommissionEstimate)}`);
     if (repStat.collectionCommissionEstimate > 0) parts.push(`تحصيل: ${formatMoney(repStat.collectionCommissionEstimate)}`);
     if (repStat.fixedBonusAmount > 0) parts.push(`ثابت: ${formatMoney(repStat.fixedBonusAmount)}`);
+    if ((repStat.installmentProductFixedCommission || 0) > 0) {
+      parts.push(`عمولة منتجات أقساط ثابتة: ${formatMoney(repStat.installmentProductFixedCommission || 0)}`);
+    }
+    if ((repStat.installmentCollectionCommissionEstimate || 0) > 0) {
+      parts.push(
+        `عمولة تحصيل أقساط (${repStat.installmentCollectionCommissionRate || 0}%): ${formatMoney(
+          repStat.installmentCollectionCommissionEstimate || 0
+        )}`
+      );
+    }
 
     const prefixLabel =
       alreadyAccrued > 0
@@ -978,7 +1041,11 @@ export const SalesRepsView: React.FC = () => {
     setPreviewInvoice(inv);
   };
 
-  if (!canView && !((viewTab === 'sales_reps_manage' || viewTab === 'sales_reps_commissions') && canManage)) {
+  if (
+    !canView &&
+    !(viewTab === 'sales_reps_manage' && canManage) &&
+    !(viewTab === 'sales_reps_commissions' && (canManageCommissions || canViewCommissions))
+  ) {
     return (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500">
         ليس لديك صلاحية الوصول إلى نظام المناديب وتقاريرهم.
@@ -1058,7 +1125,7 @@ export const SalesRepsView: React.FC = () => {
               </button>
             </>
           )}
-          {viewTab === 'sales_reps_commissions' && canManage && (
+          {viewTab === 'sales_reps_commissions' && canManageCommissions && (
             <button
               type="button"
               onClick={openNewSchemeModal}
@@ -1078,6 +1145,12 @@ export const SalesRepsView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {isSalesRep && !linkedSalesRepId && (
+        <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 rounded-xl p-4 text-xs text-amber-800 dark:text-amber-300 font-semibold no-print">
+          حسابك مضبوط بصلاحية مندوب مبيعات، لكنه غير مرتبط ببطاقة مندوب بعد. يرجى التواصل مع المدير لربط حسابك ببطاقة المندوب من شاشة المستخدمين والصلاحيات لتظهر لك مبيعاتك وفواتيرك وعمولاتك الخاصة.
+        </div>
+      )}
 
       {/* Shared Filter Bar (hidden on Commission Builder sub-tab which has its own Month Picker) */}
       {viewTab !== 'sales_reps_commissions' && (
@@ -1155,17 +1228,21 @@ export const SalesRepsView: React.FC = () => {
             </select>
           )}
           <select
-            value={repFilter}
+            value={effectiveRepFilter}
+            disabled={isSalesRep}
             onChange={(e) => setRepFilter(e.target.value)}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-semibold"
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-semibold disabled:opacity-75"
           >
-            <option value="all">جميع المناديب ({salesReps.length})</option>
-            {salesReps.map((r) => (
+            {!isSalesRep && <option value="all">جميع المناديب ({visibleSalesReps.length})</option>}
+            {visibleSalesReps.map((r) => (
               <option key={r.id} value={r.id}>
                 {r.code} · {r.name}
               </option>
             ))}
-            <option value="unassigned">مبيعات بدون مندوب</option>
+            {!isSalesRep && <option value="unassigned">مبيعات بدون مندوب</option>}
+            {isSalesRep && visibleSalesReps.length === 0 && (
+              <option value="__none__">غير مرتبط ببطاقة مندوب</option>
+            )}
           </select>
           {(search || repFilter !== 'all' || datePreset !== 'all') && (
             <button
@@ -1688,6 +1765,11 @@ export const SalesRepsView: React.FC = () => {
                               {rep.commissionRate ? `نسبة ثابتة (${rep.commissionRate}%)` : 'بدون عمولة (0%)'}
                             </span>
                           )}
+                          {(rep.installmentCollectionCommissionRate || 0) > 0 && (
+                            <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-800 text-[10px] font-bold tabular-nums">
+                              عمولة تحصيل الأقساط: {rep.installmentCollectionCommissionRate}%
+                            </div>
+                          )}
                           {canManage && (
                             <span className="hidden print:inline font-semibold">
                               {linkedScheme ? linkedScheme.name : rep.commissionRate ? `${rep.commissionRate}%` : 'بدون عمولة'}
@@ -1776,9 +1858,11 @@ export const SalesRepsView: React.FC = () => {
           (v) => v.referenceNo && v.referenceNo.startsWith(`COMM-${commissionMonth}-`)
         );
 
-        const monthlyRows = monthlyCommissionSnap.analytical.salesReps.filter(
-          (r) => r.salesRepId !== 'unassigned'
-        );
+        const monthlyRows = monthlyCommissionSnap.analytical.salesReps.filter((r) => {
+          if (r.salesRepId === 'unassigned') return false;
+          if (isSalesRep && r.salesRepId !== (linkedSalesRepId || '__none__')) return false;
+          return true;
+        });
 
         const monthlyTotals = monthlyRows.reduce(
           (acc, r) => ({
@@ -1801,9 +1885,14 @@ export const SalesRepsView: React.FC = () => {
                   لا توجد شرائح عمولة معرّفة حالياً. اضغط «إنشاء شريحة عمولة جديدة» لبناء الشرائح التصاعدية.
                 </div>
               ) : (
-                salesRepCommissionSchemes.map((scheme) => {
+                (isSalesRep
+                  ? salesRepCommissionSchemes.filter((scheme) =>
+                      visibleSalesReps.some((r) => r.commissionSchemeId === scheme.id)
+                    )
+                  : salesRepCommissionSchemes
+                ).map((scheme) => {
                   const sortedTiers = sortCommissionTiers(scheme.tiers);
-                  const repsUsing = salesReps.filter((r) => r.commissionSchemeId === scheme.id);
+                  const repsUsing = visibleSalesReps.filter((r) => r.commissionSchemeId === scheme.id);
                   return (
                     <div
                       key={scheme.id}
@@ -1843,7 +1932,7 @@ export const SalesRepsView: React.FC = () => {
                           </div>
                         </div>
 
-                        {canManage && (
+                        {canManageCommissions && (
                           <div className="flex items-center gap-2 no-print">
                             <button
                               type="button"
@@ -2162,6 +2251,10 @@ export const SalesRepsView: React.FC = () => {
                           'نسبة التحصيل %',
                           'عمولة التحصيل',
                           'المبلغ الثابت',
+                          'عمولة منتجات الأقساط',
+                          'تحصيل الأقساط',
+                          'نسبة تحصيل الأقساط %',
+                          'عمولة تحصيل الأقساط',
                           'إجمالي العمولة المستحقة',
                         ],
                         monthlyRows.map((r) => [
@@ -2177,6 +2270,10 @@ export const SalesRepsView: React.FC = () => {
                           r.collectionCommissionRate,
                           r.collectionCommissionEstimate,
                           r.fixedBonusAmount,
+                          r.installmentProductFixedCommission,
+                          r.installmentCollectionsAmount,
+                          r.installmentCollectionCommissionRate,
+                          r.installmentCollectionCommissionEstimate,
                           r.commissionEstimate,
                         ])
                       )
@@ -2270,6 +2367,16 @@ export const SalesRepsView: React.FC = () => {
                           </td>
                           <td className="py-2.5 px-3 tabular-nums font-semibold">
                             {r.fixedBonusAmount > 0 ? formatMoney(r.fixedBonusAmount) : <span className="text-slate-400 font-normal">—</span>}
+                            {(r.installmentProductFixedCommission || 0) > 0 && (
+                              <div className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 mt-0.5">
+                                منتجات أقساط: {formatMoney(r.installmentProductFixedCommission)}
+                              </div>
+                            )}
+                            {(r.installmentCollectionCommissionEstimate || 0) > 0 && (
+                              <div className="text-[10px] font-bold text-teal-700 dark:text-teal-300 mt-0.5">
+                                تحصيل أقساط ({r.installmentCollectionCommissionRate}%): {formatMoney(r.installmentCollectionCommissionEstimate)}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 tabular-nums font-bold text-indigo-700 dark:text-indigo-300">
                             {formatMoney(r.commissionEstimate)}
@@ -2967,6 +3074,24 @@ export const SalesRepsView: React.FC = () => {
                   </div>
                 );
               })()}
+
+              <div className="p-3 rounded-lg bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 space-y-1.5">
+                <label className="block font-bold text-teal-900 dark:text-teal-200">
+                  نسبة عمولة تحصيل الأقساط (%)
+                </label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  placeholder="0"
+                  value={repInstCollectionRate}
+                  onChange={(e) => setRepInstCollectionRate(e.target.value)}
+                  className="w-full rounded-lg border border-teal-300 dark:border-teal-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums font-bold"
+                />
+                <p className="text-[11px] text-teal-800/80 dark:text-teal-300/80 leading-relaxed">
+                  يُحسب للمندوب تلقائياً: العمولة الثابتة المحددة داخل بطاقة كل منتج يُباع بالتقسيط + هذه النسبة من كل قسط يتم تحصيله خلال الشهر.
+                </p>
+              </div>
               <div>
                 <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">اسم المندوب (بالعربية) *</label>
                 <input

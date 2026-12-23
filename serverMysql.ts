@@ -11,6 +11,7 @@ import type {
   ConflictRecord,
   Customer,
   Expense,
+  InstallmentPlan,
   Invoice,
   LabelTemplate,
   PaymentMethod,
@@ -20,7 +21,15 @@ import type {
   PushRule,
   PushSubscriptionRecord,
   SalesRep,
+  SalesRepCommissionScheme,
   Shift,
+  StoreCoupon,
+  StoreDeliveryZone,
+  StoreDriver,
+  StoreOffer,
+  StoreOrder,
+  StoreSettings,
+  StoreSlide,
   Supplier,
   Tenant,
   Unit,
@@ -51,20 +60,29 @@ export interface MysqlChartAccountRow extends ChartAccountNode {
   tenantId: string;
 }
 
+export interface MysqlUserRow extends User {
+  pinHash?: string;
+}
+
 export interface MysqlStoreSnapshot {
   tenants: Tenant[];
   branches: Branch[];
   warehouses: Warehouse[];
-  users: User[];
+  users: MysqlUserRow[];
   categories: Category[];
   units: Unit[];
   products: Product[];
   paymentMethods: PaymentMethod[];
   salesReps: SalesRep[];
+  salesRepCommissionSchemes?: SalesRepCommissionScheme[];
   customers: Customer[];
   suppliers: Supplier[];
   shifts: Shift[];
   invoices: Invoice[];
+  installmentPlans?: InstallmentPlan[];
+  quotations?: Array<Record<string, unknown>>;
+  loyaltyTxs?: Array<Record<string, unknown>>;
+  roleTemplates?: Array<Record<string, unknown>>;
   purchases: PurchaseInvoice[];
   warehouseInvoices: WarehouseInvoice[];
   expenses: Expense[];
@@ -79,6 +97,14 @@ export interface MysqlStoreSnapshot {
   auditLogs: AuditLog[];
   conflicts: ConflictRecord[];
   pushRules: PushRule[];
+  storeSettings?: Record<string, StoreSettings>;
+  storeSlides?: StoreSlide[];
+  storeOffers?: StoreOffer[];
+  storeCoupons?: StoreCoupon[];
+  storeDeliveryZones?: StoreDeliveryZone[];
+  storeDrivers?: StoreDriver[];
+  storeCustomers?: Array<Record<string, unknown>>;
+  storeOrders?: StoreOrder[];
   processedIdempotencyKeys: Record<string, { invoiceId: string; createdAt: string }>;
   activeSessions: Record<string, MysqlActiveSessionRow>;
   installLockJson?: string;
@@ -266,9 +292,11 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       name VARCHAR(255) NOT NULL,
       email VARCHAR(255) NOT NULL,
       role VARCHAR(64) NOT NULL,
-      pin_code VARCHAR(16) NOT NULL,
+      pin_code VARCHAR(16) NOT NULL DEFAULT '',
+      pin_hash VARCHAR(255) NULL,
       password_sha256 VARCHAR(128) NULL,
       custom_permissions_json TEXT NULL,
+      sales_rep_id VARCHAR(80) NULL,
       active TINYINT(1) NOT NULL DEFAULT 1,
       INDEX idx_users_tenant (tenant_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
@@ -324,6 +352,7 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       name_en VARCHAR(255) NULL,
       phone VARCHAR(64) NOT NULL DEFAULT '',
       commission_rate DECIMAL(6,2) NOT NULL DEFAULT 0,
+      installment_collection_commission_rate DECIMAL(6,2) NOT NULL DEFAULT 0,
       commission_scheme_id VARCHAR(80) NULL,
       active TINYINT(1) NOT NULL DEFAULT 1,
       created_at VARCHAR(40) NOT NULL,
@@ -404,6 +433,14 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       collected_at VARCHAR(40) NULL,
       collection_voucher_id VARCHAR(80) NULL,
       due_date VARCHAR(40) NULL,
+      invoice_date VARCHAR(40) NULL,
+      is_installment TINYINT(1) NOT NULL DEFAULT 0,
+      installment_plan_id VARCHAR(100) NULL,
+      is_online_order TINYINT(1) NOT NULL DEFAULT 0,
+      online_order_id VARCHAR(100) NULL,
+      online_order_number VARCHAR(100) NULL,
+      online_payment_status VARCHAR(24) NULL,
+      delivery_fee DECIMAL(14,3) NULL,
       invoice_notes TEXT NULL,
       invoice_notes_en TEXT NULL,
       status VARCHAR(32) NOT NULL DEFAULT 'completed',
@@ -418,6 +455,7 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       device_id VARCHAR(80) NOT NULL DEFAULT '',
       created_at VARCHAR(40) NOT NULL,
       INDEX idx_invoices_tenant_shift (tenant_id, shift_id),
+      INDEX idx_invoices_tenant_branch_date (tenant_id, branch_id, created_at),
       INDEX idx_invoices_branch_date (branch_id, created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
@@ -637,6 +675,89 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       device_label VARCHAR(255) NOT NULL DEFAULT '',
       login_at VARCHAR(40) NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}installment_plans\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL DEFAULT '',
+      customer_id VARCHAR(80) NOT NULL DEFAULT '',
+      sales_rep_id VARCHAR(80) NULL,
+      invoice_id VARCHAR(100) NOT NULL DEFAULT '',
+      status VARCHAR(32) NOT NULL DEFAULT 'active',
+      plan_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      INDEX idx_inst_plans_tenant_status (tenant_id, status),
+      INDEX idx_inst_plans_customer (tenant_id, customer_id),
+      INDEX idx_inst_plans_rep (tenant_id, sales_rep_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}quotations\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL DEFAULT '',
+      customer_id VARCHAR(80) NULL,
+      status VARCHAR(32) NOT NULL DEFAULT 'draft',
+      quote_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      INDEX idx_quotes_tenant_status (tenant_id, status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}loyalty_txs\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      customer_id VARCHAR(80) NOT NULL DEFAULT '',
+      type VARCHAR(32) NOT NULL DEFAULT 'earn',
+      tx_json LONGTEXT NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_loyalty_tenant_customer (tenant_id, customer_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}role_templates\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL DEFAULT 'global',
+      role_key VARCHAR(64) NOT NULL,
+      template_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      INDEX idx_role_tpl_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}sales_rep_schemes\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NULL,
+      scheme_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      INDEX idx_rep_schemes_tenant (tenant_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}store_configs\` (
+      tenant_id VARCHAR(80) NOT NULL,
+      config_key VARCHAR(64) NOT NULL,
+      config_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      PRIMARY KEY (tenant_id, config_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}store_customers\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      phone VARCHAR(64) NOT NULL DEFAULT '',
+      customer_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      INDEX idx_store_cust_tenant_phone (tenant_id, phone)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}store_orders\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL DEFAULT '',
+      customer_id VARCHAR(100) NULL,
+      status VARCHAR(32) NOT NULL DEFAULT 'new',
+      payment_status VARCHAR(24) NOT NULL DEFAULT 'pending',
+      order_json LONGTEXT NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_store_orders_tenant_status (tenant_id, status, created_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   ];
 }
 
@@ -735,8 +856,18 @@ export async function ensureMysqlSchema(
   await ensureColumn(connOrPool, `${p}customers`, 'address', 'address VARCHAR(500) NULL');
   await ensureColumn(connOrPool, `${p}customers`, 'sales_rep_id', 'sales_rep_id VARCHAR(80) NULL');
   await ensureColumn(connOrPool, `${p}customers`, 'sales_rep_name', 'sales_rep_name VARCHAR(255) NULL');
+  await ensureColumn(connOrPool, `${p}users`, 'sales_rep_id', 'sales_rep_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}users`, 'pin_hash', 'pin_hash VARCHAR(255) NULL');
 
   await ensureColumn(connOrPool, `${p}invoices`, 'due_date', 'due_date VARCHAR(40) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'invoice_date', 'invoice_date VARCHAR(40) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'is_installment', 'is_installment TINYINT(1) NOT NULL DEFAULT 0');
+  await ensureColumn(connOrPool, `${p}invoices`, 'installment_plan_id', 'installment_plan_id VARCHAR(100) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'is_online_order', 'is_online_order TINYINT(1) NOT NULL DEFAULT 0');
+  await ensureColumn(connOrPool, `${p}invoices`, 'online_order_id', 'online_order_id VARCHAR(100) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'online_order_number', 'online_order_number VARCHAR(100) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'online_payment_status', 'online_payment_status VARCHAR(24) NULL');
+  await ensureColumn(connOrPool, `${p}invoices`, 'delivery_fee', 'delivery_fee DECIMAL(14,3) NULL');
   await ensureColumn(connOrPool, `${p}invoices`, 'invoice_notes', 'invoice_notes TEXT NULL');
   await ensureColumn(connOrPool, `${p}invoices`, 'invoice_notes_en', 'invoice_notes_en TEXT NULL');
   await ensureColumn(connOrPool, `${p}invoices`, 'sales_rep_id', 'sales_rep_id VARCHAR(80) NULL');
@@ -745,6 +876,12 @@ export async function ensureMysqlSchema(
   await ensureColumn(connOrPool, `${p}accounting_vouchers`, 'sales_rep_id', 'sales_rep_id VARCHAR(80) NULL');
   await ensureColumn(connOrPool, `${p}accounting_vouchers`, 'sales_rep_name', 'sales_rep_name VARCHAR(255) NULL');
   await ensureColumn(connOrPool, `${p}sales_reps`, 'commission_scheme_id', 'commission_scheme_id VARCHAR(80) NULL');
+  await ensureColumn(
+    connOrPool,
+    `${p}sales_reps`,
+    'installment_collection_commission_rate',
+    'installment_collection_commission_rate DECIMAL(6,2) NOT NULL DEFAULT 0'
+  );
 
   await ensureColumn(connOrPool, `${p}products`, 'warehouse_ids_json', 'warehouse_ids_json TEXT NULL');
   await ensureColumn(connOrPool, `${p}invoices`, 'warehouse_id', 'warehouse_id VARCHAR(80) NULL');
@@ -889,6 +1026,14 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       conflictRows,
       sessionRows,
       appStateRows,
+      instPlanRows,
+      quoteRows,
+      loyaltyRows,
+      roleTplRows,
+      schemeRows,
+      storeCfgRows,
+      storeCustRows,
+      storeOrderRows,
     ] = await Promise.all([
       queryRows('branches'),
       queryRows('warehouses'),
@@ -917,6 +1062,14 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       queryRows('conflicts'),
       queryRows('active_sessions'),
       queryRows('app_state'),
+      queryRows('installment_plans'),
+      queryRows('quotations'),
+      queryRows('loyalty_txs'),
+      queryRows('role_templates'),
+      queryRows('sales_rep_schemes'),
+      queryRows('store_configs'),
+      queryRows('store_customers'),
+      queryRows('store_orders'),
     ]);
 
     const coaByTenant = new Map<string, ChartAccountNode[]>();
@@ -1013,10 +1166,12 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
         name: String(u.name),
         email: String(u.email),
         role: String(u.role),
-        pinCode: String(u.pin_code),
+        pinCode: String(u.pin_code || ''),
+        pinHash: u.pin_hash ? String(u.pin_hash) : undefined,
         customPermissions: u.custom_permissions_json
           ? safeParseJson(String(u.custom_permissions_json), undefined)
           : undefined,
+        salesRepId: u.sales_rep_id ? String(u.sales_rep_id) : undefined,
         active: Boolean(u.active),
       })),
       categories: catRows.map((c) => ({
@@ -1063,6 +1218,7 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
         nameEn: sr.name_en ? String(sr.name_en) : undefined,
         phone: String(sr.phone || ''),
         commissionRate: Number(sr.commission_rate || 0),
+        installmentCollectionCommissionRate: Number(sr.installment_collection_commission_rate || 0),
         commissionSchemeId: sr.commission_scheme_id ? String(sr.commission_scheme_id) : undefined,
         active: Boolean(sr.active),
         createdAt: String(sr.created_at),
@@ -1133,6 +1289,15 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
         collectedAt: i.collected_at ? String(i.collected_at) : undefined,
         collectionVoucherId: i.collection_voucher_id ? String(i.collection_voucher_id) : undefined,
         dueDate: i.due_date ? String(i.due_date) : undefined,
+        invoiceDate: i.invoice_date ? String(i.invoice_date) : undefined,
+        isInstallment: Boolean(i.is_installment),
+        installmentPlanId: i.installment_plan_id ? String(i.installment_plan_id) : undefined,
+        isOnlineOrder: Boolean(i.is_online_order),
+        onlineOrderId: i.online_order_id ? String(i.online_order_id) : undefined,
+        onlineOrderNumber: i.online_order_number ? String(i.online_order_number) : undefined,
+        onlinePaymentStatus: i.online_payment_status ? String(i.online_payment_status) : undefined,
+        deliveryFee:
+          i.delivery_fee !== null && i.delivery_fee !== undefined ? Number(i.delivery_fee) : undefined,
         invoiceNotes: i.invoice_notes ? String(i.invoice_notes) : undefined,
         invoiceNotesEn: i.invoice_notes_en ? String(i.invoice_notes_en) : undefined,
         status: String(i.status || 'completed'),
@@ -1311,6 +1476,37 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
         createdAt: String(c.created_at),
       })),
       pushRules: pushRulesRow ? safeParseJson(String(pushRulesRow.payload), []) : [],
+      installmentPlans: instPlanRows.map((r) => safeParseJson(String(r.plan_json || '{}'), {})),
+      quotations: quoteRows.map((r) => safeParseJson(String(r.quote_json || '{}'), {})),
+      loyaltyTxs: loyaltyRows.map((r) => safeParseJson(String(r.tx_json || '{}'), {})),
+      roleTemplates: roleTplRows.map((r) => safeParseJson(String(r.template_json || '{}'), {})),
+      salesRepCommissionSchemes: schemeRows.map((r) => safeParseJson(String(r.scheme_json || '{}'), {})),
+      storeSettings: (() => {
+        const map: Record<string, unknown> = {};
+        for (const r of storeCfgRows) {
+          if (String(r.config_key) === 'settings') {
+            map[String(r.tenant_id)] = safeParseJson(String(r.config_json || '{}'), {});
+          }
+        }
+        return map;
+      })(),
+      storeSlides: storeCfgRows
+        .filter((r) => String(r.config_key) === 'slides')
+        .flatMap((r) => safeParseJson<unknown[]>(String(r.config_json || '[]'), [])),
+      storeOffers: storeCfgRows
+        .filter((r) => String(r.config_key) === 'offers')
+        .flatMap((r) => safeParseJson<unknown[]>(String(r.config_json || '[]'), [])),
+      storeCoupons: storeCfgRows
+        .filter((r) => String(r.config_key) === 'coupons')
+        .flatMap((r) => safeParseJson<unknown[]>(String(r.config_json || '[]'), [])),
+      storeDeliveryZones: storeCfgRows
+        .filter((r) => String(r.config_key) === 'deliveryZones')
+        .flatMap((r) => safeParseJson<unknown[]>(String(r.config_json || '[]'), [])),
+      storeDrivers: storeCfgRows
+        .filter((r) => String(r.config_key) === 'drivers')
+        .flatMap((r) => safeParseJson<unknown[]>(String(r.config_json || '[]'), [])),
+      storeCustomers: storeCustRows.map((r) => safeParseJson(String(r.customer_json || '{}'), {})),
+      storeOrders: storeOrderRows.map((r) => safeParseJson(String(r.order_json || '{}'), {})),
       processedIdempotencyKeys: idemRow ? safeParseJson(String(idemRow.payload), {}) : {},
       activeSessions,
     };
@@ -1486,7 +1682,7 @@ export async function saveStateToMysql(
     await upsertChunks(
       conn,
       `${p}users`,
-      ['id', 'tenant_id', 'branch_id', 'name', 'email', 'role', 'pin_code', 'password_sha256', 'custom_permissions_json', 'active'],
+      ['id', 'tenant_id', 'branch_id', 'name', 'email', 'role', 'pin_code', 'pin_hash', 'password_sha256', 'custom_permissions_json', 'sales_rep_id', 'active'],
       snapshot.users.map((u) => [
         u.id,
         u.tenantId,
@@ -1494,9 +1690,11 @@ export async function saveStateToMysql(
         u.name,
         u.email,
         u.role,
-        u.pinCode,
+        u.pinHash ? '' : u.pinCode || '',
+        u.pinHash ?? null,
         u.role === 'super_admin' && snapshot.adminPasswordSha256 ? snapshot.adminPasswordSha256 : null,
         u.customPermissions ? JSON.stringify(u.customPermissions) : null,
+        u.salesRepId || null,
         u.active ? 1 : 0,
       ]),
       [
@@ -1506,8 +1704,10 @@ export async function saveStateToMysql(
         'email = VALUES(email)',
         'role = VALUES(role)',
         'pin_code = VALUES(pin_code)',
+        'pin_hash = COALESCE(VALUES(pin_hash), pin_hash)',
         'password_sha256 = COALESCE(VALUES(password_sha256), password_sha256)',
         'custom_permissions_json = VALUES(custom_permissions_json)',
+        'sales_rep_id = VALUES(sales_rep_id)',
         'active = VALUES(active)',
       ]
     );
@@ -1585,7 +1785,7 @@ export async function saveStateToMysql(
     await upsertChunks(
       conn,
       `${p}sales_reps`,
-      ['id', 'tenant_id', 'branch_id', 'code', 'name', 'name_en', 'phone', 'commission_rate', 'commission_scheme_id', 'active', 'created_at'],
+      ['id', 'tenant_id', 'branch_id', 'code', 'name', 'name_en', 'phone', 'commission_rate', 'installment_collection_commission_rate', 'commission_scheme_id', 'active', 'created_at'],
       (snapshot.salesReps || []).map((sr) => [
         sr.id,
         sr.tenantId,
@@ -1595,6 +1795,7 @@ export async function saveStateToMysql(
         sr.nameEn ?? null,
         sr.phone || '',
         sr.commissionRate || 0,
+        sr.installmentCollectionCommissionRate || 0,
         sr.commissionSchemeId ?? null,
         sr.active ? 1 : 0,
         sr.createdAt || nowIso,
@@ -1607,6 +1808,7 @@ export async function saveStateToMysql(
         'name_en = VALUES(name_en)',
         'phone = VALUES(phone)',
         'commission_rate = VALUES(commission_rate)',
+        'installment_collection_commission_rate = VALUES(installment_collection_commission_rate)',
         'commission_scheme_id = VALUES(commission_scheme_id)',
         'active = VALUES(active)',
       ]
@@ -1759,6 +1961,14 @@ export async function saveStateToMysql(
         'collected_at',
         'collection_voucher_id',
         'due_date',
+        'invoice_date',
+        'is_installment',
+        'installment_plan_id',
+        'is_online_order',
+        'online_order_id',
+        'online_order_number',
+        'online_payment_status',
+        'delivery_fee',
         'invoice_notes',
         'invoice_notes_en',
         'status',
@@ -1798,6 +2008,14 @@ export async function saveStateToMysql(
         inv.collectedAt ?? null,
         inv.collectionVoucherId ?? null,
         inv.dueDate ?? null,
+        inv.invoiceDate ?? null,
+        inv.isInstallment ? 1 : 0,
+        inv.installmentPlanId ?? null,
+        inv.isOnlineOrder ? 1 : 0,
+        inv.onlineOrderId ?? null,
+        inv.onlineOrderNumber ?? null,
+        inv.onlinePaymentStatus ?? null,
+        inv.deliveryFee ?? null,
         inv.invoiceNotes ?? null,
         inv.invoiceNotesEn ?? null,
         inv.status || 'completed',
@@ -1836,6 +2054,14 @@ export async function saveStateToMysql(
         'collected_at = VALUES(collected_at)',
         'collection_voucher_id = VALUES(collection_voucher_id)',
         'due_date = VALUES(due_date)',
+        'invoice_date = VALUES(invoice_date)',
+        'is_installment = VALUES(is_installment)',
+        'installment_plan_id = VALUES(installment_plan_id)',
+        'is_online_order = VALUES(is_online_order)',
+        'online_order_id = VALUES(online_order_id)',
+        'online_order_number = VALUES(online_order_number)',
+        'online_payment_status = VALUES(online_payment_status)',
+        'delivery_fee = VALUES(delivery_fee)',
         'invoice_notes = VALUES(invoice_notes)',
         'invoice_notes_en = VALUES(invoice_notes_en)',
         'status = VALUES(status)',
@@ -2349,6 +2575,219 @@ export async function saveStateToMysql(
       'user_id',
       sessionEntries.map(([uid]) => uid)
     );
+
+    // 27. Installment Plans
+    const instPlans = snapshot.installmentPlans || [];
+    await upsertChunks(
+      conn,
+      `${p}installment_plans`,
+      ['id', 'tenant_id', 'branch_id', 'customer_id', 'sales_rep_id', 'invoice_id', 'status', 'plan_json', 'updated_at'],
+      instPlans.map((pl) => [
+        pl.id,
+        pl.tenantId,
+        pl.branchId || '',
+        pl.customerId || '',
+        pl.salesRepId ?? null,
+        pl.invoiceId || '',
+        pl.status || 'active',
+        JSON.stringify(pl),
+        pl.updatedAt || nowIso,
+      ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'customer_id = VALUES(customer_id)',
+        'sales_rep_id = VALUES(sales_rep_id)',
+        'invoice_id = VALUES(invoice_id)',
+        'status = VALUES(status)',
+        'plan_json = VALUES(plan_json)',
+        'updated_at = VALUES(updated_at)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}installment_plans`, 'id', instPlans.map((pl) => pl.id));
+
+    // 28. Quotations
+    const quotes = snapshot.quotations || [];
+    await upsertChunks(
+      conn,
+      `${p}quotations`,
+      ['id', 'tenant_id', 'branch_id', 'customer_id', 'status', 'quote_json', 'updated_at'],
+      quotes
+        .filter((q) => Boolean(q && q.id))
+        .map((q) => [
+          String(q.id),
+          String(q.tenantId || ''),
+          String(q.branchId || ''),
+          q.customerId ? String(q.customerId) : null,
+          String(q.status || 'draft'),
+          JSON.stringify(q),
+          String(q.updatedAt || q.createdAt || nowIso),
+        ]),
+      [
+        'tenant_id = VALUES(tenant_id)',
+        'branch_id = VALUES(branch_id)',
+        'customer_id = VALUES(customer_id)',
+        'status = VALUES(status)',
+        'quote_json = VALUES(quote_json)',
+        'updated_at = VALUES(updated_at)',
+      ]
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}quotations`,
+      'id',
+      quotes.filter((q) => Boolean(q && q.id)).map((q) => String(q.id))
+    );
+
+    // 29. Loyalty Transactions
+    const loyaltyTxs = snapshot.loyaltyTxs || [];
+    await upsertChunks(
+      conn,
+      `${p}loyalty_txs`,
+      ['id', 'tenant_id', 'customer_id', 'type', 'tx_json', 'created_at'],
+      loyaltyTxs
+        .filter((tx) => Boolean(tx && tx.id))
+        .map((tx) => [
+          String(tx.id),
+          String(tx.tenantId || ''),
+          String(tx.customerId || ''),
+          String(tx.type || 'earn'),
+          JSON.stringify(tx),
+          String(tx.createdAt || nowIso),
+        ]),
+      ['tx_json = VALUES(tx_json)', 'type = VALUES(type)']
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}loyalty_txs`,
+      'id',
+      loyaltyTxs.filter((tx) => Boolean(tx && tx.id)).map((tx) => String(tx.id))
+    );
+
+    // 30. Role Templates
+    const roleTpls = snapshot.roleTemplates || [];
+    await upsertChunks(
+      conn,
+      `${p}role_templates`,
+      ['id', 'tenant_id', 'role_key', 'template_json', 'updated_at'],
+      roleTpls
+        .filter((rt) => Boolean(rt && rt.id))
+        .map((rt) => [
+          String(rt.id),
+          String(rt.tenantId || 'global'),
+          String(rt.roleKey || ''),
+          JSON.stringify(rt),
+          nowIso,
+        ]),
+      ['role_key = VALUES(role_key)', 'template_json = VALUES(template_json)', 'updated_at = VALUES(updated_at)']
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}role_templates`,
+      'id',
+      roleTpls.filter((rt) => Boolean(rt && rt.id)).map((rt) => String(rt.id))
+    );
+
+    // 31. Sales Rep Commission Schemes
+    const repSchemes = snapshot.salesRepCommissionSchemes || [];
+    await upsertChunks(
+      conn,
+      `${p}sales_rep_schemes`,
+      ['id', 'tenant_id', 'branch_id', 'scheme_json', 'updated_at'],
+      repSchemes.map((sc) => [
+        sc.id,
+        sc.tenantId,
+        null,
+        JSON.stringify(sc),
+        sc.createdAt || nowIso,
+      ]),
+      ['branch_id = VALUES(branch_id)', 'scheme_json = VALUES(scheme_json)', 'updated_at = VALUES(updated_at)']
+    );
+    await pruneMissingBySinglePk(conn, `${p}sales_rep_schemes`, 'id', repSchemes.map((sc) => sc.id));
+
+    // 32. Store Configs (settings, slides, offers, coupons, deliveryZones, drivers)
+    const storeCfgEntries: Array<[string, string, string, string]> = [];
+    const settingsObj = snapshot.storeSettings || {};
+    for (const [tId, cfg] of Object.entries(settingsObj)) {
+      storeCfgEntries.push([tId, 'settings', JSON.stringify(cfg), nowIso]);
+    }
+    const groupByTenant = (items: Array<{ tenantId?: string }> | undefined, key: string) => {
+      const grouped = new Map<string, unknown[]>();
+      for (const item of items || []) {
+        const tId = String(item.tenantId || '');
+        if (!tId) continue;
+        const arr = grouped.get(tId) || [];
+        arr.push(item);
+        grouped.set(tId, arr);
+      }
+      for (const [tId, arr] of grouped.entries()) {
+        storeCfgEntries.push([tId, key, JSON.stringify(arr), nowIso]);
+      }
+    };
+    groupByTenant(snapshot.storeSlides, 'slides');
+    groupByTenant(snapshot.storeOffers, 'offers');
+    groupByTenant(snapshot.storeCoupons, 'coupons');
+    groupByTenant(snapshot.storeDeliveryZones, 'deliveryZones');
+    groupByTenant(snapshot.storeDrivers, 'drivers');
+    if (storeCfgEntries.length > 0) {
+      await upsertChunks(
+        conn,
+        `${p}store_configs`,
+        ['tenant_id', 'config_key', 'config_json', 'updated_at'],
+        storeCfgEntries,
+        ['config_json = VALUES(config_json)', 'updated_at = VALUES(updated_at)']
+      );
+    }
+
+    // 33. Store Customers
+    const storeCustomers = snapshot.storeCustomers || [];
+    await upsertChunks(
+      conn,
+      `${p}store_customers`,
+      ['id', 'tenant_id', 'phone', 'customer_json', 'updated_at'],
+      storeCustomers
+        .filter((c) => Boolean(c && c.id))
+        .map((c) => [
+          String(c.id),
+          String(c.tenantId || ''),
+          String(c.phone || ''),
+          JSON.stringify(c),
+          nowIso,
+        ]),
+      ['phone = VALUES(phone)', 'customer_json = VALUES(customer_json)', 'updated_at = VALUES(updated_at)']
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}store_customers`,
+      'id',
+      storeCustomers.filter((c) => Boolean(c && c.id)).map((c) => String(c.id))
+    );
+
+    // 34. Store Orders
+    const storeOrders = snapshot.storeOrders || [];
+    await upsertChunks(
+      conn,
+      `${p}store_orders`,
+      ['id', 'tenant_id', 'branch_id', 'customer_id', 'status', 'payment_status', 'order_json', 'created_at'],
+      storeOrders.map((o) => [
+        o.id,
+        o.tenantId,
+        o.branchId || '',
+        o.customerId ?? null,
+        o.status || 'new',
+        o.paymentStatus || 'pending',
+        JSON.stringify(o),
+        o.createdAt || nowIso,
+      ]),
+      [
+        'branch_id = VALUES(branch_id)',
+        'customer_id = VALUES(customer_id)',
+        'status = VALUES(status)',
+        'payment_status = VALUES(payment_status)',
+        'order_json = VALUES(order_json)',
+      ]
+    );
+    await pruneMissingBySinglePk(conn, `${p}store_orders`, 'id', storeOrders.map((o) => o.id));
 
     await conn.commit();
   } catch (err) {

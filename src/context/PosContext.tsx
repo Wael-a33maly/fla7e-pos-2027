@@ -8,6 +8,23 @@ import { enqueueOfflineOperation, getPendingSyncItems, processSyncQueue } from '
 import { mergeInvoicePrintTemplates, resolveInvoiceCategory } from '../services/printTemplates';
 import { classifyPaymentMethodType } from '../utils/accountingEngine';
 import {
+  getNextSequentialVoucherNumber,
+  isDateInLockedPeriod,
+  validateCompoundJournalLines,
+} from '../utils/accountingCore';
+import {
+  applyInstallmentPayment,
+  applyManualScheduleEdit,
+  buildInstallmentSchedule,
+  computeItemsFixedCommission,
+  getInstallmentVoucherNumber,
+  recalcInstallmentPlanTotals,
+  roundMoney,
+} from '../utils/installmentsEngine';
+import { buildScopedStorageKey, readStorageJson, writeStorageJson } from '../utils/storage';
+import { getNextSequentialInvoiceNumber } from '../utils/safeMath';
+import { exportStyledExcelFromLegacyCsv, setExcelExportContext } from '../utils/excelExport';
+import {
   DEFAULT_STORE_SETTINGS,
   installOrderAlertAutoUnlock,
   isOnlineInvoicePaid,
@@ -32,7 +49,11 @@ import {
   ConflictRecord,
   Customer,
   Expense,
+  InstallmentItem,
+  InstallmentPlan,
   Invoice,
+  InvoiceItem,
+  InvoicePayment,
   LabelTemplate,
   NotificationEventType,
   PaymentMethod,
@@ -71,6 +92,7 @@ export type NavTab =
   | 'pos'
   | 'catalog'
   | 'invoices'
+  | 'sales_returns'
   | 'purchases'
   | 'suppliers'
   | 'warehouse'
@@ -90,6 +112,11 @@ export type NavTab =
   | 'settings'
   | 'print_templates'
   | 'store_admin'
+  | 'quotations'
+  | 'loyalty'
+  | 'installments'
+  | 'smart_analytics'
+  | 'audit_log'
   | 'blueprint';
 
 interface ToastMessage {
@@ -117,12 +144,14 @@ interface PosContextValue {
   currentUser: User;
   switchUser: (userId: string) => void;
   isLoggedIn: boolean;
-  login: (userId: string) => void;
+  login: (userId: string, serverSessionId?: string) => void;
   logout: () => void;
   isSuperAdmin: boolean;
   isBranchManager: boolean;
+  isSalesRep: boolean;
+  linkedSalesRepId: string | null;
   canAccessShift: (shift: Shift) => boolean;
-  canAccessRecord: (record: { userId?: string; branchId?: string }) => boolean;
+  canAccessRecord: (record: { userId?: string | null; branchId?: string | null; salesRepId?: string | null; customerId?: string | null }) => boolean;
   roleTemplates: RoleTemplate[];
   addRoleTemplate: (name: string, description: string, permissions: PermissionKey[]) => void;
   updateRoleTemplate: (id: string, name: string, description: string, permissions: PermissionKey[]) => void;
@@ -144,6 +173,7 @@ interface PosContextValue {
   warehouseInvoices: WarehouseInvoice[];
   expenses: Expense[];
   accountingVouchers: AccountingVoucher[];
+  installmentPlans: InstallmentPlan[];
   expenseCategories: string[];
   labelTemplates: LabelTemplate[];
   printJobs: PrintJob[];
@@ -174,7 +204,7 @@ interface PosContextValue {
   formatMoney: (val: number) => string;
   openShift: (openingCash: number) => Promise<Shift | null>;
   closeShift: (shiftId: string, closingCash: number) => Promise<boolean>;
-  completeInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt'>) => Promise<Invoice | null>;
+  completeInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt'> & { createdAt?: string }) => Promise<Invoice | null>;
   holdInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt' | 'status'>) => void;
   resumeHeldInvoice: (invoiceId: string) => Invoice | null;
   deleteOrVoidInvoice: (invoiceId: string) => void;
@@ -198,11 +228,109 @@ interface PosContextValue {
       createdAt?: string;
     }
   ) => AccountingVoucher | null;
+  reverseAccountingVoucher: (voucherId: string, reason: string) => AccountingVoucher | null;
   deleteAccountingVoucher: (voucherId: string) => void;
   collectInvoice: (
     invoiceId: string,
     params: { channel: 'cash' | 'bank'; amount: number; notes?: string; createdAt?: string }
   ) => AccountingVoucher | null;
+  createInstallmentPlan: (params: {
+    invoiceId: string;
+    invoiceOverride?: Invoice;
+    downPayment: number;
+    downPaymentMethodId?: string;
+    downPaymentMethodName?: string;
+    installmentCount: number;
+    installmentAmount: number;
+    firstDueDate: string;
+    salesRepId?: string;
+    notes?: string;
+    collectAdditionalDownPaymentChannel?: 'cash' | 'bank';
+    alreadyPaidDownPayment?: boolean;
+  }) => InstallmentPlan | null;
+  createStandaloneInstallmentInvoice: (params: {
+    branchId: string;
+    warehouseId?: string;
+    invoiceDate: string;
+    customerId: string;
+    salesRepId?: string;
+    items: InvoiceItem[];
+    subtotal: number;
+    discount: number;
+    tax: number;
+    netTotal: number;
+    downPayment: number;
+    downPaymentMethodId?: string;
+    downPaymentMethodName?: string;
+    installmentCount: number;
+    installmentAmount: number;
+    firstDueDate: string;
+    notes?: string;
+  }) => { invoice: Invoice; plan: InstallmentPlan } | null;
+  collectInstallmentPayment: (
+    planId: string,
+    installmentNumber: number,
+    params: {
+      channel: 'cash' | 'bank';
+      amount: number;
+      salesRepId?: string;
+      notes?: string;
+      paidAt?: string;
+    }
+  ) => { plan: InstallmentPlan; voucher: AccountingVoucher; isPartial: boolean; remaining: number } | null;
+  collectBulkInstallmentPayments: (
+    entries: Array<{
+      planId: string;
+      installmentNumber: number;
+      amount: number;
+      salesRepId?: string;
+      notes?: string;
+    }>,
+    sharedParams: {
+      channel: 'cash' | 'bank';
+      salesRepId?: string;
+      notes?: string;
+      paidAt?: string;
+    }
+  ) => {
+    results: Array<{
+      plan: InstallmentPlan;
+      installmentNumber: number;
+      voucher: AccountingVoucher;
+      amount: number;
+      isPartial: boolean;
+      remaining: number;
+      reusedVoucher: boolean;
+    }>;
+    skipped: string[];
+  } | null;
+  updateInstallmentSchedule: (
+    planId: string,
+    params: {
+      installments: InstallmentItem[];
+      salesRepId?: string;
+      notes?: string;
+    }
+  ) => InstallmentPlan | null;
+  updateInstallmentInvoice: (
+    planId: string,
+    params: {
+      invoiceDate?: string;
+      warehouseId?: string;
+      customerId?: string;
+      salesRepId?: string;
+      items?: InvoiceItem[];
+      subtotal?: number;
+      discount?: number;
+      tax?: number;
+      netTotal?: number;
+      downPayment?: number;
+      downPaymentMethodId?: string;
+      notes?: string;
+      installments: InstallmentItem[];
+    }
+  ) => { invoice: Invoice; plan: InstallmentPlan } | null;
+  cancelInstallmentPlan: (planId: string, reason?: string) => boolean;
   upsertProduct: (product: Product) => void;
   importProductsBulk: (payload: {
     nextProducts: Product[];
@@ -346,6 +474,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [warehouseInvoices, setWarehouseInvoices] = useState<WarehouseInvoice[]>(INITIAL_SEED.warehouseInvoices);
   const [expenses, setExpenses] = useState<Expense[]>(INITIAL_SEED.expenses);
   const [accountingVouchers, setAccountingVouchers] = useState<AccountingVoucher[]>(INITIAL_SEED.accountingVouchers);
+  const [installmentPlans, setInstallmentPlans] = useState<InstallmentPlan[]>([]);
   const [labelTemplates, setLabelTemplates] = useState<LabelTemplate[]>(INITIAL_SEED.labelTemplates);
   const [printJobs, setPrintJobs] = useState<PrintJob[]>(INITIAL_SEED.printJobs);
   const [pushRules, setPushRules] = useState<PushRule[]>(INITIAL_SEED.pushRules);
@@ -509,6 +638,32 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             knownNewOrderIdsRef.current = new Set(incomingOrders.map((o) => o.id));
             storeOrdersInitializedRef.current = true;
           }
+          if (Array.isArray(d.installmentPlans)) {
+            const serverPlans = d.installmentPlans as InstallmentPlan[];
+            const instKey = buildScopedStorageKey('installment_plans_v1', tenantId);
+            const localPlans = readStorageJson<InstallmentPlan[]>(instKey, []);
+            if (serverPlans.length > 0) {
+              setInstallmentPlans(serverPlans);
+              writeStorageJson(instKey, serverPlans);
+            } else if (Array.isArray(localPlans) && localPlans.length > 0) {
+              setInstallmentPlans(localPlans);
+              if (currentUserId && sessionIdRef.current) {
+                fetch('/api/v1/installments', {
+                  method: 'PUT',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-Tenant-ID': tenantId,
+                    'X-User-ID': currentUserId,
+                    'X-Session-ID': sessionIdRef.current,
+                  },
+                  body: JSON.stringify({ plans: localPlans }),
+                }).catch(() => {});
+              }
+            }
+          }
+          if (Array.isArray(d.roleTemplates) && d.roleTemplates.length > 0) {
+            setRoleTemplates(d.roleTemplates as RoleTemplate[]);
+          }
 
           if (loadedBranches.length) {
             setCurrentBranchId((prev) => (loadedBranches.some((b: Branch) => b.id === prev) ? prev : loadedBranches[0].id));
@@ -618,6 +773,22 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const isSuperAdmin = currentUser.role === 'super_admin';
 
+  useEffect(() => {
+    setExcelExportContext({
+      companyName: currentTenant?.name || '',
+      branchName: currentBranch?.name || '',
+      userName: currentUser?.name || '',
+      currency: currentTenant?.settings?.currency || 'د.ك',
+      decimals: currentTenant?.settings?.decimals ?? 3,
+    });
+  }, [
+    currentTenant?.name,
+    currentTenant?.settings?.currency,
+    currentTenant?.settings?.decimals,
+    currentBranch?.name,
+    currentUser?.name,
+  ]);
+
   const can = useCallback(
     (permission: PermissionKey) => {
       if (currentUser.role === 'super_admin') return true;
@@ -634,9 +805,34 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const isBranchManager = useMemo(
-    () => !isSuperAdmin && (currentUser.role === 'branch_manager' || currentUser.role === 'tenant_admin' || can('shift.view_all')),
+    () =>
+      !isSuperAdmin &&
+      currentUser.role !== 'sales_rep' &&
+      (currentUser.role === 'branch_manager' || currentUser.role === 'tenant_admin' || can('shift.view_all')),
     [can, currentUser.role, isSuperAdmin]
   );
+
+  const isSalesRep = useMemo(
+    () =>
+      !isSuperAdmin &&
+      currentUser.role !== 'tenant_admin' &&
+      currentUser.role !== 'branch_manager' &&
+      (currentUser.role === 'sales_rep' || can('sales_reps.view_own')),
+    [can, currentUser.role, isSuperAdmin]
+  );
+
+  const linkedSalesRepId = useMemo(() => {
+    if (currentUser.salesRepId) {
+      const exists = salesReps.some((r) => r.id === currentUser.salesRepId && r.tenantId === currentTenant.id);
+      if (exists) return currentUser.salesRepId;
+    }
+    const normalizedName = currentUser.name.trim().toLowerCase();
+    if (!normalizedName) return null;
+    const byName = salesReps.find(
+      (r) => r.tenantId === currentTenant.id && r.name.trim().toLowerCase() === normalizedName
+    );
+    return byName?.id || null;
+  }, [currentTenant.id, currentUser.name, currentUser.salesRepId, salesReps]);
 
   const canAccessShift = useCallback(
     (shift: Shift) => {
@@ -650,15 +846,26 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const canAccessRecord = useCallback(
-    (record: { userId?: string; branchId?: string }) => {
+    (record: { userId?: string | null; branchId?: string | null; salesRepId?: string | null; customerId?: string | null }) => {
       if (isSuperAdmin || currentUser.role === 'tenant_admin') return true;
-      if (currentUser.role === 'branch_manager' || can('invoice.view_all')) {
+      if (!isSalesRep && (currentUser.role === 'branch_manager' || can('invoice.view_all'))) {
         return !record.branchId || record.branchId === currentBranch.id;
       }
       if (record.branchId && record.branchId !== currentBranch.id) return false;
+      if (isSalesRep) {
+        if (linkedSalesRepId && record.salesRepId && record.salesRepId === linkedSalesRepId) {
+          return true;
+        }
+        if (linkedSalesRepId && record.customerId) {
+          const cust = customers.find((c) => c.id === record.customerId);
+          if (cust?.salesRepId === linkedSalesRepId) return true;
+        }
+        if (record.userId && record.userId === currentUser.id) return true;
+        return false;
+      }
       return Boolean(record.userId && record.userId === currentUser.id);
     },
-    [can, currentBranch.id, currentUser.id, currentUser.role, isSuperAdmin]
+    [can, currentBranch.id, currentUser.id, currentUser.role, customers, isSalesRep, isSuperAdmin, linkedSalesRepId]
   );
 
   const forceRemoteLogout = useCallback(
@@ -677,18 +884,21 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const registerServerSession = useCallback(
-    async (userId: string) => {
-      const sid = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-      sessionIdRef.current = sid;
-      sessionRegisteredRef.current = false;
-      localStorage.setItem('mizan_session_id', sid);
-      localStorage.setItem('mizan_current_user_id', userId);
-      localStorage.setItem('mizan_active_user_session', JSON.stringify({ userId, sessionId: sid, ts: Date.now() }));
+    async (userId: string, options?: { isAdminSwitch?: boolean }): Promise<boolean> => {
+      const prevUserId = currentUserId;
+      const prevSessionId = sessionIdRef.current;
+      const sid = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 
       if (!isOnline) {
+        sessionIdRef.current = sid;
         sessionRegisteredRef.current = true;
-        return;
+        localStorage.setItem('mizan_session_id', sid);
+        localStorage.setItem('mizan_current_user_id', userId);
+        localStorage.setItem('mizan_active_user_session', JSON.stringify({ userId, sessionId: sid, ts: Date.now() }));
+        return true;
       }
+
+      sessionRegisteredRef.current = false;
       try {
         const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
         const browserHint = ua.includes('Edg')
@@ -700,9 +910,17 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : ua.includes('Safari')
           ? 'Safari'
           : 'متصفح';
-        await fetch('/api/v1/auth/login-session', {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-Tenant-ID': currentTenant.id,
+        };
+        if (prevUserId && prevSessionId) {
+          headers['X-User-ID'] = prevUserId;
+          headers['X-Session-ID'] = prevSessionId;
+        }
+        const res = await fetch('/api/v1/auth/login-session', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             userId,
             sessionId: sid,
@@ -710,13 +928,32 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             deviceLabel: `${browserHint} · ${deviceId}`,
           }),
         });
-      } catch {
-        // Offline safe
-      } finally {
+        if (!res.ok) {
+          const errJson = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
+          if (res.status === 401 && !options?.isAdminSwitch) {
+            forceRemoteLogout();
+          } else if (options?.isAdminSwitch) {
+            notifyToast('error', errJson.message || 'تعذر تسجيل جلسة المستخدم الجديد على الخادم.');
+          }
+          return false;
+        }
+        sessionIdRef.current = sid;
         sessionRegisteredRef.current = true;
+        localStorage.setItem('mizan_session_id', sid);
+        localStorage.setItem('mizan_current_user_id', userId);
+        localStorage.setItem('mizan_active_user_session', JSON.stringify({ userId, sessionId: sid, ts: Date.now() }));
+        return true;
+      } catch {
+        // Offline / transient network fallback
+        sessionIdRef.current = sid;
+        sessionRegisteredRef.current = true;
+        localStorage.setItem('mizan_session_id', sid);
+        localStorage.setItem('mizan_current_user_id', userId);
+        localStorage.setItem('mizan_active_user_session', JSON.stringify({ userId, sessionId: sid, ts: Date.now() }));
+        return true;
       }
     },
-    [deviceId, isOnline]
+    [currentTenant.id, currentUserId, deviceId, forceRemoteLogout, isOnline, notifyToast]
   );
 
   // Register initial session once when already logged in on browser without a sessionId
@@ -804,16 +1041,24 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [currentUserId, forceRemoteLogout, isLoggedIn, isOnline]);
 
   const login = useCallback(
-    (userId: string) => {
+    (userId: string, serverSessionId?: string) => {
       setCurrentUserId(userId);
       const found = users.find((u) => u.id === userId);
       if (found && found.branchId !== 'all') {
         setCurrentBranchId(found.branchId);
       }
-      setIsLoggedIn(true);
+      if (serverSessionId) {
+        sessionIdRef.current = serverSessionId;
+        sessionRegisteredRef.current = true;
+        localStorage.setItem('mizan_session_id', serverSessionId);
+        localStorage.setItem('mizan_active_user_session', JSON.stringify({ userId, sessionId: serverSessionId, ts: Date.now() }));
+      }
       localStorage.setItem('mizan_logged_in', '1');
       localStorage.setItem('mizan_current_user_id', userId);
-      registerServerSession(userId);
+      setIsLoggedIn(true);
+      if (!serverSessionId) {
+        void registerServerSession(userId);
+      }
     },
     [registerServerSession, users]
   );
@@ -841,7 +1086,19 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // ignore storage quota
     }
-  }, [roleTemplates]);
+    if (isOnline && isLoggedIn && isSuperAdmin && currentUserId && sessionIdRef.current) {
+      fetch('/api/v1/role-templates', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Tenant-ID': currentTenant.id,
+          'X-User-ID': currentUserId,
+          'X-Session-ID': sessionIdRef.current,
+        },
+        body: JSON.stringify({ roleTemplates }),
+      }).catch(() => {});
+    }
+  }, [currentTenant.id, currentUserId, isLoggedIn, isOnline, isSuperAdmin, roleTemplates]);
 
   const addRoleTemplate = useCallback((name: string, description: string, permissions: PermissionKey[]) => {
     if (!isSuperAdmin) {
@@ -1100,12 +1357,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           notifyToast('error', 'هذا المستخدم معطّل حالياً.');
           return;
         }
-        setCurrentUserId(found.id);
-        if (found.branchId !== 'all') {
-          setCurrentBranchId(found.branchId);
-        }
-        registerServerSession(found.id);
-        notifyToast('info', `تم تسجيل الدخول كـ ${found.name}`);
+        void registerServerSession(found.id, { isAdminSwitch: true }).then((ok) => {
+          if (!ok) return;
+          setCurrentUserId(found.id);
+          if (found.branchId !== 'all') {
+            setCurrentBranchId(found.branchId);
+          }
+          notifyToast('info', `تم تسجيل الدخول كـ ${found.name}`);
+        });
       }
     },
     [currentBranch.id, isBranchManager, isSuperAdmin, notifyToast, registerServerSession, users]
@@ -1316,7 +1575,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const completeInvoice = useCallback(
     async (
-      draft: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt'>
+      draft: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt'> & { createdAt?: string }
     ): Promise<Invoice | null> => {
       if (draft.type === 'return' && !can('pos.return')) {
         notifyToast('error', 'ليس لديك صلاحية إصدار فواتير مرتجع.');
@@ -1382,7 +1641,24 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const uuid = uuidv4();
-      const createdAt = new Date().toISOString();
+      const now = new Date();
+      const todayLocal = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const cleanDate = (draft.invoiceDate || '').trim();
+      let createdAt = draft.createdAt || now.toISOString();
+      let effectiveInvoiceDate = cleanDate || createdAt.slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+        createdAt = cleanDate === todayLocal ? (draft.createdAt || now.toISOString()) : `${cleanDate}T12:00:00.000Z`;
+        effectiveInvoiceDate = cleanDate;
+      }
+      const lockedUntil = currentTenant.settings.accountingPeriodLockDate || '';
+      if (lockedUntil && effectiveInvoiceDate <= lockedUntil) {
+        notifyToast(
+          'error',
+          `التاريخ ${effectiveInvoiceDate} يقع ضمن فترة محاسبية مقفلة (حتى ${lockedUntil}). لا يمكن إصدار الفاتورة في هذه الفترة.`
+        );
+        return null;
+      }
+
       const singleInvoiceMode = Boolean(currentTenant.settings.offlineSingleInvoiceNumber);
       const offlineNumberTag = !isOnline && !singleInvoiceMode
         ? (draft.offlineInvoiceNumber || draft.invoiceNumber)
@@ -1390,6 +1666,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const fullInvoice: Invoice = {
         ...draft,
+        invoiceDate: effectiveInvoiceDate,
         warehouseId: saleWhId,
         warehouseName: saleWhName,
         id: `inv_${Date.now().toString(36)}_${uuid.slice(0, 4)}`,
@@ -1435,9 +1712,12 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       });
 
-      const cashPaid = fullInvoice.payments
-        .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods) === 'cash')
-        .reduce((sum, p) => sum + p.amount, 0);
+      const cashPaid =
+        fullInvoice.invoiceCategory === 'credit' || fullInvoice.invoiceCategory === 'cash_under_collection'
+          ? 0
+          : fullInvoice.payments
+              .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods) === 'cash')
+              .reduce((sum, p) => sum + p.amount, 0);
 
       const nextShifts = shifts.map((s) => {
         if (s.id !== targetShift.id) return s;
@@ -1635,6 +1915,17 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
+      const linkedPlan = installmentPlans.find(
+        (p) => p.invoiceId === target.id && p.status !== 'cancelled'
+      );
+      if (linkedPlan && linkedPlan.totalPaidInstallments > 0.001) {
+        notifyToast(
+          'error',
+          `لا يمكن إلغاء الفاتورة ${target.invoiceNumber} لوجود أقساط محصّلة في الخطة ${linkedPlan.planNumber}. يرجى إلغاء سندات القبض المرتبطة أولاً.`
+        );
+        return;
+      }
+
       const wasCompleted = target.status === 'completed';
       const nextInvoices = invoices.map((i) => (i.id === invoiceId ? { ...i, status: 'voided' as const } : i));
 
@@ -1665,9 +1956,12 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           };
         });
 
-        const cashPaid = target.payments
-          .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods) === 'cash')
-          .reduce((sum, p) => sum + p.amount, 0);
+        const cashPaid =
+          target.invoiceCategory === 'credit' || target.invoiceCategory === 'cash_under_collection'
+            ? 0
+            : target.payments
+                .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods) === 'cash')
+                .reduce((sum, p) => sum + p.amount, 0);
 
         nextShifts = shifts.map((s) => {
           if (s.id !== target.shiftId) return s;
@@ -1731,9 +2025,31 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (voided) offlineDb.invoices.put(voided).catch(() => {});
         persistSnapshotToServer({ invoices: nextInvoices, products: nextProducts, shifts: nextShifts });
       }
+      if (linkedPlan) {
+        const nextPlans = installmentPlans.map((p) =>
+          p.id === linkedPlan.id
+            ? {
+                ...p,
+                status: 'cancelled' as const,
+                notes: `${p.notes ? p.notes + ' | ' : ''}تم الإلغاء تلقائياً لإلغاء الفاتورة ${target.invoiceNumber}`,
+                updatedAt: new Date().toISOString(),
+              }
+            : p
+        );
+        setInstallmentPlans(nextPlans);
+        writeStorageJson(buildScopedStorageKey('installment_plans_v1', currentTenant.id), nextPlans);
+        if (isOnline) {
+          fetch('/api/v1/installments', {
+            method: 'PUT',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ plans: nextPlans }),
+          }).catch(() => {});
+        }
+      }
+
       notifyToast('info', `تم إلغاء الفاتورة ${target.invoiceNumber} وعكس أثرها المالي والمخزني.`);
     },
-    [can, currentBranch.id, currentTenant.settings.allowNegativeStock, currentUser.id, customers, invoices, isBranchManager, isSuperAdmin, notifyToast, paymentMethods, persistSnapshotToServer, products, shifts, warehouses]
+    [can, currentBranch.id, currentTenant.id, currentTenant.settings.allowNegativeStock, currentUser.id, customers, installmentPlans, invoices, isBranchManager, isSuperAdmin, notifyToast, paymentMethods, persistSnapshotToServer, products, shifts, warehouses]
   );
 
   const addQuickCustomer = useCallback(
@@ -2148,18 +2464,37 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('error', 'لا يمكنك إصدار سند محاسبي لفرع آخر.');
         return null;
       }
-      if (draft.amount <= 0 || Number.isNaN(draft.amount)) {
+      const effectiveCreatedAt = draft.createdAt || new Date().toISOString();
+      if (isDateInLockedPeriod(effectiveCreatedAt, currentTenant.settings.accountingPeriodLockDate)) {
+        notifyToast(
+          'error',
+          `الفترة المحاسبية مغلقة حتى تاريخ ${currentTenant.settings.accountingPeriodLockDate}. لا يمكن تسجيل سندات بتاريخ سابق.`
+        );
+        return null;
+      }
+
+      let resolvedAmount = draft.amount;
+      if (draft.lines && draft.lines.length > 0) {
+        const check = validateCompoundJournalLines(draft.lines, currentTenant.settings.decimals);
+        if (!check.valid) {
+          notifyToast('error', check.error || 'القيد المركّب غير متزن.');
+          return null;
+        }
+        resolvedAmount = check.totalDebit;
+      } else if (resolvedAmount <= 0 || Number.isNaN(resolvedAmount)) {
         notifyToast('error', 'يرجى إدخال مبلغ صحيح أكبر من الصفر.');
         return null;
       }
 
       const full: AccountingVoucher = {
         ...draft,
+        amount: resolvedAmount,
+        status: draft.status || 'posted',
         id: `acc_${Date.now().toString(36)}`,
         tenantId: currentTenant.id,
         userId: currentUser.id,
         userName: currentUser.name,
-        createdAt: draft.createdAt || new Date().toISOString(),
+        createdAt: effectiveCreatedAt,
       };
       const next = [full, ...accountingVouchers];
       setAccountingVouchers(next);
@@ -2168,7 +2503,121 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       notifyToast('success', `تم اعتماد ${label} (${full.voucherNumber}) بقيمة ${formatMoney(full.amount)}.`);
       return full;
     },
-    [accountingVouchers, can, currentBranch.id, currentTenant.id, currentUser.id, currentUser.name, formatMoney, isSuperAdmin, notifyToast, persistSnapshotToServer]
+    [accountingVouchers, can, currentBranch.id, currentTenant.id, currentTenant.settings.accountingPeriodLockDate, currentTenant.settings.decimals, currentUser.id, currentUser.name, formatMoney, isSuperAdmin, notifyToast, persistSnapshotToServer]
+  );
+
+  const reverseAccountingVoucher = useCallback(
+    (voucherId: string, reason: string): AccountingVoucher | null => {
+      if (!can('accounting.delete') && !can('accounting.journal')) {
+        notifyToast('error', 'ليس لديك صلاحية إلغاء أو عكس السندات المحاسبية.');
+        return null;
+      }
+      const target = accountingVouchers.find((v) => v.id === voucherId);
+      if (!target) return null;
+      if (target.status === 'voided') {
+        notifyToast('warning', 'هذا السند ملغى بقيد عكسي مسبقاً.');
+        return null;
+      }
+      if (target.status === 'draft') {
+        notifyToast('info', 'المسودة غير مرحّلة — يمكنك حذفها مباشرةً دون قيد عكسي.');
+        return null;
+      }
+      if (target.reversedVoucherId) {
+        notifyToast('warning', 'لا يمكن عكس قيد عكسي.');
+        return null;
+      }
+      const nowIso = new Date().toISOString();
+      if (
+        isDateInLockedPeriod(target.createdAt, currentTenant.settings.accountingPeriodLockDate) ||
+        isDateInLockedPeriod(nowIso, currentTenant.settings.accountingPeriodLockDate)
+      ) {
+        notifyToast(
+          'error',
+          `الفترة المحاسبية مغلقة حتى تاريخ ${currentTenant.settings.accountingPeriodLockDate}. لا يمكن عكس السند.`
+        );
+        return null;
+      }
+      const cleanReason = reason.trim() || 'إلغاء بقيد عكسي';
+      const revNumber = getNextSequentialVoucherNumber(
+        'reversal',
+        accountingVouchers.map((v) => v.voucherNumber),
+        nowIso
+      );
+      const revVoucher: AccountingVoucher = {
+        id: `acc_rev_${Date.now().toString(36)}`,
+        tenantId: currentTenant.id,
+        branchId: target.branchId,
+        voucherNumber: revNumber,
+        type: 'journal',
+        channel: target.channel,
+        status: 'posted',
+        fromAccountId: target.toAccountId,
+        toAccountId: target.fromAccountId,
+        fromAccount: target.toAccount,
+        toAccount: target.fromAccount,
+        category: `قيد عكسي لإلغاء ${target.voucherNumber}`,
+        partyType: target.partyType,
+        partyId: target.partyId,
+        partyName: target.partyName,
+        salesRepId: target.salesRepId,
+        salesRepName: target.salesRepName,
+        amount: target.amount,
+        lines: target.lines?.map((ln) => ({
+          ...ln,
+          debit: ln.credit,
+          credit: ln.debit,
+          memo: `عكس: ${ln.memo || target.voucherNumber}`,
+        })),
+        reversedVoucherId: target.id,
+        referenceNo: target.voucherNumber,
+        notes: `سبب الإلغاء: ${cleanReason}`,
+        userId: currentUser.id,
+        userName: currentUser.name,
+        createdAt: nowIso,
+      };
+      const updatedOriginal: AccountingVoucher = {
+        ...target,
+        status: 'voided',
+        voidReason: cleanReason,
+        voidedAt: nowIso,
+        voidedBy: currentUser.name,
+      };
+      const nextVouchers = [
+        revVoucher,
+        ...accountingVouchers.map((v) => (v.id === target.id ? updatedOriginal : v)),
+      ];
+      setAccountingVouchers(nextVouchers);
+
+      let nextInvoices = invoices;
+      if (target.linkedInvoiceId) {
+        nextInvoices = invoices.map((inv) => {
+          if (inv.id !== target.linkedInvoiceId) return inv;
+          const prevCollected = inv.collectedAmount || 0;
+          const newCollected = Math.max(0, Number((prevCollected - target.amount).toFixed(3)));
+          const newStatus =
+            newCollected <= 0.001
+              ? 'pending'
+              : newCollected >= inv.netTotal - 0.001
+              ? 'collected'
+              : 'partial';
+          const updatedInv: Invoice = {
+            ...inv,
+            collectedAmount: newCollected,
+            collectionStatus: newStatus,
+            collectedAt: newStatus === 'pending' ? undefined : inv.collectedAt,
+            collectionVoucherId: inv.collectionVoucherId === target.id ? undefined : inv.collectionVoucherId,
+          };
+          offlineDb.invoices.put(updatedInv).catch(() => {});
+          return updatedInv;
+        });
+        setInvoices(nextInvoices);
+      }
+
+      persistSnapshotToServer({ accountingVouchers: nextVouchers, invoices: nextInvoices });
+      notifyToast('success', `تم إلغاء السند ${target.voucherNumber} وإنشاء القيد العكسي ${revNumber}.`);
+      return revVoucher;
+    },
+    [accountingVouchers, can, currentTenant.id, currentTenant.settings.accountingPeriodLockDate, currentUser.id, currentUser.name, invoices, notifyToast, persistSnapshotToServer]
   );
 
   const deleteAccountingVoucher = useCallback(
@@ -2181,6 +2630,13 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!target) return;
       if (!canAccessRecord({ userId: target.userId, branchId: target.branchId })) {
         notifyToast('error', 'غير مصرح لك بحذف سند محاسبي لمستخدم أو فرع آخر.');
+        return;
+      }
+      if (isDateInLockedPeriod(target.createdAt, currentTenant.settings.accountingPeriodLockDate)) {
+        notifyToast(
+          'error',
+          `الفترة المحاسبية مغلقة حتى تاريخ ${currentTenant.settings.accountingPeriodLockDate}. لا يمكن حذف السند.`
+        );
         return;
       }
       const next = accountingVouchers.filter((v) => v.id !== voucherId);
@@ -2211,13 +2667,62 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setInvoices(nextInvoices);
       }
 
+      let nextPlans = installmentPlans;
+      let plansChanged = false;
+      nextPlans = installmentPlans.map((plan) => {
+        const hasVoucher = plan.installments.some((it) =>
+          (it.payments || []).some((p) => p.voucherId === target.id)
+        );
+        if (!hasVoucher) return plan;
+        plansChanged = true;
+        const nextItems = plan.installments.map((it) => {
+          const remainingPays = (it.payments || []).filter((p) => p.voucherId !== target.id);
+          if (remainingPays.length === (it.payments || []).length) return it;
+          const nextPaid = roundMoney(
+            remainingPays.reduce((s, p) => s + Number(p.amount || 0), 0),
+            currentTenant.settings.decimals
+          );
+          return {
+            ...it,
+            paidAmount: nextPaid,
+            status:
+              nextPaid >= it.amount - 0.0009
+                ? ('paid' as const)
+                : nextPaid > 0.0009
+                ? ('partial' as const)
+                : ('unpaid' as const),
+            paidAt: nextPaid >= it.amount - 0.0009 ? it.paidAt : undefined,
+            payments: remainingPays,
+          };
+        });
+        return recalcInstallmentPlanTotals(
+          {
+            ...plan,
+            installments: nextItems,
+            updatedAt: new Date().toISOString(),
+          },
+          currentTenant.settings.decimals
+        );
+      });
+      if (plansChanged) {
+        setInstallmentPlans(nextPlans);
+        writeStorageJson(buildScopedStorageKey('installment_plans_v1', currentTenant.id), nextPlans);
+        if (isOnline) {
+          fetch('/api/v1/installments', {
+            method: 'PUT',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ plans: nextPlans }),
+          }).catch(() => {});
+        }
+      }
+
       persistSnapshotToServer({
         accountingVouchers: next,
         ...(target.linkedInvoiceId ? { invoices: nextInvoices } : {}),
       });
       notifyToast('info', `تم إلغاء السند ${target.voucherNumber} وعكس أثره المحاسبي.`);
     },
-    [accountingVouchers, can, canAccessRecord, invoices, notifyToast, persistSnapshotToServer]
+    [accountingVouchers, can, canAccessRecord, currentTenant.id, currentTenant.settings.decimals, installmentPlans, invoices, notifyToast, persistSnapshotToServer]
   );
 
   const collectInvoice = useCallback(
@@ -2333,6 +2838,1480 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return voucher;
     },
     [accountingVouchers, can, currentBranch.id, currentTenant.id, currentUser.id, currentUser.name, customers, formatMoney, invoices, isSuperAdmin, notifyToast, persistSnapshotToServer, salesReps]
+  );
+
+  // Scoped localStorage hydration for installment plans per tenant
+  const installmentsStorageKey = useMemo(
+    () => buildScopedStorageKey('installment_plans_v1', currentTenant.id),
+    [currentTenant.id]
+  );
+
+  useEffect(() => {
+    const saved = readStorageJson<InstallmentPlan[]>(installmentsStorageKey, []);
+    setInstallmentPlans(Array.isArray(saved) ? saved : []);
+  }, [installmentsStorageKey]);
+
+  const persistInstallmentPlans = useCallback(
+    (next: InstallmentPlan[]) => {
+      setInstallmentPlans(next);
+      writeStorageJson(installmentsStorageKey, next);
+      if (isOnline) {
+        fetch('/api/v1/installments', {
+          method: 'PUT',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ plans: next }),
+        }).catch(() => {});
+      }
+    },
+    [getAuthHeaders, installmentsStorageKey, isOnline]
+  );
+
+  const createInstallmentPlan = useCallback(
+    (params: {
+      invoiceId: string;
+      invoiceOverride?: Invoice;
+      downPayment: number;
+      downPaymentMethodId?: string;
+      downPaymentMethodName?: string;
+      installmentCount: number;
+      installmentAmount: number;
+      firstDueDate: string;
+      salesRepId?: string;
+      notes?: string;
+      collectAdditionalDownPaymentChannel?: 'cash' | 'bank';
+      alreadyPaidDownPayment?: boolean;
+    }): InstallmentPlan | null => {
+      if (!can('installments.manage') && !can('installments.create') && !can('pos.sell')) {
+        notifyToast('error', 'ليس لديك صلاحية إنشاء خطة تقسيط.');
+        return null;
+      }
+      const inv = params.invoiceOverride || invoices.find((i) => i.id === params.invoiceId);
+      if (!inv || inv.type !== 'sale' || inv.status !== 'completed') {
+        notifyToast('error', 'الفاتورة غير صالحة لإنشاء خطة تقسيط.');
+        return null;
+      }
+      const existingActive = installmentPlans.find(
+        (p) => p.invoiceId === inv.id && p.status !== 'cancelled'
+      );
+      if (existingActive) {
+        notifyToast('warning', `توجد بالفعل خطة تقسيط نشطة للفاتورة ${inv.invoiceNumber}.`);
+        return existingActive;
+      }
+      if (!inv.customerId) {
+        notifyToast('error', 'يجب ربط الفاتورة بعميل مسجل لإنشاء خطة تقسيط.');
+        return null;
+      }
+
+      const decimals = currentTenant.settings.decimals;
+      const schedule = buildInstallmentSchedule({
+        totalAmount: inv.netTotal,
+        downPayment: params.downPayment,
+        count: params.installmentCount,
+        installmentAmount: params.installmentAmount,
+        firstDueDate: params.firstDueDate,
+        decimals,
+      });
+
+      if (!schedule.valid) {
+        notifyToast('error', schedule.error || 'بيانات جدول الأقساط غير صالحة.');
+        return null;
+      }
+
+      const cust = customers.find((c) => c.id === inv.customerId);
+      const repId = params.salesRepId || inv.salesRepId || cust?.salesRepId || undefined;
+      const repName =
+        (repId ? salesReps.find((r) => r.id === repId)?.name : undefined) ||
+        inv.salesRepName ||
+        cust?.salesRepName ||
+        undefined;
+
+      const nowIso = new Date().toISOString();
+      const seqNum = installmentPlans.filter((p) => p.tenantId === currentTenant.id).length + 1;
+      const planNumber = `INS-${String(seqNum).padStart(4, '0')}`;
+      const planId = `inst_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+      const repObj = repId ? salesReps.find((r) => r.id === repId) : undefined;
+      const productFixedCommissionTotal = computeItemsFixedCommission(inv.items, products, decimals);
+      const collectionCommissionRateSnapshot = Math.max(
+        0,
+        Number(repObj?.installmentCollectionCommissionRate) || 0
+      );
+
+      const plan: InstallmentPlan = {
+        id: planId,
+        planNumber,
+        tenantId: currentTenant.id,
+        branchId: inv.branchId,
+        invoiceId: inv.id,
+        invoiceNumber: inv.invoiceNumber,
+        customerId: inv.customerId,
+        customerName: inv.customerName || cust?.name || 'عميل',
+        customerPhone: cust?.phone,
+        customerAccountNumber: cust?.accountNumber,
+        salesRepId: repId,
+        salesRepName: repName,
+        salesRepPhone: repObj?.phone,
+        productFixedCommissionTotal,
+        collectionCommissionRateSnapshot,
+        totalAmount: roundMoney(inv.netTotal, decimals),
+        downPayment: roundMoney(params.downPayment, decimals),
+        downPaymentMethodId: params.downPaymentMethodId,
+        downPaymentMethodName: params.downPaymentMethodName,
+        financedAmount: schedule.financedAmount,
+        installmentCount: schedule.installments.length,
+        baseInstallmentAmount: schedule.baseInstallmentAmount,
+        lastInstallmentAmount: schedule.lastInstallmentAmount,
+        firstDueDate: params.firstDueDate,
+        installments: schedule.installments,
+        totalPaidInstallments: 0,
+        remainingBalance: schedule.financedAmount,
+        status: 'active',
+        notes: params.notes?.trim() || undefined,
+        createdByUserId: currentUser.id,
+        createdByUserName: currentUser.name,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      // If converting an existing credit invoice and collecting a fresh down payment now,
+      // issue a real receipt voucher for the new down payment difference to keep GL exact.
+      let nextVouchers = accountingVouchers;
+      const alreadyCollected = Number(inv.collectedAmount || 0);
+      const extraDownPayment =
+        !params.alreadyPaidDownPayment && params.downPayment > alreadyCollected + 0.001
+          ? roundMoney(params.downPayment - alreadyCollected, decimals)
+          : 0;
+
+      if (extraDownPayment > 0 && params.collectAdditionalDownPaymentChannel) {
+        const ch = params.collectAdditionalDownPaymentChannel;
+        const voucherNumber = getNextSequentialVoucherNumber(
+          'receipt',
+          accountingVouchers
+            .filter((v) => v.tenantId === currentTenant.id)
+            .map((v) => v.voucherNumber)
+        );
+        const dpVoucher: AccountingVoucher = {
+          id: `acc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+          tenantId: currentTenant.id,
+          branchId: inv.branchId,
+          voucherNumber,
+          type: 'receipt',
+          channel: ch,
+          fromAccountId: 'coa_110301',
+          toAccountId: ch === 'bank' ? 'coa_110201' : 'coa_110101',
+          fromAccount: '120301 · حسابات العملاء (مبيعات آجلة)',
+          toAccount:
+            ch === 'bank'
+              ? '120201 · الحساب البنكي ومبيعات الشبكة (كي نت/بطاقات)'
+              : '120101 · الصندوق النقدي الرئيسي (خزينة الورديات)',
+          category: 'مقدم خطة تقسيط فاتورة',
+          partyType: 'customer',
+          partyId: inv.customerId,
+          partyName: inv.customerName || cust?.name || undefined,
+          salesRepId: repId,
+          salesRepName: repName,
+          amount: extraDownPayment,
+          referenceNo: planNumber,
+          linkedInvoiceId: inv.id,
+          notes: `مقدم خطة التقسيط ${planNumber} للفاتورة ${inv.invoiceNumber}`,
+          userId: currentUser.id,
+          userName: currentUser.name,
+          createdAt: nowIso,
+        };
+        nextVouchers = [dpVoucher, ...accountingVouchers];
+        setAccountingVouchers(nextVouchers);
+      }
+
+      const nextPlans = [plan, ...installmentPlans];
+      persistInstallmentPlans(nextPlans);
+
+      const nextCollected = Math.max(alreadyCollected, roundMoney(params.downPayment, decimals));
+      let nextInvoicesSnapshot: Invoice[] = [];
+      setInvoices((prev) => {
+        const exists = prev.some((row) => row.id === inv.id);
+        const source = exists ? prev : [inv, ...prev];
+        nextInvoicesSnapshot = source.map((row) => {
+          if (row.id !== inv.id) return row;
+          const updatedInv: Invoice = {
+            ...row,
+            isInstallment: true,
+            installmentPlanId: planId,
+            collectedAmount: nextCollected,
+            collectionStatus:
+              nextCollected >= row.netTotal - 0.001
+                ? 'collected'
+                : nextCollected > 0.001
+                ? 'partial'
+                : 'pending',
+            dueDate: schedule.installments[schedule.installments.length - 1]?.dueDate || row.dueDate,
+          };
+          offlineDb.invoices.put(updatedInv).catch(() => {});
+          return updatedInv;
+        });
+        return nextInvoicesSnapshot;
+      });
+      persistSnapshotToServer({
+        invoices: nextInvoicesSnapshot.length > 0 ? nextInvoicesSnapshot : invoices,
+        ...(nextVouchers !== accountingVouchers ? { accountingVouchers: nextVouchers } : {}),
+      });
+
+      notifyToast(
+        'success',
+        `تم إنشاء خطة التقسيط ${planNumber} للفاتورة ${inv.invoiceNumber} بعدد ${plan.installmentCount} قسط.`
+      );
+      return plan;
+    },
+    [
+      accountingVouchers,
+      can,
+      currentTenant.id,
+      currentTenant.settings.decimals,
+      currentUser.id,
+      currentUser.name,
+      customers,
+      installmentPlans,
+      invoices,
+      notifyToast,
+      persistInstallmentPlans,
+      persistSnapshotToServer,
+      salesReps,
+    ]
+  );
+
+  const createStandaloneInstallmentInvoice = useCallback(
+    (params: {
+      branchId: string;
+      warehouseId?: string;
+      invoiceDate: string;
+      customerId: string;
+      salesRepId?: string;
+      items: InvoiceItem[];
+      subtotal: number;
+      discount: number;
+      tax: number;
+      netTotal: number;
+      downPayment: number;
+      downPaymentMethodId?: string;
+      downPaymentMethodName?: string;
+      installmentCount: number;
+      installmentAmount: number;
+      firstDueDate: string;
+      notes?: string;
+    }): { invoice: Invoice; plan: InstallmentPlan } | null => {
+      if (!can('installments.manage') && !can('installments.create') && !can('pos.sell')) {
+        notifyToast('error', 'ليس لديك صلاحية إنشاء فاتورة تقسيط.');
+        return null;
+      }
+      if (!currentTenant.settings.installmentsEnabled) {
+        notifyToast('error', 'موديول التقسيط غير مفعّل في الإعدادات.');
+        return null;
+      }
+      if (!isSuperAdmin && params.branchId !== currentBranch.id) {
+        notifyToast('error', 'لا يمكنك إصدار فاتورة تقسيط خارج فرعك المعتمد.');
+        return null;
+      }
+      if (!params.customerId) {
+        notifyToast('error', 'يرجى اختيار العميل لإصدار فاتورة التقسيط.');
+        return null;
+      }
+      if (!params.items || params.items.length === 0) {
+        notifyToast('error', 'يرجى إضافة صنف واحد على الأقل إلى الفاتورة.');
+        return null;
+      }
+      const hasInvalidLine = params.items.some(
+        (it) => !Number.isFinite(it.qty) || it.qty <= 0 || !Number.isFinite(it.unitPrice) || it.unitPrice < 0
+      );
+      if (hasInvalidLine) {
+        notifyToast('error', 'تأكد من صحة الكميات والأسعار لجميع الأصناف.');
+        return null;
+      }
+      if (params.discount > 0 && !can('pos.discount')) {
+        notifyToast('error', 'ليس لديك صلاحية منح خصم على الفاتورة.');
+        return null;
+      }
+
+      const branchObj = branches.find((b) => b.id === params.branchId) || currentBranch;
+      const cust = customers.find((c) => c.id === params.customerId);
+      if (!cust) {
+        notifyToast('error', 'العميل المختار غير موجود.');
+        return null;
+      }
+
+      const cleanDate = (params.invoiceDate || '').trim();
+      const now = new Date();
+      const todayLocal = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const effectiveInvoiceDate = /^\d{4}-\d{2}-\d{2}$/.test(cleanDate) ? cleanDate : todayLocal;
+      if (isDateInLockedPeriod(effectiveInvoiceDate, currentTenant.settings.accountingPeriodLockDate)) {
+        notifyToast(
+          'error',
+          `التاريخ ${effectiveInvoiceDate} يقع ضمن فترة محاسبية مقفلة (حتى ${currentTenant.settings.accountingPeriodLockDate}).`
+        );
+        return null;
+      }
+
+      const decimals = currentTenant.settings.decimals;
+      const netTotal = roundMoney(params.netTotal, decimals);
+      const downPayment = roundMoney(Math.max(0, params.downPayment), decimals);
+      if (netTotal <= 0) {
+        notifyToast('error', 'صافي الفاتورة يجب أن يكون أكبر من صفر.');
+        return null;
+      }
+
+      const schedule = buildInstallmentSchedule({
+        totalAmount: netTotal,
+        downPayment,
+        count: params.installmentCount,
+        installmentAmount: params.installmentAmount,
+        firstDueDate: params.firstDueDate,
+        decimals,
+      });
+      if (!schedule.valid) {
+        notifyToast('error', schedule.error || 'بيانات جدول الأقساط غير صالحة.');
+        return null;
+      }
+
+      const resolvedWh =
+        (params.warehouseId ? warehouses.find((w) => w.id === params.warehouseId) : undefined) ||
+        resolveDefaultWarehouseForBranch(warehouses, branchObj.id, 'pos') ||
+        resolveDefaultWarehouseForBranch(warehouses, branchObj.id);
+      const saleWhId = resolvedWh?.id;
+      const saleWhName = resolvedWh?.name;
+
+      const allowNegative = Boolean(currentTenant.settings.allowNegativeStock);
+      if (!allowNegative) {
+        for (const item of params.items) {
+          const prod = products.find((p) => p.id === item.productId);
+          const v = prod?.variants.find((vr) => vr.id === item.variantId);
+          const available = v ? getVariantWarehouseStock(v, saleWhId, branchObj.id, warehouses) : 0;
+          const requestedQty = params.items
+            .filter((it) => it.productId === item.productId && it.variantId === item.variantId)
+            .reduce((s, it) => s + it.qty, 0);
+          if (requestedQty > available + 0.0001) {
+            notifyToast(
+              'error',
+              `الكمية المطلوبة من "${item.productName} (${item.variantName})" تتجاوز المتوفر (${available}) في ${saleWhName || branchObj.name}.`
+            );
+            return null;
+          }
+        }
+      }
+
+      const repId = params.salesRepId || cust.salesRepId || undefined;
+      const repName =
+        (repId ? salesReps.find((r) => r.id === repId)?.name : undefined) ||
+        cust.salesRepName ||
+        undefined;
+
+      const nowIso = now.toISOString();
+      const createdAt =
+        effectiveInvoiceDate === todayLocal ? nowIso : `${effectiveInvoiceDate}T12:00:00.000Z`;
+      const branchPrefix = branchObj.code.split('-')[0] || 'MAIN';
+      const existingBranchNums = invoices
+        .filter((i) => i.branchId === branchObj.id)
+        .flatMap((i) => [i.invoiceNumber, i.offlineInvoiceNumber || ''])
+        .filter(Boolean);
+      const invoiceNumber = getNextSequentialInvoiceNumber(branchPrefix, existingBranchNums, false);
+
+      const creditMethod = paymentMethods.find((m) => m.type === 'credit');
+      const nonCreditMethods = paymentMethods.filter((m) => m.active && m.type !== 'credit');
+      const dpPm =
+        (params.downPaymentMethodId
+          ? nonCreditMethods.find((m) => m.id === params.downPaymentMethodId)
+          : undefined) || nonCreditMethods[0];
+      const financedRemaining = schedule.financedAmount;
+
+      const payments: InvoicePayment[] = [
+        ...(downPayment > 0 && dpPm
+          ? [
+              {
+                paymentMethodId: dpPm.id,
+                methodName: `${dpPm.name} (مقدم تقسيط)`,
+                amount: downPayment,
+              },
+            ]
+          : []),
+        ...(financedRemaining > 0
+          ? [
+              {
+                paymentMethodId: creditMethod?.id || 'pm_credit',
+                methodName: `${creditMethod?.name || 'آجل'} (تقسيط)`,
+                amount: financedRemaining,
+              },
+            ]
+          : []),
+      ];
+
+      const invoiceId = uuidv4();
+      const seqNum = installmentPlans.filter((p) => p.tenantId === currentTenant.id).length + 1;
+      const planNumber = `INS-${String(seqNum).padStart(4, '0')}`;
+      const planId = `inst_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+      const invoice: Invoice = {
+        id: invoiceId,
+        uuid: invoiceId,
+        tenantId: currentTenant.id,
+        branchId: branchObj.id,
+        warehouseId: saleWhId,
+        warehouseName: saleWhName,
+        shiftId: '',
+        userId: currentUser.id,
+        userName: currentUser.name,
+        customerId: cust.id,
+        customerName: cust.name,
+        salesRepId: repId,
+        salesRepName: repName,
+        invoiceNumber,
+        invoiceDate: effectiveInvoiceDate,
+        type: 'sale',
+        invoiceCategory: 'cash',
+        isInstallment: true,
+        installmentPlanId: planId,
+        printFormat: 'a4',
+        collectionStatus:
+          downPayment >= netTotal - 0.001
+            ? 'collected'
+            : downPayment > 0
+            ? 'partial'
+            : 'pending',
+        collectedAmount: downPayment,
+        collectedAt: downPayment > 0 ? createdAt : undefined,
+        dueDate: schedule.installments[schedule.installments.length - 1]?.dueDate,
+        invoiceNotes: params.notes?.trim() || undefined,
+        status: 'completed',
+        subtotal: roundMoney(params.subtotal, decimals),
+        discount: roundMoney(params.discount, decimals),
+        tax: roundMoney(params.tax, decimals),
+        netTotal,
+        items: params.items,
+        payments,
+        createdAt,
+        createdOffline: !isOnline,
+        deviceId: getOrCreateDeviceId(),
+        syncStatus: isOnline ? 'synced' : 'pending',
+      };
+
+      const repObj = repId ? salesReps.find((r) => r.id === repId) : undefined;
+      const productFixedCommissionTotal = computeItemsFixedCommission(params.items, products, decimals);
+      const collectionCommissionRateSnapshot = Math.max(
+        0,
+        Number(repObj?.installmentCollectionCommissionRate) || 0
+      );
+
+      const plan: InstallmentPlan = {
+        id: planId,
+        planNumber,
+        tenantId: currentTenant.id,
+        branchId: branchObj.id,
+        invoiceId,
+        invoiceNumber,
+        customerId: cust.id,
+        customerName: cust.name,
+        customerPhone: cust.phone,
+        customerAccountNumber: cust.accountNumber,
+        salesRepId: repId,
+        salesRepName: repName,
+        salesRepPhone: repObj?.phone,
+        productFixedCommissionTotal,
+        collectionCommissionRateSnapshot,
+        totalAmount: netTotal,
+        downPayment,
+        downPaymentMethodId: dpPm?.id || params.downPaymentMethodId,
+        downPaymentMethodName: dpPm?.name || params.downPaymentMethodName,
+        financedAmount: schedule.financedAmount,
+        installmentCount: schedule.installments.length,
+        baseInstallmentAmount: schedule.baseInstallmentAmount,
+        lastInstallmentAmount: schedule.lastInstallmentAmount,
+        firstDueDate: params.firstDueDate,
+        installments: schedule.installments,
+        totalPaidInstallments: 0,
+        remainingBalance: schedule.financedAmount,
+        status: 'active',
+        notes: params.notes?.trim() || undefined,
+        createdByUserId: currentUser.id,
+        createdByUserName: currentUser.name,
+        createdAt,
+        updatedAt: nowIso,
+      };
+
+      // Deduct stock from chosen warehouse
+      const nextProducts = products.map((prod) => {
+        const matchingItems = params.items.filter((it) => it.productId === prod.id);
+        if (!matchingItems.length) return prod;
+        return {
+          ...prod,
+          variants: prod.variants.map((v) => {
+            const qtyTotal = matchingItems
+              .filter((it) => it.variantId === v.id)
+              .reduce((sum, it) => sum + it.qty, 0);
+            if (!qtyTotal) return v;
+            return applyWarehouseStockChange(
+              v,
+              warehouses,
+              branchObj.id,
+              saleWhId,
+              -qtyTotal,
+              { allowNegative }
+            ).variant;
+          }),
+        };
+      });
+
+      // Update customer stats
+      const earnedPts = Math.round(netTotal * 10);
+      const nextCustomers = customers.map((c) => {
+        if (c.id !== cust.id) return c;
+        const updatedCustomer: Customer = {
+          ...c,
+          totalSpent: roundMoney(c.totalSpent + netTotal, decimals),
+          loyaltyPoints: c.loyaltyPoints + earnedPts,
+        };
+        offlineDb.customers.put(updatedCustomer).catch(() => {});
+        return updatedCustomer;
+      });
+
+      const nextInvoices = [invoice, ...invoices];
+      const nextPlans = [plan, ...installmentPlans];
+
+      setProducts(nextProducts);
+      offlineDb.products.bulkPut(nextProducts).catch(() => {});
+      setCustomers(nextCustomers);
+      setInvoices(nextInvoices);
+      offlineDb.invoices.put(invoice).catch(() => {});
+      persistInstallmentPlans(nextPlans);
+
+      persistSnapshotToServer({
+        invoices: nextInvoices,
+        products: nextProducts,
+        customers: nextCustomers,
+      });
+
+      notifyToast(
+        'success',
+        `تم إصدار فاتورة التقسيط ${invoiceNumber} وخطة الأقساط ${planNumber} (${plan.installmentCount} قسط) وترحيلها محاسبياً.`
+      );
+      return { invoice, plan };
+    },
+    [
+      branches,
+      can,
+      currentBranch,
+      currentTenant.id,
+      currentTenant.settings.accountingPeriodLockDate,
+      currentTenant.settings.allowNegativeStock,
+      currentTenant.settings.decimals,
+      currentTenant.settings.installmentsEnabled,
+      currentUser.id,
+      currentUser.name,
+      customers,
+      installmentPlans,
+      invoices,
+      isOnline,
+      isSuperAdmin,
+      notifyToast,
+      paymentMethods,
+      persistInstallmentPlans,
+      persistSnapshotToServer,
+      products,
+      salesReps,
+      warehouses,
+    ]
+  );
+
+  const collectInstallmentPayment = useCallback(
+    (
+      planId: string,
+      installmentNumber: number,
+      params: {
+        channel: 'cash' | 'bank';
+        amount: number;
+        salesRepId?: string;
+        notes?: string;
+        paidAt?: string;
+      }
+    ): { plan: InstallmentPlan; voucher: AccountingVoucher; isPartial: boolean; remaining: number } | null => {
+      if (!can('installments.manage') && !can('installments.collect') && !can('accounting.receipt')) {
+        notifyToast('error', 'ليس لديك صلاحية تحصيل الأقساط وإصدار سندات القبض.');
+        return null;
+      }
+      const plan = installmentPlans.find((p) => p.id === planId);
+      if (!plan) {
+        notifyToast('error', 'خطة التقسيط غير موجودة.');
+        return null;
+      }
+      if (!isSuperAdmin && plan.branchId !== currentBranch.id) {
+        notifyToast('error', 'غير مصرح لك بتحصيل قسط تابع لفرع آخر.');
+        return null;
+      }
+      const paidAt = params.paidAt || new Date().toISOString();
+      if (isDateInLockedPeriod(paidAt, currentTenant.settings.accountingPeriodLockDate)) {
+        notifyToast(
+          'error',
+          `الفترة المحاسبية مغلقة حتى تاريخ ${currentTenant.settings.accountingPeriodLockDate}.`
+        );
+        return null;
+      }
+
+      const targetItem = plan.installments.find((it) => it.number === installmentNumber);
+      if (!targetItem) {
+        notifyToast('error', `القسط رقم ${installmentNumber} غير موجود في الخطة.`);
+        return null;
+      }
+
+      const decimals = currentTenant.settings.decimals;
+      const repId = params.salesRepId || plan.salesRepId || undefined;
+      const repName =
+        (repId ? salesReps.find((r) => r.id === repId)?.name : undefined) ||
+        plan.salesRepName ||
+        undefined;
+
+      // Reuse the same voucher number when completing or adding to a partially paid installment
+      const existingVoucherNo = getInstallmentVoucherNumber(targetItem);
+      const reusedVoucher = Boolean(existingVoucherNo);
+      const voucherNumber =
+        existingVoucherNo ||
+        getNextSequentialVoucherNumber(
+          'receipt',
+          accountingVouchers
+            .filter((v) => v.tenantId === currentTenant.id)
+            .map((v) => v.voucherNumber)
+        );
+      const voucherId = `acc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+
+      const applyRes = applyInstallmentPayment(plan, installmentNumber, params.amount, {
+        channel: params.channel,
+        voucherId,
+        voucherNumber,
+        salesRepId: repId,
+        salesRepName: repName,
+        notes: params.notes,
+        collectedByUserId: currentUser.id,
+        collectedByUserName: currentUser.name,
+        paidAt,
+        decimals,
+      });
+
+      if (!applyRes.ok || !applyRes.plan || !applyRes.paymentRecord || !applyRes.updatedItem) {
+        notifyToast('error', applyRes.error || 'تعذر تحصيل القسط.');
+        return null;
+      }
+
+      const itemRemaining = Math.max(
+        0,
+        roundMoney(applyRes.updatedItem.amount - applyRes.updatedItem.paidAmount, decimals)
+      );
+      const isPartial = itemRemaining > 0.0009;
+      const partialNoteSuffix = isPartial
+        ? ` (دفعة جزئية — مدفوع ${formatMoney(applyRes.updatedItem.paidAmount)} من ${formatMoney(applyRes.updatedItem.amount)}، متبقي ${formatMoney(itemRemaining)} بنفس السند)`
+        : reusedVoucher
+        ? ` (استكمال سداد بنفس السند ${voucherNumber})`
+        : '';
+
+      const voucher: AccountingVoucher = {
+        id: voucherId,
+        tenantId: currentTenant.id,
+        branchId: plan.branchId,
+        voucherNumber,
+        type: 'receipt',
+        channel: params.channel,
+        fromAccountId: 'coa_110301',
+        toAccountId: params.channel === 'bank' ? 'coa_110201' : 'coa_110101',
+        fromAccount: '120301 · حسابات العملاء (مبيعات آجلة)',
+        toAccount:
+          params.channel === 'bank'
+            ? '120201 · الحساب البنكي ومبيعات الشبكة (كي نت/بطاقات)'
+            : '120101 · الصندوق النقدي الرئيسي (خزينة الورديات)',
+        category: 'تحصيل قسط فاتورة',
+        partyType: 'customer',
+        partyId: plan.customerId,
+        partyName: plan.customerName,
+        salesRepId: repId,
+        salesRepName: repName,
+        amount: applyRes.paymentRecord.amount,
+        referenceNo: `${plan.invoiceNumber} · قسط ${installmentNumber}/${plan.installmentCount}`,
+        linkedInvoiceId: plan.invoiceId,
+        notes:
+          (params.notes?.trim()
+            ? `${params.notes.trim()}${partialNoteSuffix}`
+            : `تحصيل قسط ${installmentNumber} من ${plan.installmentCount} - خطة ${plan.planNumber} - فاتورة ${plan.invoiceNumber}${partialNoteSuffix}`),
+        userId: currentUser.id,
+        userName: currentUser.name,
+        createdAt: paidAt,
+      };
+
+      const nextPlans = installmentPlans.map((p) => (p.id === plan.id ? applyRes.plan! : p));
+      persistInstallmentPlans(nextPlans);
+
+      const nextVouchers = [voucher, ...accountingVouchers];
+      setAccountingVouchers(nextVouchers);
+
+      const nextInvoices = invoices.map((inv) => {
+        if (inv.id !== plan.invoiceId) return inv;
+        const newCollected = Math.min(
+          inv.netTotal,
+          roundMoney(plan.downPayment + applyRes.plan!.totalPaidInstallments, decimals)
+        );
+        const newStatus: Invoice['collectionStatus'] =
+          newCollected >= inv.netTotal - 0.001 ? 'collected' : 'partial';
+        const updatedInv: Invoice = {
+          ...inv,
+          collectedAmount: newCollected,
+          collectionStatus: newStatus,
+          collectedAt: paidAt,
+          collectionVoucherId: voucher.id,
+        };
+        offlineDb.invoices.put(updatedInv).catch(() => {});
+        return updatedInv;
+      });
+      setInvoices(nextInvoices);
+
+      persistSnapshotToServer({
+        invoices: nextInvoices,
+        accountingVouchers: nextVouchers,
+      });
+
+      notifyToast(
+        'success',
+        isPartial
+          ? `تم سداد جزء (${formatMoney(applyRes.paymentRecord.amount)}) من قسط ${installmentNumber}/${plan.installmentCount} بنفس السند ${voucherNumber} · المتبقي ${formatMoney(itemRemaining)}.`
+          : reusedVoucher
+          ? `تم استكمال سداد قسط ${installmentNumber}/${plan.installmentCount} بمبلغ ${formatMoney(applyRes.paymentRecord.amount)} وإغلاق السند ${voucherNumber}.`
+          : `تم تحصيل قسط ${installmentNumber} من ${plan.installmentCount} بمبلغ ${formatMoney(
+              applyRes.paymentRecord.amount
+            )} وإصدار سند قبض ${voucherNumber}.`
+      );
+      return { plan: applyRes.plan, voucher, isPartial, remaining: itemRemaining };
+    },
+    [
+      accountingVouchers,
+      can,
+      currentBranch.id,
+      currentTenant.id,
+      currentTenant.settings.accountingPeriodLockDate,
+      currentTenant.settings.decimals,
+      currentUser.id,
+      currentUser.name,
+      formatMoney,
+      installmentPlans,
+      invoices,
+      isSuperAdmin,
+      notifyToast,
+      persistInstallmentPlans,
+      persistSnapshotToServer,
+      salesReps,
+    ]
+  );
+
+  const collectBulkInstallmentPayments = useCallback(
+    (
+      entries: Array<{
+        planId: string;
+        installmentNumber: number;
+        amount: number;
+        salesRepId?: string;
+        notes?: string;
+      }>,
+      sharedParams: {
+        channel: 'cash' | 'bank';
+        salesRepId?: string;
+        notes?: string;
+        paidAt?: string;
+      }
+    ) => {
+      if (
+        !can('installments.manage') &&
+        !can('installments.bulk_collect') &&
+        !can('installments.collect') &&
+        !can('accounting.receipt')
+      ) {
+        notifyToast('error', 'ليس لديك صلاحية التحصيل المجمع للأقساط وإصدار سندات القبض.');
+        return null;
+      }
+      if (!entries || entries.length === 0) {
+        notifyToast('warning', 'يرجى تحديد قسط واحد على الأقل للتحصيل المجمع.');
+        return null;
+      }
+      const paidAt = sharedParams.paidAt || new Date().toISOString();
+      if (isDateInLockedPeriod(paidAt, currentTenant.settings.accountingPeriodLockDate)) {
+        notifyToast(
+          'error',
+          `الفترة المحاسبية مغلقة حتى تاريخ ${currentTenant.settings.accountingPeriodLockDate}.`
+        );
+        return null;
+      }
+
+      const decimals = currentTenant.settings.decimals;
+      let workingPlans = [...installmentPlans];
+      const newVouchers: AccountingVoucher[] = [];
+      const existingVoucherNums = accountingVouchers
+        .filter((v) => v.tenantId === currentTenant.id)
+        .map((v) => v.voucherNumber);
+      const updatedInvoiceMap = new Map<string, { plan: InstallmentPlan; lastVoucherId: string }>();
+      const results: Array<{
+        plan: InstallmentPlan;
+        installmentNumber: number;
+        voucher: AccountingVoucher;
+        amount: number;
+        isPartial: boolean;
+        remaining: number;
+        reusedVoucher: boolean;
+      }> = [];
+      const skipped: string[] = [];
+
+      entries.forEach((entry, idx) => {
+        const planIdx = workingPlans.findIndex((p) => p.id === entry.planId);
+        if (planIdx === -1) {
+          skipped.push(`خطة غير موجودة (${entry.planId})`);
+          return;
+        }
+        const plan = workingPlans[planIdx];
+        if (!isSuperAdmin && plan.branchId !== currentBranch.id) {
+          skipped.push(`${plan.planNumber} #${entry.installmentNumber} (فرع آخر)`);
+          return;
+        }
+        const targetItem = plan.installments.find((it) => it.number === entry.installmentNumber);
+        if (!targetItem) {
+          skipped.push(`${plan.planNumber} #${entry.installmentNumber} (غير موجود)`);
+          return;
+        }
+
+        const repId = entry.salesRepId || sharedParams.salesRepId || plan.salesRepId || undefined;
+        const repName =
+          (repId ? salesReps.find((r) => r.id === repId)?.name : undefined) ||
+          plan.salesRepName ||
+          undefined;
+
+        const existingVoucherNo = getInstallmentVoucherNumber(targetItem);
+        const reusedVoucher = Boolean(existingVoucherNo);
+        const voucherNumber =
+          existingVoucherNo || getNextSequentialVoucherNumber('receipt', existingVoucherNums);
+        if (!existingVoucherNo) {
+          existingVoucherNums.push(voucherNumber);
+        }
+        const voucherId = `acc_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+
+        const applyRes = applyInstallmentPayment(plan, entry.installmentNumber, entry.amount, {
+          channel: sharedParams.channel,
+          voucherId,
+          voucherNumber,
+          salesRepId: repId,
+          salesRepName: repName,
+          notes: entry.notes || sharedParams.notes,
+          collectedByUserId: currentUser.id,
+          collectedByUserName: currentUser.name,
+          paidAt,
+          decimals,
+        });
+
+        if (!applyRes.ok || !applyRes.plan || !applyRes.paymentRecord || !applyRes.updatedItem) {
+          skipped.push(`${plan.planNumber} #${entry.installmentNumber} (${applyRes.error || 'تعذر التحصيل'})`);
+          return;
+        }
+
+        workingPlans[planIdx] = applyRes.plan;
+
+        const itemRemaining = Math.max(
+          0,
+          roundMoney(applyRes.updatedItem.amount - applyRes.updatedItem.paidAmount, decimals)
+        );
+        const isPartial = itemRemaining > 0.0009;
+        const partialNoteSuffix = isPartial
+          ? ` (دفعة جزئية — مدفوع ${formatMoney(applyRes.updatedItem.paidAmount)} من ${formatMoney(applyRes.updatedItem.amount)}، متبقي ${formatMoney(itemRemaining)} بنفس السند)`
+          : reusedVoucher
+          ? ` (استكمال سداد بنفس السند ${voucherNumber})`
+          : '';
+        const customNote = (entry.notes || sharedParams.notes || '').trim();
+
+        const voucher: AccountingVoucher = {
+          id: voucherId,
+          tenantId: currentTenant.id,
+          branchId: plan.branchId,
+          voucherNumber,
+          type: 'receipt',
+          channel: sharedParams.channel,
+          fromAccountId: 'coa_110301',
+          toAccountId: sharedParams.channel === 'bank' ? 'coa_110201' : 'coa_110101',
+          fromAccount: '120301 · حسابات العملاء (مبيعات آجلة)',
+          toAccount:
+            sharedParams.channel === 'bank'
+              ? '120201 · الحساب البنكي ومبيعات الشبكة (كي نت/بطاقات)'
+              : '120101 · الصندوق النقدي الرئيسي (خزينة الورديات)',
+          category: 'تحصيل قسط فاتورة',
+          partyType: 'customer',
+          partyId: plan.customerId,
+          partyName: plan.customerName,
+          salesRepId: repId,
+          salesRepName: repName,
+          amount: applyRes.paymentRecord.amount,
+          referenceNo: `${plan.invoiceNumber} · قسط ${entry.installmentNumber}/${plan.installmentCount}`,
+          linkedInvoiceId: plan.invoiceId,
+          notes: customNote
+            ? `${customNote}${partialNoteSuffix}`
+            : `تحصيل مجمع — قسط ${entry.installmentNumber} من ${plan.installmentCount} - خطة ${plan.planNumber} - فاتورة ${plan.invoiceNumber}${partialNoteSuffix}`,
+          userId: currentUser.id,
+          userName: currentUser.name,
+          createdAt: paidAt,
+        };
+
+        newVouchers.push(voucher);
+        updatedInvoiceMap.set(plan.invoiceId, { plan: applyRes.plan, lastVoucherId: voucher.id });
+        results.push({
+          plan: applyRes.plan,
+          installmentNumber: entry.installmentNumber,
+          voucher,
+          amount: applyRes.paymentRecord.amount,
+          isPartial,
+          remaining: itemRemaining,
+          reusedVoucher,
+        });
+      });
+
+      if (results.length === 0) {
+        notifyToast('error', skipped[0] || 'لم يتم تحصيل أي قسط.');
+        return null;
+      }
+
+      persistInstallmentPlans(workingPlans);
+      const nextVouchers = [...newVouchers.reverse(), ...accountingVouchers];
+      setAccountingVouchers(nextVouchers);
+
+      const nextInvoices = invoices.map((inv) => {
+        const hit = updatedInvoiceMap.get(inv.id);
+        if (!hit) return inv;
+        const newCollected = Math.min(
+          inv.netTotal,
+          roundMoney(hit.plan.downPayment + hit.plan.totalPaidInstallments, decimals)
+        );
+        const newStatus: Invoice['collectionStatus'] =
+          newCollected >= inv.netTotal - 0.001 ? 'collected' : 'partial';
+        const updatedInv: Invoice = {
+          ...inv,
+          collectedAmount: newCollected,
+          collectionStatus: newStatus,
+          collectedAt: paidAt,
+          collectionVoucherId: hit.lastVoucherId,
+        };
+        offlineDb.invoices.put(updatedInv).catch(() => {});
+        return updatedInv;
+      });
+      setInvoices(nextInvoices);
+
+      persistSnapshotToServer({
+        invoices: nextInvoices,
+        accountingVouchers: nextVouchers,
+      });
+
+      const totalPaid = roundMoney(
+        results.reduce((s, r) => s + r.amount, 0),
+        decimals
+      );
+      notifyToast(
+        'success',
+        `تم التحصيل المجمع لـ ${results.length} قسط بإجمالي ${formatMoney(totalPaid)} وإصدار إيصال مستقل لكل قسط.${
+          skipped.length > 0 ? ` (تم تخطي ${skipped.length})` : ''
+        }`
+      );
+      return { results, skipped };
+    },
+    [
+      accountingVouchers,
+      can,
+      currentBranch.id,
+      currentTenant.id,
+      currentTenant.settings.accountingPeriodLockDate,
+      currentTenant.settings.decimals,
+      currentUser.id,
+      currentUser.name,
+      formatMoney,
+      installmentPlans,
+      invoices,
+      isSuperAdmin,
+      notifyToast,
+      persistInstallmentPlans,
+      persistSnapshotToServer,
+      salesReps,
+    ]
+  );
+
+  const updateInstallmentSchedule = useCallback(
+    (
+      planId: string,
+      params: {
+        installments: InstallmentItem[];
+        salesRepId?: string;
+        notes?: string;
+      }
+    ): InstallmentPlan | null => {
+      if (
+        (currentUser.role === 'sales_rep' && !can('installments.edit')) ||
+        (!can('installments.manage') && !can('installments.edit') && !can('invoice.edit'))
+      ) {
+        notifyToast('error', 'ليس لديك صلاحية تعديل جدول الأقساط.');
+        return null;
+      }
+      const plan = installmentPlans.find((p) => p.id === planId);
+      if (!plan) {
+        notifyToast('error', 'خطة التقسيط غير موجودة.');
+        return null;
+      }
+      if (!isSuperAdmin && plan.branchId !== currentBranch.id) {
+        notifyToast('error', 'لا يمكنك تعديل خطة تقسيط تابعة لفرع آخر.');
+        return null;
+      }
+      if (plan.status === 'cancelled') {
+        notifyToast('error', 'خطة التقسيط ملغاة ولا يمكن تعديلها.');
+        return null;
+      }
+
+      const nextRepId = params.salesRepId !== undefined ? (params.salesRepId || undefined) : plan.salesRepId;
+      const repObj = nextRepId ? salesReps.find((r) => r.id === nextRepId) : undefined;
+      const nextRepName = nextRepId ? (repObj?.name || plan.salesRepName) : undefined;
+      const nextRepPhone = nextRepId ? (repObj?.phone || undefined) : undefined;
+
+      const res = applyManualScheduleEdit(plan, params.installments, {
+        salesRepId: nextRepId,
+        salesRepName: nextRepName,
+        salesRepPhone: nextRepPhone,
+        notes: params.notes !== undefined ? (params.notes.trim() || undefined) : plan.notes,
+        decimals: currentTenant.settings.decimals,
+      });
+
+      if (!res.ok || !res.plan) {
+        notifyToast('error', res.error || 'تعذر حفظ تعديلات جدول الأقساط.');
+        return null;
+      }
+
+      const updatedPlan = res.plan;
+      const nextPlans = installmentPlans.map((p) => (p.id === planId ? updatedPlan : p));
+      persistInstallmentPlans(nextPlans);
+
+      const newDueDate = updatedPlan.installments[updatedPlan.installments.length - 1]?.dueDate;
+      const linkedInv = invoices.find((i) => i.id === plan.invoiceId);
+      if (linkedInv) {
+        const updatedInvoice: Invoice = {
+          ...linkedInv,
+          salesRepId: nextRepId,
+          salesRepName: nextRepName,
+          dueDate: newDueDate,
+          invoiceNotes: params.notes !== undefined ? (params.notes.trim() || undefined) : linkedInv.invoiceNotes,
+        };
+        const nextInvoices = invoices.map((i) => (i.id === linkedInv.id ? updatedInvoice : i));
+        setInvoices(nextInvoices);
+        offlineDb.invoices.put(updatedInvoice).catch(() => {});
+        persistSnapshotToServer({ invoices: nextInvoices });
+      }
+
+      notifyToast(
+        'success',
+        `تم تحديث جدول الأقساط (${updatedPlan.installmentCount} قسط) بنجاح مع حماية جميع الأقساط المدفوعة.`
+      );
+      return updatedPlan;
+    },
+    [
+      can,
+      currentBranch.id,
+      currentTenant.settings.decimals,
+      currentUser.role,
+      installmentPlans,
+      invoices,
+      isSuperAdmin,
+      notifyToast,
+      persistInstallmentPlans,
+      persistSnapshotToServer,
+      salesReps,
+    ]
+  );
+
+  const updateInstallmentInvoice = useCallback(
+    (
+      planId: string,
+      params: {
+        invoiceDate?: string;
+        warehouseId?: string;
+        customerId?: string;
+        salesRepId?: string;
+        items?: InvoiceItem[];
+        subtotal?: number;
+        discount?: number;
+        tax?: number;
+        netTotal?: number;
+        downPayment?: number;
+        downPaymentMethodId?: string;
+        notes?: string;
+        installments: InstallmentItem[];
+      }
+    ): { invoice: Invoice; plan: InstallmentPlan } | null => {
+      if (
+        (currentUser.role === 'sales_rep' && !can('installments.edit')) ||
+        (!can('installments.manage') && !can('installments.edit') && !can('invoice.edit'))
+      ) {
+        notifyToast('error', 'ليس لديك صلاحية تعديل فاتورة التقسيط.');
+        return null;
+      }
+      const plan = installmentPlans.find((p) => p.id === planId);
+      if (!plan) {
+        notifyToast('error', 'خطة التقسيط غير موجودة.');
+        return null;
+      }
+      if (!isSuperAdmin && plan.branchId !== currentBranch.id) {
+        notifyToast('error', 'لا يمكنك تعديل فاتورة تقسيط تابعة لفرع آخر.');
+        return null;
+      }
+      if (plan.status === 'cancelled') {
+        notifyToast('error', 'خطة التقسيط ملغاة ولا يمكن تعديلها.');
+        return null;
+      }
+      const inv = invoices.find((i) => i.id === plan.invoiceId);
+      if (!inv) {
+        notifyToast('error', 'الفاتورة المرتبطة غير موجودة.');
+        return null;
+      }
+
+      const decimals = currentTenant.settings.decimals;
+      const isStandalone = !inv.shiftId;
+      const lockDate = currentTenant.settings.accountingPeriodLockDate;
+
+      const oldDate = (inv.invoiceDate || inv.createdAt || '').slice(0, 10);
+      const nextDate = params.invoiceDate && /^\d{4}-\d{2}-\d{2}$/.test(params.invoiceDate)
+        ? params.invoiceDate
+        : oldDate;
+
+      const nextItems = params.items && params.items.length > 0 ? params.items : inv.items;
+      const nextSubtotal = roundMoney(params.subtotal ?? inv.subtotal, decimals);
+      const nextDiscount = roundMoney(params.discount ?? inv.discount, decimals);
+      const nextTax = roundMoney(params.tax ?? inv.tax, decimals);
+      const nextNetTotal = roundMoney(params.netTotal ?? inv.netTotal, decimals);
+      const nextDownPayment = roundMoney(Math.max(0, params.downPayment ?? plan.downPayment), decimals);
+
+      const totalsChanged =
+        Math.abs(nextNetTotal - inv.netTotal) > 0.001 ||
+        Math.abs(nextDownPayment - plan.downPayment) > 0.001 ||
+        nextDate !== oldDate ||
+        Boolean(params.items);
+
+      if (!isStandalone && totalsChanged) {
+        notifyToast(
+          'error',
+          'لا يمكن تعديل أصناف أو إجمالي فاتورة صادرة من نقطة البيع (مرتبطة بوردية). يمكنك تعديل جدول الأقساط المتبقية والمندوب فقط.'
+        );
+        return null;
+      }
+
+      if (isStandalone && totalsChanged) {
+        if (isDateInLockedPeriod(oldDate, lockDate) || isDateInLockedPeriod(nextDate, lockDate)) {
+          notifyToast('error', `لا يمكن تعديل فاتورة تقع ضمن فترة محاسبية مقفلة (حتى ${lockDate}).`);
+          return null;
+        }
+        if (nextDiscount > inv.discount + 0.001 && !can('pos.discount')) {
+          notifyToast('error', 'ليس لديك صلاحية زيادة الخصم على الفاتورة.');
+          return null;
+        }
+        if (!nextItems || nextItems.length === 0) {
+          notifyToast('error', 'يجب أن تحتوي الفاتورة على صنف واحد على الأقل.');
+          return null;
+        }
+        if (nextItems.some((it) => !Number.isFinite(it.qty) || it.qty <= 0 || !Number.isFinite(it.unitPrice) || it.unitPrice < 0)) {
+          notifyToast('error', 'تحقق من صحة الكميات والأسعار لجميع الأصناف.');
+          return null;
+        }
+      }
+
+      const nextFinanced = roundMoney(nextNetTotal - nextDownPayment, decimals);
+      if (nextNetTotal <= 0) {
+        notifyToast('error', 'صافي الفاتورة يجب أن يكون أكبر من صفر.');
+        return null;
+      }
+      if (nextDownPayment >= nextNetTotal - 0.0001 && plan.totalPaidInstallments > 0.0009) {
+        notifyToast('error', 'قيمة المقدم لا يمكن أن تتجاوز المتبقي بعد الأقساط المدفوعة بالفعل.');
+        return null;
+      }
+      if (nextFinanced < plan.totalPaidInstallments - 0.001) {
+        notifyToast(
+          'error',
+          `المبلغ المقسّط (${nextFinanced}) أقل من الأقساط المدفوعة بالفعل (${plan.totalPaidInstallments}).`
+        );
+        return null;
+      }
+
+      // Customer validation
+      const nextCustId =
+        params.customerId && params.customerId !== plan.customerId
+          ? (plan.totalPaidInstallments > 0.001 ? plan.customerId : params.customerId)
+          : plan.customerId;
+      if (params.customerId && params.customerId !== plan.customerId && plan.totalPaidInstallments > 0.001) {
+        notifyToast('error', 'لا يمكن تغيير العميل بعد تحصيل دفعات من الأقساط.');
+        return null;
+      }
+      const nextCust = customers.find((c) => c.id === nextCustId);
+      if (!nextCust) {
+        notifyToast('error', 'العميل المختار غير موجود.');
+        return null;
+      }
+
+      const nextRepId = params.salesRepId !== undefined ? (params.salesRepId || undefined) : plan.salesRepId;
+      const repObj = nextRepId ? salesReps.find((r) => r.id === nextRepId) : undefined;
+      const nextRepName = nextRepId ? (repObj?.name || plan.salesRepName) : undefined;
+      const nextRepPhone = nextRepId ? (repObj?.phone || undefined) : undefined;
+
+      // Validate & apply schedule edit against new financed amount
+      const schedRes = applyManualScheduleEdit(plan, params.installments, {
+        targetTotalAmount: nextNetTotal,
+        targetDownPayment: nextDownPayment,
+        targetFinancedAmount: nextFinanced,
+        salesRepId: nextRepId,
+        salesRepName: nextRepName,
+        salesRepPhone: nextRepPhone,
+        notes: params.notes !== undefined ? (params.notes.trim() || undefined) : plan.notes,
+        decimals,
+      });
+      if (!schedRes.ok || !schedRes.plan) {
+        notifyToast('error', schedRes.error || 'بيانات جدول الأقساط غير مطابقة لصافي الفاتورة.');
+        return null;
+      }
+
+      const oldWhId = inv.warehouseId;
+      const newWhObj =
+        (params.warehouseId ? warehouses.find((w) => w.id === params.warehouseId) : undefined) ||
+        (oldWhId ? warehouses.find((w) => w.id === oldWhId) : undefined) ||
+        resolveDefaultWarehouseForBranch(warehouses, inv.branchId, 'pos') ||
+        resolveDefaultWarehouseForBranch(warehouses, inv.branchId);
+      const newWhId = newWhObj?.id;
+      const newWhName = newWhObj?.name;
+
+      // Stock reconciliation for standalone invoices
+      let nextProducts = products;
+      if (isStandalone && (params.items || newWhId !== oldWhId)) {
+        const allowNegative = Boolean(currentTenant.settings.allowNegativeStock);
+        // Step 1: restore old items into old warehouse
+        const restored = products.map((prod) => {
+          const oldMatches = inv.items.filter((it) => it.productId === prod.id);
+          if (!oldMatches.length) return prod;
+          return {
+            ...prod,
+            variants: prod.variants.map((v) => {
+              const qtyAdd = oldMatches
+                .filter((it) => it.variantId === v.id)
+                .reduce((s, it) => s + it.qty, 0);
+              if (!qtyAdd) return v;
+              return applyWarehouseStockChange(v, warehouses, inv.branchId, oldWhId, qtyAdd, {
+                allowNegative: true,
+              }).variant;
+            }),
+          };
+        });
+
+        // Step 2: check availability in new warehouse before deducting
+        if (!allowNegative) {
+          for (const item of nextItems) {
+            const prod = restored.find((p) => p.id === item.productId);
+            const v = prod?.variants.find((vr) => vr.id === item.variantId);
+            const avail = v ? getVariantWarehouseStock(v, newWhId, inv.branchId, warehouses) : 0;
+            const reqQty = nextItems
+              .filter((it) => it.productId === item.productId && it.variantId === item.variantId)
+              .reduce((s, it) => s + it.qty, 0);
+            if (reqQty > avail + 0.0001) {
+              notifyToast(
+                'error',
+                `الكمية المطلوبة من "${item.productName} (${item.variantName})" تتجاوز المتوفر (${avail}) في ${newWhName || 'المستودع'}.`
+              );
+              return null;
+            }
+          }
+        }
+
+        // Step 3: deduct new items from new warehouse
+        nextProducts = restored.map((prod) => {
+          const newMatches = nextItems.filter((it) => it.productId === prod.id);
+          if (!newMatches.length) return prod;
+          return {
+            ...prod,
+            variants: prod.variants.map((v) => {
+              const qtySub = newMatches
+                .filter((it) => it.variantId === v.id)
+                .reduce((s, it) => s + it.qty, 0);
+              if (!qtySub) return v;
+              return applyWarehouseStockChange(v, warehouses, inv.branchId, newWhId, -qtySub, {
+                allowNegative,
+              }).variant;
+            }),
+          };
+        });
+      }
+
+      // Build updated payments array for standalone invoices
+      const creditMethod = paymentMethods.find((m) => m.type === 'credit');
+      const nonCreditMethods = paymentMethods.filter((m) => m.active && m.type !== 'credit');
+      const dpPm =
+        (params.downPaymentMethodId
+          ? nonCreditMethods.find((m) => m.id === params.downPaymentMethodId)
+          : undefined) ||
+        (plan.downPaymentMethodId
+          ? nonCreditMethods.find((m) => m.id === plan.downPaymentMethodId)
+          : undefined) ||
+        nonCreditMethods[0];
+
+      const nextPayments: InvoicePayment[] = isStandalone
+        ? [
+            ...(nextDownPayment > 0 && dpPm
+              ? [{ paymentMethodId: dpPm.id, methodName: `${dpPm.name} (مقدم تقسيط)`, amount: nextDownPayment }]
+              : []),
+            ...(nextFinanced > 0
+              ? [{ paymentMethodId: creditMethod?.id || 'pm_credit', methodName: `${creditMethod?.name || 'آجل'} (تقسيط)`, amount: nextFinanced }]
+              : []),
+          ]
+        : inv.payments;
+
+      const updatedPlan: InstallmentPlan = {
+        ...schedRes.plan,
+        customerId: nextCust.id,
+        customerName: nextCust.name,
+        customerPhone: nextCust.phone,
+        customerAccountNumber: nextCust.accountNumber,
+        productFixedCommissionTotal: computeItemsFixedCommission(
+          isStandalone ? nextItems : inv.items,
+          nextProducts,
+          decimals
+        ),
+        collectionCommissionRateSnapshot: repObj
+          ? Math.max(0, Number(repObj.installmentCollectionCommissionRate) || 0)
+          : plan.collectionCommissionRateSnapshot ?? 0,
+        downPaymentMethodId: isStandalone ? (dpPm?.id || plan.downPaymentMethodId) : plan.downPaymentMethodId,
+        downPaymentMethodName: isStandalone ? (dpPm?.name || plan.downPaymentMethodName) : plan.downPaymentMethodName,
+      };
+
+      const totalCollectedNow = roundMoney(nextDownPayment + updatedPlan.totalPaidInstallments, decimals);
+      const updatedInvoice: Invoice = {
+        ...inv,
+        invoiceDate: isStandalone ? nextDate : inv.invoiceDate,
+        createdAt:
+          isStandalone && nextDate !== oldDate ? `${nextDate}T12:00:00.000Z` : inv.createdAt,
+        warehouseId: isStandalone ? newWhId : inv.warehouseId,
+        warehouseName: isStandalone ? newWhName : inv.warehouseName,
+        customerId: nextCust.id,
+        customerName: nextCust.name,
+        salesRepId: nextRepId,
+        salesRepName: nextRepName,
+        items: isStandalone ? nextItems : inv.items,
+        subtotal: isStandalone ? nextSubtotal : inv.subtotal,
+        discount: isStandalone ? nextDiscount : inv.discount,
+        tax: isStandalone ? nextTax : inv.tax,
+        netTotal: isStandalone ? nextNetTotal : inv.netTotal,
+        payments: nextPayments,
+        collectedAmount: totalCollectedNow,
+        collectionStatus:
+          totalCollectedNow >= nextNetTotal - 0.001
+            ? 'collected'
+            : totalCollectedNow > 0
+            ? 'partial'
+            : 'pending',
+        dueDate: updatedPlan.installments[updatedPlan.installments.length - 1]?.dueDate,
+        invoiceNotes: params.notes !== undefined ? (params.notes.trim() || undefined) : inv.invoiceNotes,
+      };
+
+      // Update customer spent delta
+      let nextCustomers = customers;
+      const spentDelta = roundMoney(updatedInvoice.netTotal - inv.netTotal, decimals);
+      if (Math.abs(spentDelta) > 0.0009 || nextCust.id !== inv.customerId) {
+        nextCustomers = customers.map((c) => {
+          if (nextCust.id !== inv.customerId) {
+            if (c.id === inv.customerId) {
+              const uc = { ...c, totalSpent: Math.max(0, roundMoney(c.totalSpent - inv.netTotal, decimals)) };
+              offlineDb.customers.put(uc).catch(() => {});
+              return uc;
+            }
+            if (c.id === nextCust.id) {
+              const uc = { ...c, totalSpent: roundMoney(c.totalSpent + updatedInvoice.netTotal, decimals) };
+              offlineDb.customers.put(uc).catch(() => {});
+              return uc;
+            }
+            return c;
+          }
+          if (c.id === nextCust.id) {
+            const uc = { ...c, totalSpent: Math.max(0, roundMoney(c.totalSpent + spentDelta, decimals)) };
+            offlineDb.customers.put(uc).catch(() => {});
+            return uc;
+          }
+          return c;
+        });
+        setCustomers(nextCustomers);
+      }
+
+      const nextInvoices = invoices.map((i) => (i.id === inv.id ? updatedInvoice : i));
+      const nextPlans = installmentPlans.map((p) => (p.id === planId ? updatedPlan : p));
+
+      if (nextProducts !== products) {
+        setProducts(nextProducts);
+        offlineDb.products.bulkPut(nextProducts).catch(() => {});
+      }
+      setInvoices(nextInvoices);
+      offlineDb.invoices.put(updatedInvoice).catch(() => {});
+      persistInstallmentPlans(nextPlans);
+
+      persistSnapshotToServer({
+        invoices: nextInvoices,
+        products: nextProducts,
+        customers: nextCustomers,
+      });
+
+      notifyToast(
+        'success',
+        `تم تحديث فاتورة التقسيط ${updatedInvoice.invoiceNumber} وجدول الأقساط (${updatedPlan.installmentCount} قسط) بنجاح.`
+      );
+      return { invoice: updatedInvoice, plan: updatedPlan };
+    },
+    [
+      can,
+      currentBranch.id,
+      currentTenant.settings.accountingPeriodLockDate,
+      currentTenant.settings.allowNegativeStock,
+      currentTenant.settings.decimals,
+      currentUser.role,
+      customers,
+      installmentPlans,
+      invoices,
+      isSuperAdmin,
+      notifyToast,
+      paymentMethods,
+      persistInstallmentPlans,
+      persistSnapshotToServer,
+      products,
+      salesReps,
+      warehouses,
+    ]
+  );
+
+  const cancelInstallmentPlan = useCallback(
+    (planId: string, reason?: string): boolean => {
+      if (
+        (currentUser.role === 'sales_rep' && !can('installments.cancel')) ||
+        (!can('installments.manage') && !can('installments.cancel'))
+      ) {
+        notifyToast('error', 'ليس لديك صلاحية إلغاء خطة التقسيط.');
+        return false;
+      }
+      const plan = installmentPlans.find((p) => p.id === planId);
+      if (!plan) return false;
+      if (plan.totalPaidInstallments > 0.001) {
+        notifyToast(
+          'error',
+          'لا يمكن إلغاء خطة تم تحصيل أقساط منها. يرجى إلغاء سندات القبض المرتبطة أولاً.'
+        );
+        return false;
+      }
+      const nextPlans = installmentPlans.map((p) =>
+        p.id === planId
+          ? {
+              ...p,
+              status: 'cancelled' as const,
+              notes: reason ? `${p.notes ? p.notes + ' | ' : ''}سبب الإلغاء: ${reason}` : p.notes,
+              updatedAt: new Date().toISOString(),
+            }
+          : p
+      );
+      persistInstallmentPlans(nextPlans);
+      notifyToast('info', `تم إلغاء خطة التقسيط ${plan.planNumber}.`);
+      return true;
+    },
+    [can, currentUser.role, installmentPlans, notifyToast, persistInstallmentPlans]
   );
 
   const upsertProduct = useCallback(
@@ -2596,6 +4575,22 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [can, invoices, isSuperAdmin, notifyToast, persistSnapshotToServer, products, purchases, warehouseInvoices, warehouses]
   );
 
+  const resolvePurchaseTimestamp = (invoiceDate?: string, fallbackIso?: string): string => {
+    const clean = (invoiceDate || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+      const now = new Date();
+      const todayLocal = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      if (clean === todayLocal) {
+        return fallbackIso && fallbackIso.slice(0, 10) === clean ? fallbackIso : now.toISOString();
+      }
+      if (fallbackIso && fallbackIso.slice(0, 10) === clean) {
+        return fallbackIso;
+      }
+      return `${clean}T12:00:00.000Z`;
+    }
+    return fallbackIso || new Date().toISOString();
+  };
+
   const addPurchase = useCallback(
     (purchase: Omit<PurchaseInvoice, 'id' | 'tenantId' | 'createdAt' | 'userId'>): boolean => {
       if (!can('purchases.manage')) {
@@ -2609,15 +4604,29 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const resolvedWh =
         (purchase.warehouseId ? warehouses.find((w) => w.id === purchase.warehouseId) : undefined) ||
         resolveDefaultWarehouseForBranch(warehouses, purchase.branchId);
+      const effectiveCreatedAt = resolvePurchaseTimestamp(purchase.invoiceDate);
+      const effectiveInvoiceDate =
+        purchase.invoiceDate && /^\d{4}-\d{2}-\d{2}$/.test(purchase.invoiceDate.trim())
+          ? purchase.invoiceDate.trim()
+          : effectiveCreatedAt.slice(0, 10);
+      if (isDateInLockedPeriod(effectiveInvoiceDate, currentTenant.settings.accountingPeriodLockDate)) {
+        notifyToast(
+          'error',
+          `التاريخ ${effectiveInvoiceDate} يقع ضمن فترة محاسبية مقفلة حتى ${currentTenant.settings.accountingPeriodLockDate}.`
+        );
+        return false;
+      }
       const full: PurchaseInvoice = {
         ...purchase,
+        invoiceDate: effectiveInvoiceDate,
+        notes: purchase.notes?.trim() || undefined,
         warehouseId: resolvedWh?.id || purchase.warehouseId,
         warehouseName: resolvedWh?.name || purchase.warehouseName,
         id: `pur_${Date.now().toString(36)}`,
         tenantId: currentTenant.id,
         userId: currentUser.id,
         userName: currentUser.name,
-        createdAt: new Date().toISOString(),
+        createdAt: effectiveCreatedAt,
       };
       let settledNegativeCount = 0;
       const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
@@ -2670,7 +4679,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       triggerNotification(
         'purchase.created',
-        'فاتورة مشتريات جديدة',
+        full.type === 'purchase' ? 'فاتورة مشتريات جديدة' : 'مرتجع مشتريات جديد',
         `${full.supplierName} — ${formatMoney(full.totalAmount)}`,
         'purchases'
       );
@@ -2699,8 +4708,30 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const resolvedNewWh =
         (updated.warehouseId ? warehouses.find((w) => w.id === updated.warehouseId) : undefined) ||
         resolveDefaultWarehouseForBranch(warehouses, updated.branchId);
+      const effectiveCreatedAt = resolvePurchaseTimestamp(
+        updated.invoiceDate || existing.invoiceDate,
+        existing.createdAt
+      );
+      const effectiveInvoiceDate =
+        updated.invoiceDate && /^\d{4}-\d{2}-\d{2}$/.test(updated.invoiceDate.trim())
+          ? updated.invoiceDate.trim()
+          : effectiveCreatedAt.slice(0, 10);
+      const oldDate = existing.invoiceDate || existing.createdAt.slice(0, 10);
+      if (
+        isDateInLockedPeriod(oldDate, currentTenant.settings.accountingPeriodLockDate) ||
+        isDateInLockedPeriod(effectiveInvoiceDate, currentTenant.settings.accountingPeriodLockDate)
+      ) {
+        notifyToast(
+          'error',
+          `لا يمكن تعديل فاتورة بتاريخ ضمن فترة محاسبية مقفلة حتى ${currentTenant.settings.accountingPeriodLockDate}.`
+        );
+        return false;
+      }
       const patchedUpdated: PurchaseInvoice = {
         ...updated,
+        invoiceDate: effectiveInvoiceDate,
+        notes: updated.notes?.trim() || undefined,
+        createdAt: effectiveCreatedAt,
         warehouseId: resolvedNewWh?.id || updated.warehouseId,
         warehouseName: resolvedNewWh?.name || updated.warehouseName,
         userId: existing.userId || currentUser.id,
@@ -3147,6 +5178,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const sanitizedUser: User = {
         ...user,
         branchId: user.role === 'super_admin' ? 'all' : user.branchId === 'all' ? currentBranch.id : user.branchId,
+        salesRepId: user.salesRepId?.trim() || undefined,
       };
       const exists = users.some((u) => u.id === sanitizedUser.id);
       const next = exists ? users.map((u) => (u.id === sanitizedUser.id ? sanitizedUser : u)) : [...users, sanitizedUser];
@@ -3344,7 +5376,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (name: string, slug: string, plan: Tenant['plan'], isolationMode: Tenant['isolationMode']) => {
       const res = await fetch('/api/v1/tenants', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ name, slug, plan, isolationMode }),
       });
       if (res.ok) {
@@ -3353,14 +5385,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('success', `تم إنشاء الشركة "${name}" بنجاح مع عزل كامل.`);
       }
     },
-    [notifyToast]
+    [getAuthHeaders, notifyToast]
   );
 
   const resetTenantData = useCallback(
     async (tenantId: string, targets: string[]) => {
       await fetch(`/api/v1/tenants/${tenantId}/reset`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ targets }),
       });
       if (tenantId === currentTenant.id) {
@@ -4074,6 +6106,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     logout,
     isSuperAdmin,
     isBranchManager,
+    isSalesRep,
+    linkedSalesRepId,
     canAccessShift,
     canAccessRecord,
     roleTemplates,
@@ -4096,6 +6130,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     warehouseInvoices,
     expenses,
     accountingVouchers,
+    installmentPlans,
     expenseCategories,
     labelTemplates,
     printJobs,
@@ -4139,8 +6174,16 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     addExpenseCategory,
     deleteExpenseCategory,
     addAccountingVoucher,
+    reverseAccountingVoucher,
     deleteAccountingVoucher,
     collectInvoice,
+    createInstallmentPlan,
+    createStandaloneInstallmentInvoice,
+    collectInstallmentPayment,
+    collectBulkInstallmentPayments,
+    updateInstallmentSchedule,
+    updateInstallmentInvoice,
+    cancelInstallmentPlan,
     upsertProduct,
     importProductsBulk,
     deleteProduct,
@@ -4217,14 +6260,5 @@ export function usePos() {
 }
 
 export function exportCsv(filename: string, headers: string[], rows: (string | number)[][]) {
-  const csv =
-    '\uFEFF' +
-    [headers.join(','), ...rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','))].join('\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
+  void exportStyledExcelFromLegacyCsv(filename, headers, rows);
 }

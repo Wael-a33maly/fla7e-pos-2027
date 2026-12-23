@@ -61,6 +61,8 @@ import {
 } from '../utils/storeHelpers';
 import { readStorageJson, removeStorageKey, writeStorageJson } from '../utils/storage';
 import { StoreCustomerDashboardModal, type DashboardCustomer } from './store/StoreCustomerDashboardModal';
+import { CascadingGeoPicker } from './ui/CascadingGeoPicker';
+import { resolveEntityGeo } from '../utils/deliveryHelpers';
 
 interface PublicBranch {
   id: string;
@@ -139,6 +141,9 @@ interface PublicCustomer {
   name: string;
   phone: string;
   email: string;
+  governorate?: string;
+  district?: string;
+  village?: string;
   address: string;
   zoneId: string;
   savedAddresses?: StoreCustomerAddress[];
@@ -278,6 +283,12 @@ export const StorefrontView: React.FC = () => {
   // Checkout fields
   const [fulfillmentType, setFulfillmentType] = useState<'delivery' | 'pickup'>('delivery');
   const [zoneId, setZoneId] = useState('');
+  const [checkoutGeo, setCheckoutGeo] = useState({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
   const [custName, setCustName] = useState('');
   const [custPhone, setCustPhone] = useState('');
   const [custEmail, setCustEmail] = useState('');
@@ -295,6 +306,12 @@ export const StorefrontView: React.FC = () => {
   const [authName, setAuthName] = useState('');
   const [authPhone, setAuthPhone] = useState('');
   const [authEmail, setAuthEmail] = useState('');
+  const [authGeo, setAuthGeo] = useState({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
   const [authAddress, setAuthAddress] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
@@ -362,10 +379,24 @@ export const StorefrontView: React.FC = () => {
       const defaultAddr = customer.savedAddresses?.find((a) => a.isDefault) || customer.savedAddresses?.[0];
       if (defaultAddr?.address) {
         setAddress(defaultAddr.address);
-        if (defaultAddr.zoneId) setZoneId(defaultAddr.zoneId);
+        if (defaultAddr.zoneId) {
+          setZoneId(defaultAddr.zoneId);
+        }
+        setCheckoutGeo({
+          governorate: defaultAddr.governorate || '',
+          district: defaultAddr.district || '',
+          village: defaultAddr.village || '',
+          deliveryZoneId: defaultAddr.zoneId || '',
+        });
       } else {
         if (customer.address) setAddress(customer.address);
         if (customer.zoneId) setZoneId(customer.zoneId);
+        setCheckoutGeo({
+          governorate: customer.governorate || '',
+          district: customer.district || '',
+          village: customer.village || '',
+          deliveryZoneId: customer.zoneId || '',
+        });
       }
     }
   }, [customer]);
@@ -407,10 +438,25 @@ export const StorefrontView: React.FC = () => {
   }, [settings]);
 
   useEffect(() => {
-    if (branchZones.length > 0 && !branchZones.some((z) => z.id === zoneId)) {
-      setZoneId(branchZones[0].id);
+    if (branchZones.length === 0) return;
+    const matched = branchZones.find((z) => z.id === zoneId) || branchZones[0];
+    if (!zoneId || !branchZones.some((z) => z.id === zoneId)) {
+      setZoneId(matched.id);
+      setCheckoutGeo({
+        governorate: matched.governorate || '',
+        district: matched.district || '',
+        village: matched.village || matched.name,
+        deliveryZoneId: matched.id,
+      });
+    } else if (matched && !checkoutGeo.deliveryZoneId) {
+      setCheckoutGeo({
+        governorate: matched.governorate || '',
+        district: matched.district || '',
+        village: matched.village || matched.name,
+        deliveryZoneId: matched.id,
+      });
     }
-  }, [branchZones, zoneId]);
+  }, [branchZones, checkoutGeo.deliveryZoneId, zoneId]);
 
   const storePaymentMethods = data?.paymentMethods || [];
 
@@ -737,10 +783,14 @@ export const StorefrontView: React.FC = () => {
     const couponDiscount = appliedCoupon ? Math.min(Math.max(0, afterOfferSubtotal - cartDiscount), appliedCoupon.discount) : 0;
     const selectedZone = branchZones.find((z) => z.id === zoneId);
     const isEmpty = cart.length === 0;
+    const zoneFreeThreshold = Number(selectedZone?.freeDeliveryThreshold || 0);
+    const effectiveFreeThreshold =
+      zoneFreeThreshold > 0 ? zoneFreeThreshold : Number(settings?.freeDeliveryThreshold || 0);
     const isFreeDelivery =
       !isEmpty &&
       fulfillmentType === 'delivery' &&
-      Boolean(settings && settings.freeDeliveryThreshold > 0 && afterOfferSubtotal >= settings.freeDeliveryThreshold);
+      effectiveFreeThreshold > 0 &&
+      afterOfferSubtotal >= effectiveFreeThreshold;
     const deliveryFee =
       !isEmpty && fulfillmentType === 'delivery'
         ? isFreeDelivery
@@ -753,8 +803,8 @@ export const StorefrontView: React.FC = () => {
     const netTotal = isEmpty ? 0 : netBeforeTax + tax + deliveryFee;
     const itemCount = cart.reduce((s, i) => s + i.qty, 0);
     const freeDeliveryRemaining =
-      settings && settings.freeDeliveryThreshold > 0
-        ? Math.max(0, settings.freeDeliveryThreshold - afterOfferSubtotal)
+      effectiveFreeThreshold > 0
+        ? Math.max(0, effectiveFreeThreshold - afterOfferSubtotal)
         : 0;
     return {
       originalSubtotal,
@@ -765,6 +815,7 @@ export const StorefrontView: React.FC = () => {
       deliveryFee,
       isFreeDelivery,
       freeDeliveryRemaining,
+      effectiveFreeThreshold,
       tax,
       netTotal,
       itemCount,
@@ -823,17 +874,21 @@ export const StorefrontView: React.FC = () => {
       showToast('يرجى إدخال الاسم ورقم الهاتف بشكل صحيح.', 'error');
       return;
     }
-    if (fulfillmentType === 'delivery' && !address.trim()) {
-      showToast('يرجى إدخال عنوان التوصيل.', 'error');
+    if (fulfillmentType === 'delivery' && branchZones.length > 0 && !zoneId) {
+      showToast('يرجى اختيار المحافظة والمركز والقرية للتوصيل.', 'error');
       return;
     }
-    if (
-      settings &&
-      settings.minOrderAmount > 0 &&
-      cartSummary.afterOfferSubtotal < settings.minOrderAmount
-    ) {
+    if (fulfillmentType === 'delivery' && !address.trim()) {
+      showToast('يرجى كتابة العنوان التفصيلي للتوصيل.', 'error');
+      return;
+    }
+    const effectiveMinOrder = Math.max(
+      Number(settings?.minOrderAmount || 0),
+      fulfillmentType === 'delivery' ? Number(cartSummary.selectedZone?.minOrderAmount || 0) : 0
+    );
+    if (effectiveMinOrder > 0 && cartSummary.afterOfferSubtotal < effectiveMinOrder) {
       showToast(
-        `الحد الأدنى للطلب هو ${formatPrice(settings.minOrderAmount)}.`,
+        `الحد الأدنى للطلب هو ${formatPrice(effectiveMinOrder)}.`,
         'error'
       );
       return;
@@ -902,8 +957,11 @@ export const StorefrontView: React.FC = () => {
               name: authName,
               phone: authPhone,
               email: authEmail,
+              governorate: authGeo.governorate || undefined,
+              district: authGeo.district || undefined,
+              village: authGeo.village || undefined,
               address: authAddress,
-              zoneId,
+              zoneId: authGeo.deliveryZoneId || zoneId,
               password: authPassword,
             };
       const res = await fetch(endpoint, {
@@ -969,11 +1027,20 @@ export const StorefrontView: React.FC = () => {
   const handleUseAddressInCheckout = useCallback((addr: StoreCustomerAddress) => {
     setFulfillmentType('delivery');
     setAddress(addr.address);
-    if (addr.zoneId) setZoneId(addr.zoneId);
+    const resolved = resolveEntityGeo(addr, branchZones);
+    if (resolved.deliveryZoneId) {
+      setZoneId(resolved.deliveryZoneId);
+    }
+    setCheckoutGeo({
+      governorate: resolved.governorate,
+      district: resolved.district,
+      village: resolved.village,
+      deliveryZoneId: resolved.deliveryZoneId,
+    });
     setDashboardOpen(false);
     setCartOpen(true);
     showToast(`تم اختيار عنوان "${addr.label}" للتوصيل`);
-  }, [showToast]);
+  }, [branchZones, showToast]);
 
   const handleReorder = useCallback((order: StoreOrder) => {
     if (!selectedBranch) return;
@@ -3355,7 +3422,14 @@ export const StorefrontView: React.FC = () => {
                                     type="button"
                                     onClick={() => {
                                       setAddress(saved.address);
-                                      if (saved.zoneId) setZoneId(saved.zoneId);
+                                      const resolved = resolveEntityGeo(saved, branchZones);
+                                      if (resolved.deliveryZoneId) setZoneId(resolved.deliveryZoneId);
+                                      setCheckoutGeo({
+                                        governorate: resolved.governorate,
+                                        district: resolved.district,
+                                        village: resolved.village,
+                                        deliveryZoneId: resolved.deliveryZoneId,
+                                      });
                                     }}
                                     className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
                                       isActive
@@ -3371,24 +3445,55 @@ export const StorefrontView: React.FC = () => {
                           </div>
                         )}
                         {branchZones.length > 0 && (
-                          <select
-                            value={zoneId}
-                            onChange={(e) => setZoneId(e.target.value)}
-                            className="w-full h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
-                          >
-                            {branchZones.map((z) => (
-                              <option key={z.id} value={z.id}>
-                                {z.name} — {formatPrice(z.fee)} (~{z.estimatedMinutes} دقيقة)
-                              </option>
-                            ))}
-                          </select>
+                          <div className="space-y-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-2.5">
+                            <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                              حدد نطاق التوصيل (المحافظة ← المركز/المدينة ← القرية/المنطقة)
+                            </div>
+                            <CascadingGeoPicker
+                              zones={branchZones}
+                              branchId={selectedBranch?.id}
+                              activeOnly
+                              compact
+                              showFeeInVillage
+                              formatPrice={formatPrice}
+                              value={{
+                                governorate: checkoutGeo.governorate,
+                                district: checkoutGeo.district,
+                                village: checkoutGeo.village,
+                                deliveryZoneId: zoneId,
+                              }}
+                              onChange={(next) => {
+                                setCheckoutGeo(next);
+                                setZoneId(next.deliveryZoneId || '');
+                              }}
+                            />
+                            {cartSummary.selectedZone && (
+                              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 px-1">
+                                <span className="font-bold text-teal-700 dark:text-teal-400">
+                                  رسوم التوصيل: {formatPrice(cartSummary.selectedZone.fee)}
+                                </span>
+                                <span>· الوقت المتوقع: ~{cartSummary.selectedZone.estimatedMinutes} دقيقة</span>
+                                {Number(cartSummary.selectedZone.minOrderAmount || 0) > 0 && (
+                                  <span>
+                                    · الحد الأدنى للمنطقة:{' '}
+                                    {formatPrice(Number(cartSummary.selectedZone.minOrderAmount))}
+                                  </span>
+                                )}
+                                {cartSummary.effectiveFreeThreshold > 0 && (
+                                  <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                                    · توصيل مجاني فوق {formatPrice(cartSummary.effectiveFreeThreshold)}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         )}
                         <input
                           type="text"
                           required
                           value={address}
                           onChange={(e) => setAddress(e.target.value)}
-                          placeholder="العنوان الكامل (المنطقة، القطعة، الشارع، المنزل)"
+                          placeholder="أكمل العنوان بالتفصيل (الشارع، القطعة، رقم البناية، الدور...)"
                           className="w-full h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
                         />
                       </>
@@ -3553,11 +3658,22 @@ export const StorefrontView: React.FC = () => {
                     placeholder="البريد الإلكتروني (اختياري)"
                     className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
                   />
+                  {branchZones.length > 0 && (
+                    <CascadingGeoPicker
+                      zones={branchZones}
+                      branchId={selectedBranch?.id}
+                      activeOnly
+                      compact
+                      showLabels={false}
+                      value={authGeo}
+                      onChange={setAuthGeo}
+                    />
+                  )}
                   <input
                     type="text"
                     value={authAddress}
                     onChange={(e) => setAuthAddress(e.target.value)}
-                    placeholder="العنوان الافتراضي (اختياري)"
+                    placeholder="تفاصيل العنوان (الشارع، المنزل، الدور...)"
                     className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
                   />
                 </>

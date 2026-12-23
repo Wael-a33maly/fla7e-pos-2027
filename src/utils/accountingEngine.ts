@@ -14,6 +14,7 @@ import {
   SalesRep,
   SalesRepCommissionScheme,
   Shift,
+  StoreDeliveryZone,
   Supplier,
   SystemAccountKey,
   Warehouse,
@@ -195,7 +196,7 @@ export function mergeChartOfAccounts(customAccounts?: ChartAccountNode[]): Chart
         map.set(acc.id, {
           ...existingDefault,
           name: acc.name?.trim() ? acc.name.trim() : existingDefault.name,
-          active: acc.active ?? existingDefault.active,
+          active: existingDefault.isSystem ? true : (acc.active ?? existingDefault.active),
         });
         continue;
       }
@@ -295,6 +296,7 @@ export interface ClosingStatements {
   profitAndLoss: {
     grossProfit: number;
     otherRevenue: number;
+    deliveryRevenue: number;
     inventorySurplus: number;
     cashVarianceGain: number;
     totalCredits: number;
@@ -606,6 +608,7 @@ export function computeAccountingSnapshot(params: {
   salesReps?: SalesRep[];
   salesRepCommissionSchemes?: SalesRepCommissionScheme[];
   installmentPlans?: InstallmentPlan[];
+  storeDeliveryZones?: StoreDeliveryZone[];
   decimals?: number;
 }): AccountingSnapshot {
   const {
@@ -629,6 +632,7 @@ export function computeAccountingSnapshot(params: {
     salesReps = [],
     salesRepCommissionSchemes = [],
     installmentPlans = [],
+    storeDeliveryZones = [],
     decimals = 3,
   } = params;
 
@@ -852,6 +856,7 @@ export function computeAccountingSnapshot(params: {
     let saleDiscount = 0;
     let saleTax = 0;
     let saleDeliveryFee = 0;
+    const saleDeliveryByAcc = new Map<string, number>();
     let saleNet = 0;
     let saleCash = 0;
     let saleBank = 0;
@@ -901,7 +906,12 @@ export function computeAccountingSnapshot(params: {
           saleSubtotal += inv.subtotal;
           saleDiscount += inv.discount;
           saleTax += inv.tax;
-          saleDeliveryFee += Number(inv.deliveryFee || 0);
+          const invDelFee = Number(inv.deliveryFee || 0);
+          saleDeliveryFee += invDelFee;
+          if (invDelFee > 0) {
+            const targetAcc = getSysAcc('delivery_revenue');
+            saleDeliveryByAcc.set(targetAcc.id, (saleDeliveryByAcc.get(targetAcc.id) || 0) + invDelFee);
+          }
           saleNet += inv.netTotal;
           saleCash += cashP;
           saleBank += bankP;
@@ -1201,21 +1211,43 @@ export function computeAccountingSnapshot(params: {
         });
       }
       if (saleDeliveryFee > 0) {
-        postLine({
-          id: `gl_shf_sdel_${s.id}`,
-          entryId,
-          createdAt: shiftDate,
-          branchId: s.branchId,
-          account: getSysAcc('delivery_revenue'),
-          sourceModule: 'pos_shift',
-          sourceLabel: 'إيرادات توصيل المتجر',
-          referenceNo: shiftRef,
-          description: `رسوم توصيل طلبات المتجر — وردية ${s.userName}`,
-          debit: 0,
-          credit: saleDeliveryFee,
-          isClosedPosted: true,
-          userName: s.userName,
-        });
+        if (saleDeliveryByAcc.size > 0) {
+          saleDeliveryByAcc.forEach((amt, accId) => {
+            if (amt <= 0) return;
+            const targetAcc = accountById.get(accId) || getSysAcc('delivery_revenue');
+            postLine({
+              id: `gl_shf_sdel_${s.id}_${targetAcc.id}`,
+              entryId,
+              createdAt: shiftDate,
+              branchId: s.branchId,
+              account: targetAcc,
+              sourceModule: 'pos_shift',
+              sourceLabel: 'إيرادات توصيل المتجر',
+              referenceNo: shiftRef,
+              description: `رسوم توصيل طلبات المتجر — وردية ${s.userName}`,
+              debit: 0,
+              credit: amt,
+              isClosedPosted: true,
+              userName: s.userName,
+            });
+          });
+        } else {
+          postLine({
+            id: `gl_shf_sdel_${s.id}`,
+            entryId,
+            createdAt: shiftDate,
+            branchId: s.branchId,
+            account: getSysAcc('delivery_revenue'),
+            sourceModule: 'pos_shift',
+            sourceLabel: 'إيرادات توصيل المتجر',
+            referenceNo: shiftRef,
+            description: `رسوم توصيل طلبات المتجر — وردية ${s.userName}`,
+            debit: 0,
+            credit: saleDeliveryFee,
+            isClosedPosted: true,
+            userName: s.userName,
+          });
+        }
       }
     }
 
@@ -2891,10 +2923,11 @@ export function computeAccountingSnapshot(params: {
     .filter((a) => !a.isGroup && !a.systemKey && a.type === 'revenue' && Math.abs(a.balance) > 0.0001)
     .reduce((s, a) => s + a.balance, 0);
 
-  const plOtherRev = round(otherRevAcc.balance + deliveryRevAcc.balance + customRevenues);
+  const plOtherRev = round(otherRevAcc.balance + customRevenues);
+  const plDeliveryRev = round(deliveryRevAcc.balance);
   const plInvSurplus = invSurplusAcc.balance;
   const plCashVarGain = cashVarGainAcc.balance;
-  const plTotalCredits = round(tbGrossProfit + plOtherRev + plInvSurplus + plCashVarGain);
+  const plTotalCredits = round(tbGrossProfit + plOtherRev + plDeliveryRev + plInvSurplus + plCashVarGain);
 
   const plShiftExp = shiftExpAcc.balance;
   const plPayroll = payrollAcc.balance;
@@ -3634,6 +3667,7 @@ export function computeAccountingSnapshot(params: {
       profitAndLoss: {
         grossProfit: tbGrossProfit,
         otherRevenue: plOtherRev,
+        deliveryRevenue: plDeliveryRev,
         inventorySurplus: plInvSurplus,
         cashVarianceGain: plCashVarGain,
         totalCredits: plTotalCredits,

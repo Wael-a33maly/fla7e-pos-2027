@@ -57,6 +57,7 @@ export const AccountingReportView: React.FC = () => {
     customers,
     products,
     shifts,
+    storeDeliveryZones,
     formatMoney,
     navigateTo,
   } = usePos();
@@ -115,6 +116,7 @@ export const AccountingReportView: React.FC = () => {
         suppliers,
         products,
         shifts: scopedShifts,
+        storeDeliveryZones,
         decimals: currentTenant.settings.decimals,
       }),
     [
@@ -133,6 +135,7 @@ export const AccountingReportView: React.FC = () => {
       scopedShifts,
       scopedVouchers,
       scopedWarehouse,
+      storeDeliveryZones,
       suppliers,
       warehouses,
     ]

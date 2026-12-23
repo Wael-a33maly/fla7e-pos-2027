@@ -131,6 +131,8 @@ const TITLE_MAP: Array<{ prefix: string; title: string }> = [
   { prefix: 'rep-invoice-cross-matrix-', title: 'مصفوفة فواتير ومبيعات المناديب' },
   { prefix: 'sales-reps-collections-', title: 'تقرير تحصيلات المناديب' },
   { prefix: 'sales-reps-customer-report-', title: 'تقرير عملاء المناديب' },
+  { prefix: 'delivery-zones-template-', title: 'نموذج استيراد مناطق ورسوم التوصيل' },
+  { prefix: 'delivery-zones-', title: 'تقرير مناطق ورسوم التوصيل' },
 ];
 
 export function inferReportTitle(filename: string): string {
@@ -695,7 +697,13 @@ function detectHeaderRowIndex(rows: (string | number | boolean)[][]): number {
   // First priority: look for known catalog template header keywords (supports re-importing styled templates)
   for (let i = 0; i < scanLimit; i++) {
     const joined = rows[i].map((c) => String(c ?? '').trim()).join(' ');
-    if (joined.includes('اسم المنتج') || joined.toLowerCase().includes('product name') || joined.includes('الاسم')) {
+    if (
+      joined.includes('اسم المنتج') ||
+      joined.includes('اسم المنطقة') ||
+      joined.includes('رسوم التوصيل') ||
+      joined.toLowerCase().includes('product name') ||
+      joined.includes('الاسم')
+    ) {
       return i;
     }
   }

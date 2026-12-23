@@ -98,25 +98,46 @@ export function createDefaultStoreSlides(tenantId: string): StoreSlide[] {
 export function createDefaultStoreDeliveryZones(tenantId: string, branchIds: string[]): StoreDeliveryZone[] {
   const zones: StoreDeliveryZone[] = [];
   branchIds.forEach((branchId, idx) => {
+    const gov = 'حولي';
+    const distNear = idx === 0 ? 'السالمية' : 'حولي';
+    const distOuter = idx === 0 ? 'السالمية' : 'الجابرية';
+    const villageNear = idx === 0 ? 'السالمية الوسطى (المنطقة القريبة)' : 'حولي المركز (المناطق المجاورة)';
+    const villageOuter = idx === 0 ? 'البدع والرميثية (الضواحي)' : 'الجابرية والسرة (المناطق الخارجية)';
     zones.push(
       {
         id: `zone_${branchId}_near`,
         tenantId,
         branchId,
-        name: idx === 0 ? 'المنطقة القريبة (داخل المدينة)' : 'المناطق المجاورة للفرع',
+        code: `ZN-${idx + 1}A`,
+        governorate: gov,
+        district: distNear,
+        village: villageNear,
+        name: villageNear,
         fee: 1,
         estimatedMinutes: 35,
         minOrderAmount: 0,
+        freeDeliveryThreshold: 0,
+        accountId: 'coa_320104_del',
+        accountCode: '320104',
+        accountName: 'إيرادات التوصيل والشحن (المتجر الإلكتروني)',
         active: true,
       },
       {
         id: `zone_${branchId}_outer`,
         tenantId,
         branchId,
-        name: idx === 0 ? 'الضواحي والأحياء المحيطة' : 'المناطق الخارجية',
+        code: `ZN-${idx + 1}B`,
+        governorate: gov,
+        district: distOuter,
+        village: villageOuter,
+        name: villageOuter,
         fee: 2,
         estimatedMinutes: 60,
         minOrderAmount: 5,
+        freeDeliveryThreshold: 0,
+        accountId: 'coa_320104_del',
+        accountCode: '320104',
+        accountName: 'إيرادات التوصيل والشحن (المتجر الإلكتروني)',
         active: true,
       }
     );

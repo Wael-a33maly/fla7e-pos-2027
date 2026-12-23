@@ -323,6 +323,7 @@ export const AccountingView: React.FC = () => {
     salesReps,
     products,
     shifts,
+    storeDeliveryZones,
     addAccountingVoucher,
     reverseAccountingVoucher,
     deleteAccountingVoucher,
@@ -460,6 +461,7 @@ export const AccountingView: React.FC = () => {
         shifts: scopedShifts,
         salesReps,
         salesRepCommissionSchemes: currentTenant.settings.salesRepCommissionSchemes,
+        storeDeliveryZones,
         decimals: currentTenant.settings.decimals,
       }),
     [
@@ -480,6 +482,7 @@ export const AccountingView: React.FC = () => {
       scopedShifts,
       scopedVouchers,
       scopedWarehouse,
+      storeDeliveryZones,
       suppliers,
       warehouses,
     ]
@@ -646,11 +649,15 @@ export const AccountingView: React.FC = () => {
       systemKey: node.systemKey,
       closingSection: node.closingSection,
       isSystem: node.isSystem,
-      active: node.active,
+      active: node.isSystem ? true : node.active,
     };
 
     const nextList = existingList.some((a) => a.id === node.id)
-      ? existingList.map((a) => (a.id === node.id ? { ...a, name: trimmed } : a))
+      ? existingList.map((a) =>
+          a.id === node.id
+            ? { ...a, name: trimmed, active: node.isSystem ? true : a.active }
+            : a
+        )
       : [...existingList, baseNode];
 
     updateTenantSettings({
@@ -1343,11 +1350,16 @@ export const AccountingView: React.FC = () => {
                   <span className={node.level === 1 ? 'text-sm text-teal-800 dark:text-teal-300' : ''}>
                     {node.name}
                   </span>
-                  {!node.isSystem && (
+                  {node.systemKey === 'delivery_revenue' ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 font-semibold">
+                      <Lock className="w-3 h-3" />
+                      <span>حساب محمي · مربوط آلياً بالتوصيل</span>
+                    </span>
+                  ) : !node.isSystem ? (
                     <span className="text-[11px] px-1.5 py-0.5 rounded bg-teal-50 text-teal-700 dark:bg-teal-950/40 dark:text-teal-300">
                       مخصص
                     </span>
-                  )}
+                  ) : null}
                 </>
               )}
             </div>
@@ -2140,6 +2152,7 @@ export const AccountingView: React.FC = () => {
                   const rows: (string | number)[][] = [
                     ['الإيرادات والأرباح', 'مجمل الربح المرحّل من حساب المتاجرة', p.grossProfit],
                     ['الإيرادات والأرباح', sysLabel('other_revenue', 'إيرادات إضافية ومتنوعة (320101)'), p.otherRevenue],
+                    ['الإيرادات والأرباح', sysLabel('delivery_revenue', 'إيرادات التوصيل والشحن (المتجر الإلكتروني) (320104)'), p.deliveryRevenue],
                     ['الإيرادات والأرباح', sysLabel('inventory_surplus', 'فائض تسويات الجرد المخزني (320102)'), p.inventorySurplus],
                     ...(p.cashVarianceGain > 0
                       ? [['الإيرادات والأرباح', sysLabel('cash_variance_gain', 'زيادة الصندوق النقدي في الورديات (320103)'), p.cashVarianceGain] as [string, string, number]]
@@ -2190,6 +2203,12 @@ export const AccountingView: React.FC = () => {
                 <span>(+) {sysLabel('other_revenue', 'إيرادات إضافية ومتنوعة (320101)')}</span>
                 <strong className="tabular-nums text-emerald-700 dark:text-emerald-400">
                   +{formatMoney(snapshot.closingStatements.profitAndLoss.otherRevenue)}
+                </strong>
+              </div>
+              <div className="py-2 flex justify-between">
+                <span>(+) {sysLabel('delivery_revenue', 'إيرادات التوصيل والشحن (المتجر الإلكتروني) (320104)')}</span>
+                <strong className="tabular-nums text-emerald-700 dark:text-emerald-400">
+                  +{formatMoney(snapshot.closingStatements.profitAndLoss.deliveryRevenue)}
                 </strong>
               </div>
               <div className="py-2 flex justify-between">

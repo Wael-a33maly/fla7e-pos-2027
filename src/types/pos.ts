@@ -205,8 +205,26 @@ export interface TenantSettings {
   loyaltyPointsPerCurrency?: number;
   loyaltyRedeemValuePerPoint?: number;
   installmentsEnabled?: boolean;
+  defaultFeaturesAutoEnabledV1?: boolean;
   autoBackupSchedule?: 'off' | 'daily' | 'weekly';
   lastAutoBackupAt?: string;
+  deliveryHierarchy?: DeliveryHierarchyConfig;
+}
+
+export interface DeliveryGovernorate {
+  id: string;
+  name: string;
+}
+
+export interface DeliveryDistrict {
+  id: string;
+  governorateId: string;
+  name: string;
+}
+
+export interface DeliveryHierarchyConfig {
+  governorates: DeliveryGovernorate[];
+  districts: DeliveryDistrict[];
 }
 
 export interface Tenant {
@@ -372,6 +390,10 @@ export interface SalesRep {
   commissionRate?: number;
   installmentCollectionCommissionRate?: number; // % earned on monthly collected installments
   commissionSchemeId?: string;
+  governorate?: string;
+  district?: string;
+  village?: string;
+  deliveryZoneId?: string;
   active: boolean;
   createdAt: string;
 }
@@ -391,6 +413,10 @@ export interface Customer {
   name: string;
   phone: string;
   accountNumber?: string;
+  governorate?: string;
+  district?: string;
+  village?: string;
+  deliveryZoneId?: string;
   address?: string;
   salesRepId?: string;
   salesRepName?: string;
@@ -497,7 +523,9 @@ export interface Invoice {
   onlinePaymentMethod?: string;
   deliveryFee?: number;
   deliveryDriverName?: string;
+  deliveryZoneId?: string;
   deliveryZoneName?: string;
+  deliveryAccountId?: string;
   couponCode?: string;
   createdOffline: boolean;
   syncStatus: 'synced' | 'pending' | 'failed' | 'conflict';
@@ -1012,11 +1040,22 @@ export interface StoreDeliveryZone {
   id: string;
   tenantId: string;
   branchId: string;
+  code?: string;
+  governorateId?: string;
+  governorate?: string;
+  districtId?: string;
+  district?: string;
+  village?: string;
   name: string;
   fee: number;
   estimatedMinutes: number;
   minOrderAmount?: number;
+  freeDeliveryThreshold?: number;
+  accountId?: string;
+  accountCode?: string;
+  accountName?: string;
   active: boolean;
+  updatedAt?: string;
 }
 
 export interface StoreDriver {
@@ -1034,6 +1073,9 @@ export interface StoreDriver {
 export interface StoreCustomerAddress {
   id: string;
   label: string;
+  governorate?: string;
+  district?: string;
+  village?: string;
   address: string;
   zoneId?: string;
   notes?: string;
@@ -1046,6 +1088,9 @@ export interface StoreCustomerAccount {
   name: string;
   phone: string;
   email?: string;
+  governorate?: string;
+  district?: string;
+  village?: string;
   address?: string;
   zoneId?: string;
   savedAddresses?: StoreCustomerAddress[];
@@ -1083,6 +1128,9 @@ export interface StoreOrder {
   fulfillmentType: 'delivery' | 'pickup';
   zoneId?: string;
   zoneName?: string;
+  zoneGovernorate?: string;
+  zoneDistrict?: string;
+  zoneVillage?: string;
   address?: string;
   driverId?: string;
   driverName?: string;
@@ -1281,6 +1329,11 @@ export interface InstallmentPlan {
   customerName: string;
   customerPhone?: string;
   customerAccountNumber?: string;
+  customerGovernorate?: string;
+  customerDistrict?: string;
+  customerVillage?: string;
+  customerDeliveryZoneId?: string;
+  customerAddress?: string;
   salesRepId?: string;
   salesRepName?: string;
   salesRepPhone?: string;

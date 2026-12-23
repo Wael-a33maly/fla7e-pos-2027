@@ -85,8 +85,9 @@
       "name": "سلطان العتيبي",
       "email": "super@mizan-pos.local",
       "role": "super_admin",
-      "pinCode": "1000",
-      "active": true
+      "pinCode": "",
+      "active": true,
+      "pinHash": "scrypt:5a155a0917fb8fe44b7ee392b5712b13:c352bbf0626503c41df30d2c7b025615540d477991a824f2ca917a2ccb6b8355"
     },
     {
       "id": "usr_nakheel_mgr",
@@ -95,8 +96,9 @@
       "name": "فهد الدوسري",
       "email": "fahad@nakheel.local",
       "role": "branch_manager",
-      "pinCode": "2020",
-      "active": true
+      "pinCode": "",
+      "active": true,
+      "pinHash": "scrypt:424bee79211d6161273bad976199b539:87b7fd89364abd13ddd3578430db42d21dae874f236802f99fe4f54d3dcf735c"
     },
     {
       "id": "usr_nakheel_cashier1",
@@ -105,8 +107,9 @@
       "name": "أحمد الشمري",
       "email": "ahmed@nakheel.local",
       "role": "cashier",
-      "pinCode": "3030",
-      "active": true
+      "pinCode": "",
+      "active": true,
+      "pinHash": "scrypt:58a1f17be228b681b42ae10ad31f0dcf:b68e9cea87c99f0211226aee4efed358e0f2799ed1b31315303d5965fe40e061"
     },
     {
       "id": "usr_nakheel_cashier2",
@@ -115,8 +118,9 @@
       "name": "مريم العنزي",
       "email": "mariam@nakheel.local",
       "role": "cashier",
-      "pinCode": "4040",
-      "active": true
+      "pinCode": "",
+      "active": true,
+      "pinHash": "scrypt:b57e6bac9c121152e9505743369bb205:2da2685e5046a993fde875e7b3d8e3c3e5b7d6968f8a1f8d8a45416dc5bfdcfd"
     },
     {
       "id": "usr_nakheel_wh",
@@ -125,8 +129,9 @@
       "name": "سعد المطيري",
       "email": "saad@nakheel.local",
       "role": "warehouse",
-      "pinCode": "5050",
-      "active": true
+      "pinCode": "",
+      "active": true,
+      "pinHash": "scrypt:87d2b62815d60599accc09c2b2e38b03:c653cf2de85364f4952cb4ee722706e4314dcb866bf2df90cc41034c264ea4da"
     }
   ],
   "categories": [
@@ -1704,10 +1709,10 @@
   "conflicts": [],
   "activeSessions": {
     "usr_super": {
-      "sessionId": "sess_mxn6glyc_bsgicq",
+      "sessionId": "sess_I80Dr5ZRR3Om3XXsn0N62145GwgAtwoB",
       "deviceId": "POS-WEB-2KLU26",
       "deviceLabel": "Chrome · POS-WEB-2KLU26",
-      "loginAt": "2026-12-14T11:16:42.766Z"
+      "loginAt": "2026-12-23T13:55:34.996Z"
     }
   },
   "warehouses": [
@@ -2053,5 +2058,10 @@
     }
   ],
   "storeCustomers": [],
-  "storeOrders": []
+  "storeOrders": [],
+  "installmentPlans": [],
+  "quotations": [],
+  "loyaltyTxs": [],
+  "roleTemplates": [],
+  "salesRepCommissionSchemes": []
 }

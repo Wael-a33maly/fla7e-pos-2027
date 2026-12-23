@@ -16,6 +16,7 @@ import {
   Invoice,
   SalesRepCommissionScheme,
   Shift,
+  StoreDeliveryZone,
   StoreOrder,
   StoreOrderItem,
   StorePaymentMethodKey,
@@ -372,6 +373,31 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
         (parsed.branches || []).map((b) => b.id)
       );
       storeDirty = true;
+    } else {
+      const seedDefaults = createDefaultStoreDeliveryZones(
+        primaryTenant.id,
+        (parsed.branches || []).map((b) => b.id)
+      );
+      const seedById = new Map(seedDefaults.map((d) => [d.id, d]));
+      parsed.storeDeliveryZones = parsed.storeDeliveryZones.map((z) => {
+        const def = seedById.get(z.id);
+        const needGov = !z.governorate;
+        const needDist = !z.district;
+        const needVil = !z.village;
+        const needAcc = z.accountId !== 'coa_320104_del';
+        if (!needGov && !needDist && !needVil && !needAcc) return z;
+        storeDirty = true;
+        return {
+          ...z,
+          governorate: z.governorate || def?.governorate || 'حولي',
+          district: z.district || def?.district || 'نطاق عام',
+          village: z.village || def?.village || z.name,
+          accountId: 'coa_320104_del',
+          accountCode: '320104',
+          accountName:
+            z.accountName || def?.accountName || 'إيرادات التوصيل والشحن (المتجر الإلكتروني)',
+        };
+      });
     }
     if (!Array.isArray(parsed.storeDrivers)) {
       parsed.storeDrivers = structuredClone(INITIAL_SEED.storeDrivers || []);
@@ -395,27 +421,51 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
       return p;
     });
   }
-  if (Array.isArray(parsed.tenants) && parsed.tenants[0]) {
-    if (!parsed.tenants[0].settings.scaleBarcodePrefixes) {
-      parsed.tenants[0].settings.scaleBarcodePrefixes = ['20', '21', '22', '27', '28', '29'];
-      storeDirty = true;
-    }
-    if (parsed.tenants[0].settings.allowNegativeStock === undefined) {
-      parsed.tenants[0].settings.allowNegativeStock = false;
-      storeDirty = true;
-    }
-    if (parsed.tenants[0].settings.offlineSingleInvoiceNumber === undefined) {
-      parsed.tenants[0].settings.offlineSingleInvoiceNumber = false;
-      storeDirty = true;
-    }
-    if (!parsed.tenants[0].settings.defaultPrintFormat) {
-      parsed.tenants[0].settings.defaultPrintFormat = 'thermal';
-      storeDirty = true;
-    }
-    if (!parsed.tenants[0].settings.invoiceSystemMode) {
-      parsed.tenants[0].settings.invoiceSystemMode = 'thermal_only';
-      storeDirty = true;
-    }
+  if (Array.isArray(parsed.tenants)) {
+    parsed.tenants.forEach((tenant, idx) => {
+      if (!tenant?.settings) return;
+      if (!tenant.settings.scaleBarcodePrefixes) {
+        tenant.settings.scaleBarcodePrefixes = ['20', '21', '22', '27', '28', '29'];
+        storeDirty = true;
+      }
+      if (!tenant.settings.defaultFeaturesAutoEnabledV1) {
+        tenant.settings.allowNegativeStock = true;
+        tenant.settings.installmentsEnabled = true;
+        tenant.settings.defaultFeaturesAutoEnabledV1 = true;
+        storeDirty = true;
+      } else {
+        if (tenant.settings.allowNegativeStock === undefined) {
+          tenant.settings.allowNegativeStock = true;
+          storeDirty = true;
+        }
+        if (tenant.settings.installmentsEnabled === undefined) {
+          tenant.settings.installmentsEnabled = true;
+          storeDirty = true;
+        }
+      }
+      if (tenant.settings.offlineSingleInvoiceNumber === undefined) {
+        tenant.settings.offlineSingleInvoiceNumber = false;
+        storeDirty = true;
+      }
+      if (!tenant.settings.defaultPrintFormat) {
+        tenant.settings.defaultPrintFormat = 'thermal';
+        storeDirty = true;
+      }
+      if (!tenant.settings.invoiceSystemMode) {
+        tenant.settings.invoiceSystemMode = 'thermal_only';
+        storeDirty = true;
+      }
+      if (
+        idx === 0 &&
+        !tenant.settings.deliveryHierarchy &&
+        INITIAL_SEED.tenants?.[0]?.settings?.deliveryHierarchy
+      ) {
+        tenant.settings.deliveryHierarchy = structuredClone(
+          INITIAL_SEED.tenants[0].settings.deliveryHierarchy
+        );
+        storeDirty = true;
+      }
+    });
   }
   if (Array.isArray(parsed.products) && !parsed.products.some((p) => p.variants?.some((v) => v.isWeighable))) {
     const weighables = INITIAL_SEED.products.filter((p) => p.variants.some((v) => v.isWeighable));
@@ -1535,7 +1585,33 @@ async function startServer() {
     if (isPrivileged && Array.isArray(payload.tenants)) {
       const updated = payload.tenants.find((t) => t.id === tenantId);
       if (updated) {
-        db.tenants = db.tenants.map((t) => (t.id === tenantId ? updated : t));
+        const protectedCoa = Array.isArray(updated.settings?.chartOfAccounts)
+          ? updated.settings.chartOfAccounts.map((acc) =>
+              acc.id === 'coa_320104_del' || acc.systemKey === 'delivery_revenue'
+                ? {
+                    ...acc,
+                    id: 'coa_320104_del',
+                    code: '320104',
+                    parentId: 'coa_3201',
+                    type: 'revenue' as const,
+                    normalBalance: 'credit' as const,
+                    isGroup: false,
+                    systemKey: 'delivery_revenue' as const,
+                    closingSection: 'profit_loss' as const,
+                    isSystem: true,
+                    active: true,
+                  }
+                : acc
+            )
+          : updated.settings?.chartOfAccounts;
+        const safeUpdated = {
+          ...updated,
+          settings: {
+            ...updated.settings,
+            ...(protectedCoa ? { chartOfAccounts: protectedCoa } : {}),
+          },
+        };
+        db.tenants = db.tenants.map((t) => (t.id === tenantId ? safeUpdated : t));
       }
     }
     if (isPrivileged) {
@@ -1653,7 +1729,34 @@ async function startServer() {
       db.storeSlides = mergeByTenant(db.storeSlides || [], payload.storeSlides);
       db.storeOffers = mergeByTenant(db.storeOffers || [], payload.storeOffers);
       db.storeCoupons = mergeByTenant(db.storeCoupons || [], payload.storeCoupons);
-      db.storeDeliveryZones = mergeByTenant(db.storeDeliveryZones || [], payload.storeDeliveryZones);
+      if (Array.isArray(payload.storeDeliveryZones)) {
+        const enforceProtectedAccount = (z: StoreDeliveryZone): StoreDeliveryZone => ({
+          ...z,
+          tenantId,
+          accountId: 'coa_320104_del',
+          accountCode: '320104',
+          accountName: z.accountName || 'إيرادات التوصيل والشحن (المتجر الإلكتروني)',
+        });
+        const callerBranchScope =
+          callerUser && callerUser.role !== 'super_admin' && callerUser.branchId && callerUser.branchId !== 'all'
+            ? callerUser.branchId
+            : null;
+        if (callerBranchScope) {
+          const otherTenants = (db.storeDeliveryZones || []).filter((z) => z.tenantId !== tenantId);
+          const otherBranches = (db.storeDeliveryZones || []).filter(
+            (z) => z.tenantId === tenantId && z.branchId !== callerBranchScope
+          );
+          const incomingBranchZones = payload.storeDeliveryZones
+            .filter((z) => z.branchId === callerBranchScope)
+            .map(enforceProtectedAccount);
+          db.storeDeliveryZones = [...otherTenants, ...otherBranches, ...incomingBranchZones];
+        } else {
+          db.storeDeliveryZones = mergeByTenant(
+            db.storeDeliveryZones || [],
+            payload.storeDeliveryZones.map(enforceProtectedAccount)
+          );
+        }
+      }
       db.storeDrivers = mergeByTenant(db.storeDrivers || [], payload.storeDrivers);
     }
     if (Array.isArray(payload.storeOrders)) {
@@ -1787,6 +1890,155 @@ async function startServer() {
   });
 
   // =========================================================================
+  // DELIVERY ZONES API (Branch-scoped + Accounting Account Linked)
+  // =========================================================================
+  const canManageDeliveryZones = (caller: User): boolean => {
+    if (caller.role === 'super_admin' || caller.role === 'tenant_admin' || caller.role === 'branch_manager') {
+      return true;
+    }
+    const perms = Array.isArray(caller.customPermissions) ? caller.customPermissions : [];
+    return perms.includes('catalog.manage') || perms.includes('store.delivery');
+  };
+
+  const sanitizeDeliveryZoneInput = (
+    raw: Partial<StoreDeliveryZone>,
+    tenantId: string,
+    forcedBranchId?: string
+  ): StoreDeliveryZone | null => {
+    const village = String(raw.village || raw.name || '').trim().slice(0, 120);
+    const name = String(raw.name || village).trim().slice(0, 120);
+    const governorate = raw.governorate ? String(raw.governorate).trim().slice(0, 120) : undefined;
+    const district = raw.district ? String(raw.district).trim().slice(0, 120) : undefined;
+    const branchId = forcedBranchId || String(raw.branchId || '').trim();
+    if (!name || !branchId) return null;
+    const branchExists = db.branches.some((b) => b.tenantId === tenantId && b.id === branchId);
+    if (!branchExists) return null;
+    const fee = Math.max(0, Number(raw.fee || 0));
+    const estimatedMinutes = Math.max(5, Math.min(1440, Math.round(Number(raw.estimatedMinutes || 45))));
+    const minOrderAmount = Math.max(0, Number(raw.minOrderAmount || 0));
+    const freeDeliveryThreshold = Math.max(0, Number(raw.freeDeliveryThreshold || 0));
+    const tenantObj = db.tenants.find((t) => t.id === tenantId);
+    const customDelAcc = tenantObj?.settings?.chartOfAccounts?.find(
+      (a) => a.id === 'coa_320104_del' || a.systemKey === 'delivery_revenue'
+    );
+    return {
+      id: raw.id ? String(raw.id).trim() : `zone_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      tenantId,
+      branchId,
+      code: raw.code ? String(raw.code).trim().slice(0, 40) : undefined,
+      governorateId: raw.governorateId ? String(raw.governorateId).trim().slice(0, 80) : undefined,
+      governorate,
+      districtId: raw.districtId ? String(raw.districtId).trim().slice(0, 80) : undefined,
+      district,
+      village: village || name,
+      name,
+      fee: Number.isFinite(fee) ? fee : 0,
+      estimatedMinutes: Number.isFinite(estimatedMinutes) ? estimatedMinutes : 45,
+      minOrderAmount: Number.isFinite(minOrderAmount) ? minOrderAmount : 0,
+      freeDeliveryThreshold: Number.isFinite(freeDeliveryThreshold) ? freeDeliveryThreshold : 0,
+      accountId: 'coa_320104_del',
+      accountCode: '320104',
+      accountName: customDelAcc?.name?.trim() || 'إيرادات التوصيل والشحن (المتجر الإلكتروني)',
+      active: raw.active !== false,
+      updatedAt: new Date().toISOString(),
+    };
+  };
+
+  app.get('/api/v1/delivery-zones', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const requestedBranchId = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : '';
+    const isAllBranchRole =
+      caller.role === 'super_admin' || caller.role === 'tenant_admin' || caller.branchId === 'all';
+    const list = (db.storeDeliveryZones || []).filter((z) => {
+      if (z.tenantId !== tenantId) return false;
+      if (!isAllBranchRole && z.branchId !== caller.branchId) return false;
+      if (requestedBranchId && requestedBranchId !== 'all' && z.branchId !== requestedBranchId) return false;
+      return true;
+    });
+    res.json({ success: true, data: list });
+  });
+
+  app.put('/api/v1/delivery-zones', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    if (!canManageDeliveryZones(caller)) {
+      res.status(403).json({ success: false, message: 'ليست لديك صلاحية إدارة مناطق ورسوم التوصيل.' });
+      return;
+    }
+    const incoming = req.body?.zones;
+    if (!Array.isArray(incoming)) {
+      res.status(422).json({ success: false, message: 'قائمة مناطق التوصيل مطلوبة.' });
+      return;
+    }
+    const isAllBranchRole =
+      caller.role === 'super_admin' || caller.role === 'tenant_admin' || caller.branchId === 'all';
+    const scopedBranchId = isAllBranchRole
+      ? typeof req.body?.branchId === 'string' && req.body.branchId !== 'all'
+        ? req.body.branchId.trim()
+        : undefined
+      : caller.branchId;
+
+    const sanitized = incoming
+      .map((item) => sanitizeDeliveryZoneInput(item as Partial<StoreDeliveryZone>, tenantId, scopedBranchId))
+      .filter((z): z is StoreDeliveryZone => Boolean(z));
+
+    const existingOtherTenants = (db.storeDeliveryZones || []).filter((z) => z.tenantId !== tenantId);
+    if (scopedBranchId) {
+      const otherBranchesInTenant = (db.storeDeliveryZones || []).filter(
+        (z) => z.tenantId === tenantId && z.branchId !== scopedBranchId
+      );
+      db.storeDeliveryZones = [...existingOtherTenants, ...otherBranchesInTenant, ...sanitized];
+    } else {
+      db.storeDeliveryZones = [...existingOtherTenants, ...sanitized];
+    }
+
+    const nextRev = bumpTenantRevision(tenantId);
+    saveStore();
+    broadcastTenantEvent(tenantId, 'state.updated', {
+      revision: nextRev,
+      keys: ['storeDeliveryZones'],
+      actorId: caller.id,
+    });
+    res.json({ success: true, revision: nextRev, count: sanitized.length, data: sanitized });
+  });
+
+  app.delete('/api/v1/delivery-zones/:id', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    if (!canManageDeliveryZones(caller)) {
+      res.status(403).json({ success: false, message: 'ليست لديك صلاحية حذف مناطق التوصيل.' });
+      return;
+    }
+    const zoneId = String(req.params.id || '').trim();
+    const target = (db.storeDeliveryZones || []).find((z) => z.tenantId === tenantId && z.id === zoneId);
+    if (!target) {
+      res.status(404).json({ success: false, message: 'منطقة التوصيل غير موجودة.' });
+      return;
+    }
+    const isAllBranchRole =
+      caller.role === 'super_admin' || caller.role === 'tenant_admin' || caller.branchId === 'all';
+    if (!isAllBranchRole && target.branchId !== caller.branchId) {
+      res.status(403).json({ success: false, message: 'لا يمكنك حذف منطقة توصيل تتبع فرعاً آخر.' });
+      return;
+    }
+    db.storeDeliveryZones = (db.storeDeliveryZones || []).filter(
+      (z) => !(z.tenantId === tenantId && z.id === zoneId)
+    );
+    const nextRev = bumpTenantRevision(tenantId);
+    saveStore();
+    broadcastTenantEvent(tenantId, 'state.updated', {
+      revision: nextRev,
+      keys: ['storeDeliveryZones'],
+      actorId: caller.id,
+    });
+    res.json({ success: true, revision: nextRev });
+  });
+
+  // =========================================================================
   // PUBLIC E-COMMERCE STOREFRONT API (/api/v1/public/store/*)
   // Exposes strictly sanitized public catalog data — ZERO costs, PINs, or secrets
   // =========================================================================
@@ -1853,6 +2105,9 @@ async function startServer() {
     name: customer.name,
     phone: customer.phone,
     email: customer.email || '',
+    governorate: customer.governorate || '',
+    district: customer.district || '',
+    village: customer.village || '',
     address: customer.address || '',
     zoneId: customer.zoneId || '',
     savedAddresses: Array.isArray(customer.savedAddresses)
@@ -1862,6 +2117,9 @@ async function startServer() {
           {
             id: 'addr_default',
             label: 'العنوان الافتراضي',
+            governorate: customer.governorate || '',
+            district: customer.district || '',
+            village: customer.village || '',
             address: customer.address,
             zoneId: customer.zoneId || '',
             isDefault: true,
@@ -2051,17 +2309,21 @@ async function startServer() {
       slides: publicSlides,
       offers: publicOffers,
       deliveryZones: publicZones,
+      deliveryHierarchy: tenant.settings.deliveryHierarchy || undefined,
       products: publicProducts,
       soldCounts,
     });
   });
 
   app.post('/api/v1/public/store/register', pinRateLimiter, (req, res) => {
-    const { tenantId, name, phone, email, address, zoneId, password } = req.body as {
+    const { tenantId, name, phone, email, governorate, district, village, address, zoneId, password } = req.body as {
       tenantId?: string;
       name?: string;
       phone?: string;
       email?: string;
+      governorate?: string;
+      district?: string;
+      village?: string;
       address?: string;
       zoneId?: string;
       password?: string;
@@ -2090,13 +2352,22 @@ async function startServer() {
       return;
     }
     const cleanAddr = String(address || '').trim().slice(0, 300);
-    const cleanZone = String(zoneId || '');
+    const cleanZone = String(zoneId || '').trim();
+    const matchedZone = cleanZone
+      ? (db.storeDeliveryZones || []).find((z) => z.tenantId === tenant.id && z.id === cleanZone)
+      : undefined;
+    const cleanGov = String(governorate || matchedZone?.governorate || '').trim().slice(0, 120);
+    const cleanDist = String(district || matchedZone?.district || '').trim().slice(0, 120);
+    const cleanVil = String(village || matchedZone?.village || matchedZone?.name || '').trim().slice(0, 120);
     const newAccount = {
       id: `sc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       tenantId: tenant.id,
       name: cleanName,
       phone: cleanPhone,
       email: String(email || '').trim().slice(0, 160),
+      governorate: cleanGov,
+      district: cleanDist,
+      village: cleanVil,
       address: cleanAddr,
       zoneId: cleanZone,
       savedAddresses: cleanAddr
@@ -2104,6 +2375,9 @@ async function startServer() {
             {
               id: `addr_${Date.now().toString(36)}`,
               label: 'المنزل',
+              governorate: cleanGov,
+              district: cleanDist,
+              village: cleanVil,
               address: cleanAddr,
               zoneId: cleanZone,
               isDefault: true,
@@ -2202,6 +2476,9 @@ async function startServer() {
       addresses?: Array<{
         id?: string;
         label?: string;
+        governorate?: string;
+        district?: string;
+        village?: string;
         address?: string;
         zoneId?: string;
         notes?: string;
@@ -2212,16 +2489,24 @@ async function startServer() {
       res.status(422).json({ success: false, message: 'صيغة العناوين غير صالحة.' });
       return;
     }
+    const tenantZones = (db.storeDeliveryZones || []).filter((z) => z.tenantId === customer.tenantId);
     const cleaned = addresses
       .slice(0, 10)
-      .map((a, idx) => ({
-        id: String(a.id || `addr_${Date.now().toString(36)}_${idx}`).slice(0, 64),
-        label: String(a.label || 'عنوان').trim().slice(0, 60) || 'عنوان',
-        address: String(a.address || '').trim().slice(0, 300),
-        zoneId: String(a.zoneId || '').slice(0, 80),
-        notes: String(a.notes || '').trim().slice(0, 200),
-        isDefault: Boolean(a.isDefault),
-      }))
+      .map((a, idx) => {
+        const zId = String(a.zoneId || '').slice(0, 80);
+        const zMatch = zId ? tenantZones.find((z) => z.id === zId) : undefined;
+        return {
+          id: String(a.id || `addr_${Date.now().toString(36)}_${idx}`).slice(0, 64),
+          label: String(a.label || 'عنوان').trim().slice(0, 60) || 'عنوان',
+          governorate: String(a.governorate || zMatch?.governorate || '').trim().slice(0, 120),
+          district: String(a.district || zMatch?.district || '').trim().slice(0, 120),
+          village: String(a.village || zMatch?.village || zMatch?.name || '').trim().slice(0, 120),
+          address: String(a.address || '').trim().slice(0, 300),
+          zoneId: zId,
+          notes: String(a.notes || '').trim().slice(0, 200),
+          isDefault: Boolean(a.isDefault),
+        };
+      })
       .filter((a) => a.address.length >= 3);
 
     if (cleaned.length > 0 && !cleaned.some((a) => a.isDefault)) {
@@ -2231,6 +2516,9 @@ async function startServer() {
     customer.savedAddresses = cleaned;
     customer.address = def ? def.address : '';
     customer.zoneId = def ? def.zoneId || '' : '';
+    customer.governorate = def ? def.governorate || '' : '';
+    customer.district = def ? def.district || '' : '';
+    customer.village = def ? def.village || '' : '';
     saveStore();
     res.json({ success: true, customer: sanitizeCustomerPublic(customer) });
   });
@@ -2423,10 +2711,32 @@ async function startServer() {
     }
 
     const afterOfferSubtotal = roundMoney(Math.max(0, subtotal - offerDiscount));
-    if (settings.minOrderAmount > 0 && afterOfferSubtotal < settings.minOrderAmount) {
+
+    // Delivery fee & zone lookup (strictly scoped to selected branch!)
+    const fulfillmentType: 'delivery' | 'pickup' = body.fulfillmentType === 'pickup' ? 'pickup' : 'delivery';
+    let zoneId: string | undefined;
+    let zoneName: string | undefined;
+    let zoneGovernorate: string | undefined;
+    let zoneDistrict: string | undefined;
+    let zoneVillage: string | undefined;
+    let deliveryFee = 0;
+    const matchedZone =
+      fulfillmentType === 'delivery' && body.zoneId
+        ? (db.storeDeliveryZones || []).find(
+            (z) => z.tenantId === tenant.id && z.branchId === branch.id && z.id === body.zoneId && z.active
+          )
+        : undefined;
+
+    const effectiveMinOrder = Math.max(
+      Number(settings.minOrderAmount || 0),
+      fulfillmentType === 'delivery' ? Number(matchedZone?.minOrderAmount || 0) : 0
+    );
+    if (effectiveMinOrder > 0 && afterOfferSubtotal < effectiveMinOrder) {
       res.status(422).json({
         success: false,
-        message: `الحد الأدنى للطلب هو ${settings.minOrderAmount} ${tenant.settings.currency}.`,
+        message: matchedZone && Number(matchedZone.minOrderAmount || 0) > Number(settings.minOrderAmount || 0)
+          ? `الحد الأدنى للطلب في منطقة (${matchedZone.village || matchedZone.name}) هو ${effectiveMinOrder} ${tenant.settings.currency}.`
+          : `الحد الأدنى للطلب هو ${effectiveMinOrder} ${tenant.settings.currency}.`,
       });
       return;
     }
@@ -2453,21 +2763,19 @@ async function startServer() {
       }
     }
 
-    // Delivery fee calculation
-    const fulfillmentType: 'delivery' | 'pickup' = body.fulfillmentType === 'pickup' ? 'pickup' : 'delivery';
-    let zoneId: string | undefined;
-    let zoneName: string | undefined;
-    let deliveryFee = 0;
     if (fulfillmentType === 'delivery') {
-      const zone = (db.storeDeliveryZones || []).find(
-        (z) => z.tenantId === tenant.id && z.id === body.zoneId && z.active
-      );
-      if (zone) {
-        zoneId = zone.id;
-        zoneName = zone.name;
-        deliveryFee = Number(zone.fee || 0);
+      if (matchedZone) {
+        zoneId = matchedZone.id;
+        zoneGovernorate = matchedZone.governorate || undefined;
+        zoneDistrict = matchedZone.district || undefined;
+        zoneVillage = matchedZone.village || matchedZone.name;
+        zoneName = [zoneGovernorate, zoneDistrict, zoneVillage].filter(Boolean).join(' - ') || matchedZone.name;
+        deliveryFee = Number(matchedZone.fee || 0);
       }
-      if (settings.freeDeliveryThreshold > 0 && afterOfferSubtotal >= settings.freeDeliveryThreshold) {
+      const zoneFreeThreshold = Number(matchedZone?.freeDeliveryThreshold || 0);
+      const effectiveFreeThreshold =
+        zoneFreeThreshold > 0 ? zoneFreeThreshold : Number(settings.freeDeliveryThreshold || 0);
+      if (effectiveFreeThreshold > 0 && afterOfferSubtotal >= effectiveFreeThreshold) {
         deliveryFee = 0;
       }
     }
@@ -2542,6 +2850,9 @@ async function startServer() {
       fulfillmentType,
       zoneId,
       zoneName,
+      zoneGovernorate,
+      zoneDistrict,
+      zoneVillage,
       address: body.address ? String(body.address).trim().slice(0, 300) : undefined,
       paymentMethodId,
       paymentMethod,

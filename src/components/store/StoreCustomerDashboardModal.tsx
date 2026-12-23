@@ -31,12 +31,17 @@ import type {
 } from '../../types/pos';
 import { formatDateTimeEn } from '../../utils/formatters';
 import { sanitizeWhatsAppDigits } from '../../utils/storeHelpers';
+import { CascadingGeoPicker } from '../ui/CascadingGeoPicker';
+import { formatGeoPath, resolveEntityGeo } from '../../utils/deliveryHelpers';
 
 export interface DashboardCustomer {
   id: string;
   name: string;
   phone: string;
   email: string;
+  governorate?: string;
+  district?: string;
+  village?: string;
   address: string;
   zoneId: string;
   savedAddresses?: StoreCustomerAddress[];
@@ -123,7 +128,12 @@ export const StoreCustomerDashboardModal: React.FC<StoreCustomerDashboardModalPr
   const [showAddrForm, setShowAddrForm] = useState(false);
   const [addrLabel, setAddrLabel] = useState('المنزل');
   const [addrText, setAddrText] = useState('');
-  const [addrZoneId, setAddrZoneId] = useState('');
+  const [addrGeo, setAddrGeo] = useState({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
   const [addrNotes, setAddrNotes] = useState('');
   const [addrIsDefault, setAddrIsDefault] = useState(false);
   const [addrSaving, setAddrSaving] = useState(false);
@@ -162,6 +172,9 @@ export const StoreCustomerDashboardModal: React.FC<StoreCustomerDashboardModalPr
         {
           id: 'addr_default',
           label: 'العنوان الافتراضي',
+          governorate: customer.governorate || '',
+          district: customer.district || '',
+          village: customer.village || '',
           address: customer.address,
           zoneId: customer.zoneId || '',
           isDefault: true,
@@ -169,7 +182,7 @@ export const StoreCustomerDashboardModal: React.FC<StoreCustomerDashboardModalPr
       ];
     }
     return [];
-  }, [customer.address, customer.savedAddresses, customer.zoneId]);
+  }, [customer.address, customer.district, customer.governorate, customer.savedAddresses, customer.village, customer.zoneId]);
 
   const authHeaders = useCallback(
     () => ({
@@ -287,7 +300,13 @@ export const StoreCustomerDashboardModal: React.FC<StoreCustomerDashboardModalPr
     setEditingAddrId(null);
     setAddrLabel('المنزل');
     setAddrText('');
-    setAddrZoneId(branchZones[0]?.id || '');
+    const defZone = branchZones[0];
+    setAddrGeo({
+      governorate: defZone?.governorate || '',
+      district: defZone?.district || '',
+      village: defZone?.village || defZone?.name || '',
+      deliveryZoneId: defZone?.id || '',
+    });
     setAddrNotes('');
     setAddrIsDefault(savedAddresses.length === 0);
     setShowAddrForm(true);
@@ -297,7 +316,13 @@ export const StoreCustomerDashboardModal: React.FC<StoreCustomerDashboardModalPr
     setEditingAddrId(addr.id);
     setAddrLabel(addr.label);
     setAddrText(addr.address);
-    setAddrZoneId(addr.zoneId || '');
+    const resolved = resolveEntityGeo(addr, branchZones);
+    setAddrGeo({
+      governorate: resolved.governorate,
+      district: resolved.district,
+      village: resolved.village,
+      deliveryZoneId: resolved.deliveryZoneId,
+    });
     setAddrNotes(addr.notes || '');
     setAddrIsDefault(Boolean(addr.isDefault));
     setShowAddrForm(true);
@@ -312,8 +337,11 @@ export const StoreCustomerDashboardModal: React.FC<StoreCustomerDashboardModalPr
     const newItem: StoreCustomerAddress = {
       id: editingAddrId || `addr_${Date.now().toString(36)}`,
       label: addrLabel.trim() || 'عنوان',
+      governorate: addrGeo.governorate || '',
+      district: addrGeo.district || '',
+      village: addrGeo.village || '',
       address: addrText.trim(),
-      zoneId: addrZoneId || '',
+      zoneId: addrGeo.deliveryZoneId || '',
       notes: addrNotes.trim(),
       isDefault: addrIsDefault,
     };
@@ -904,7 +932,7 @@ export const StoreCustomerDashboardModal: React.FC<StoreCustomerDashboardModalPr
                   onSubmit={handleSubmitAddress}
                   className="rounded-2xl border border-teal-200 dark:border-teal-900 bg-teal-50/40 dark:bg-teal-950/20 p-4 space-y-3"
                 >
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-3">
                     <div>
                       <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
                         تسمية العنوان
@@ -921,22 +949,19 @@ export const StoreCustomerDashboardModal: React.FC<StoreCustomerDashboardModalPr
                       </select>
                     </div>
                     {branchZones.length > 0 && (
-                      <div>
-                        <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
-                          منطقة التوصيل
-                        </label>
-                        <select
-                          value={addrZoneId}
-                          onChange={(e) => setAddrZoneId(e.target.value)}
-                          className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                        >
-                          <option value="">اختر المنطقة</option>
-                          {branchZones.map((z) => (
-                            <option key={z.id} value={z.id}>
-                              {z.name} ({formatPrice(z.fee)})
-                            </option>
-                          ))}
-                        </select>
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/60 p-3 space-y-2">
+                        <div className="font-semibold text-slate-700 dark:text-slate-300">
+                          المنطقة الجغرافية (المحافظة ← المركز/المدينة ← القرية/المنطقة)
+                        </div>
+                        <CascadingGeoPicker
+                          zones={branchZones}
+                          activeOnly
+                          compact
+                          showFeeInVillage
+                          formatPrice={formatPrice}
+                          value={addrGeo}
+                          onChange={setAddrGeo}
+                        />
                       </div>
                     )}
                   </div>
@@ -1004,7 +1029,8 @@ export const StoreCustomerDashboardModal: React.FC<StoreCustomerDashboardModalPr
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {savedAddresses.map((addr) => {
-                    const zoneName = zoneNameById(addr.zoneId);
+                    const resolved = resolveEntityGeo(addr, branchZones);
+                    const zonePath = formatGeoPath(resolved) || zoneNameById(addr.zoneId);
                     return (
                       <div
                         key={addr.id}
@@ -1027,8 +1053,8 @@ export const StoreCustomerDashboardModal: React.FC<StoreCustomerDashboardModalPr
                               </span>
                             )}
                           </div>
-                          {zoneName && (
-                            <div className="text-[11px] font-semibold text-slate-500">{zoneName}</div>
+                          {zonePath && (
+                            <div className="text-[11px] font-semibold text-teal-700 dark:text-teal-400">{zonePath}</div>
                           )}
                           <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                             {addr.address}

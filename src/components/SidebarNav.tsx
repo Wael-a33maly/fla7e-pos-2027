@@ -31,6 +31,7 @@ import {
   Landmark,
   Layers,
   LayoutDashboard,
+  MapPin,
   Package,
   Pin,
   Printer,
@@ -857,6 +858,15 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         permission: 'catalog.manage',
       },
       {
+        id: 'cat_delivery_zones',
+        tab: 'catalog',
+        subTab: 'delivery_zones',
+        label: 'مناطق ورسوم التوصيل',
+        keywords: 'delivery zone منطقة مناطق توصيل رسوم متجر',
+        icon: MapPin,
+        anyPermissions: ['catalog.manage', 'store.delivery'],
+      },
+      {
         id: 'cat_customers',
         tab: 'catalog',
         subTab: 'customers',
@@ -1168,6 +1178,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     products,
     shifts,
     salesReps,
+    storeDeliveryZones,
     notifications,
     unacceptedNewStoreOrdersCount,
     canAccessRecord,
@@ -1308,6 +1319,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       shifts: shifts.filter((s) => canAccessRecord({ userId: s.userId, branchId: s.branchId })),
       salesReps,
       salesRepCommissionSchemes: currentTenant.settings.salesRepCommissionSchemes,
+      storeDeliveryZones,
       decimals: currentTenant.settings.decimals,
     });
     return {
@@ -1334,6 +1346,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     purchases,
     salesReps,
     shifts,
+    storeDeliveryZones,
     suppliers,
     warehouseInvoices,
   ]);

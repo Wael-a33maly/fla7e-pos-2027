@@ -7,6 +7,7 @@ import {
   FileEdit,
   FilePlus2,
   Layers,
+  MapPin,
   Plus,
   Printer,
   Receipt,
@@ -34,6 +35,7 @@ import {
 } from '../utils/installmentsEngine';
 import { getEffectiveTaxRate } from '../utils/accountingCore';
 import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
+import { formatGeoPath, matchesGeoFilter, resolveEntityGeo } from '../utils/deliveryHelpers';
 import { buildWhatsAppShareUrl } from '../utils/shareDocument';
 import {
   InstallmentPrintModal,
@@ -45,6 +47,7 @@ import {
   BulkInstallmentReceiptsModal,
   BulkReceiptEntry,
 } from './installments/BulkInstallmentReceiptsModal';
+import { CascadingGeoPicker, CascadingGeoValue } from './ui/CascadingGeoPicker';
 import { SearchablePicker } from './ui/SearchablePicker';
 
 type InstallmentsSubPage =
@@ -158,6 +161,7 @@ export const InstallmentsView: React.FC = () => {
     invoices,
     customers,
     salesReps,
+    storeDeliveryZones,
     formatMoney,
     notifyToast,
     can,
@@ -189,6 +193,12 @@ export const InstallmentsView: React.FC = () => {
 
   // Shared UI filters
   const [searchQuery, setSearchQuery] = useState('');
+  const [geoFilter, setGeoFilter] = useState<CascadingGeoValue>({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
   const [planStatusFilter, setPlanStatusFilter] = useState<'all' | 'active' | 'completed' | 'cancelled'>('all');
   const [selectedRepFilter, setSelectedRepFilter] = useState<string>('all');
   const [selectedCustomerFilter, setSelectedCustomerFilter] = useState<string>('all');
@@ -219,6 +229,12 @@ export const InstallmentsView: React.FC = () => {
   const [newCustPhone, setNewCustPhone] = useState('');
   const [newCustAccNo, setNewCustAccNo] = useState('');
   const [newCustAddress, setNewCustAddress] = useState('');
+  const [newCustGeo, setNewCustGeo] = useState<CascadingGeoValue>({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
 
   // Standalone Installment Invoice Form state
   const [invDate, setInvDate] = useState(() => getTodayIsoDate());
@@ -299,16 +315,52 @@ export const InstallmentsView: React.FC = () => {
     });
   }, [currentBranch.id, currentTenant.id, customers, installmentPlans, isSalesRep, isSuperAdmin, linkedSalesRepId]);
 
+  const resolvePlanGeo = (plan: InstallmentPlan) => {
+    const cust = customers.find((c) => c.id === plan.customerId);
+    return resolveEntityGeo(
+      {
+        deliveryZoneId: plan.customerDeliveryZoneId || cust?.deliveryZoneId,
+        governorate: plan.customerGovernorate || cust?.governorate,
+        district: plan.customerDistrict || cust?.district,
+        village: plan.customerVillage || cust?.village,
+        address: plan.customerAddress || cust?.address,
+      },
+      storeDeliveryZones
+    );
+  };
+
+  const hasGeoFilter = Boolean(
+    geoFilter.governorate || geoFilter.district || geoFilter.village || geoFilter.deliveryZoneId
+  );
+
+  const geoScopedPlans = useMemo(() => {
+    if (!hasGeoFilter) return scopedPlans;
+    return scopedPlans.filter((p) => {
+      const cust = customers.find((c) => c.id === p.customerId);
+      return matchesGeoFilter(
+        {
+          deliveryZoneId: p.customerDeliveryZoneId || cust?.deliveryZoneId,
+          governorate: p.customerGovernorate || cust?.governorate,
+          district: p.customerDistrict || cust?.district,
+          village: p.customerVillage || cust?.village,
+          address: p.customerAddress || cust?.address,
+        },
+        geoFilter,
+        storeDeliveryZones
+      );
+    });
+  }, [customers, geoFilter, hasGeoFilter, scopedPlans, storeDeliveryZones]);
+
   const reports = useMemo(
     () =>
-      buildInstallmentReports(scopedPlans, {
+      buildInstallmentReports(geoScopedPlans, {
         month: selectedMonth,
         dateFrom,
         dateTo,
         decimals,
         salesReps,
       }),
-    [dateFrom, dateTo, decimals, salesReps, scopedPlans, selectedMonth]
+    [dateFrom, dateTo, decimals, geoScopedPlans, salesReps, selectedMonth]
   );
 
   // Overdue aging buckets
@@ -491,6 +543,10 @@ export const InstallmentsView: React.FC = () => {
       name: newCustName.trim(),
       phone: newCustPhone.trim(),
       accountNumber: newCustAccNo.trim() || undefined,
+      deliveryZoneId: newCustGeo.deliveryZoneId || undefined,
+      governorate: newCustGeo.governorate || undefined,
+      district: newCustGeo.district || undefined,
+      village: newCustGeo.village || undefined,
       address: newCustAddress.trim() || undefined,
       loyaltyPoints: 0,
       totalSpent: 0,
@@ -502,6 +558,7 @@ export const InstallmentsView: React.FC = () => {
     setNewCustPhone('');
     setNewCustAccNo('');
     setNewCustAddress('');
+    setNewCustGeo({ governorate: '', district: '', village: '', deliveryZoneId: '' });
     setShowAddCustModal(false);
   };
 
@@ -601,7 +658,7 @@ export const InstallmentsView: React.FC = () => {
 
   const filteredPlans = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return scopedPlans.filter((p) => {
+    return geoScopedPlans.filter((p) => {
       if (planStatusFilter !== 'all' && p.status !== planStatusFilter) return false;
       if (selectedCustomerFilter !== 'all' && p.customerId !== selectedCustomerFilter) return false;
       if (selectedRepFilter !== 'all') {
@@ -609,19 +666,22 @@ export const InstallmentsView: React.FC = () => {
         if (key !== selectedRepFilter) return false;
       }
       if (!q) return true;
+      const geo = resolvePlanGeo(p);
       return (
         p.planNumber.toLowerCase().includes(q) ||
         p.invoiceNumber.toLowerCase().includes(q) ||
         p.customerName.toLowerCase().includes(q) ||
         (p.customerPhone || '').toLowerCase().includes(q) ||
-        (p.salesRepName || '').toLowerCase().includes(q)
+        (p.salesRepName || '').toLowerCase().includes(q) ||
+        formatGeoPath(geo).toLowerCase().includes(q) ||
+        geo.address.toLowerCase().includes(q)
       );
     });
-  }, [planStatusFilter, scopedPlans, searchQuery, selectedCustomerFilter, selectedRepFilter]);
+  }, [customers, geoScopedPlans, planStatusFilter, searchQuery, selectedCustomerFilter, selectedRepFilter, storeDeliveryZones]);
 
   const activePlans = useMemo(
-    () => scopedPlans.filter((p) => p.status === 'active'),
-    [scopedPlans]
+    () => geoScopedPlans.filter((p) => p.status === 'active'),
+    [geoScopedPlans]
   );
 
   // Flattened all-installments rows across ALL plans, customers, and sales reps for Collect screen
@@ -642,7 +702,7 @@ export const InstallmentsView: React.FC = () => {
       branchName: string;
     }> = [];
 
-    for (const plan of scopedPlans) {
+    for (const plan of geoScopedPlans) {
       if (plan.status === 'cancelled') continue;
       if (isSuperAdmin && collectBranchFilter !== 'all' && plan.branchId !== collectBranchFilter) {
         continue;
@@ -656,6 +716,8 @@ export const InstallmentsView: React.FC = () => {
       }
       const repObj = plan.salesRepId ? salesReps.find((r) => r.id === plan.salesRepId) : undefined;
       const branchName = branches.find((b) => b.id === plan.branchId)?.name || '';
+      const planGeo = resolvePlanGeo(plan);
+      const planGeoText = formatGeoPath(planGeo);
 
       for (const item of plan.installments) {
         const st = getInstallmentComputedStatus(item, todayIso);
@@ -683,6 +745,8 @@ export const InstallmentsView: React.FC = () => {
             plan.salesRepName,
             voucherNumber,
             branchName,
+            planGeoText,
+            planGeo.address,
             getInstallmentSequenceLabel(item.number, plan.installmentCount),
           ]
             .filter(Boolean)
@@ -723,12 +787,14 @@ export const InstallmentsView: React.FC = () => {
     collectDueFrom,
     collectDueTo,
     collectStatusFilter,
+    customers,
+    geoScopedPlans,
     isSuperAdmin,
     salesReps,
-    scopedPlans,
     searchQuery,
     selectedCustomerFilter,
     selectedRepFilter,
+    storeDeliveryZones,
   ]);
 
   const getRowPayValueStr = (key: string, remaining: number): string => {
@@ -993,6 +1059,38 @@ export const InstallmentsView: React.FC = () => {
               مستحق هذا الشهر: {reports.totals.dueMonthCount} قسط
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Shared 3-Level Delivery Area Filter (Governorate -> District -> Village) */}
+      {page !== 'invoice' && page !== 'create' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl px-4 py-3 flex flex-col lg:flex-row lg:items-center gap-3 print:hidden">
+          <div className="flex items-center gap-2 text-xs font-extrabold text-teal-800 dark:text-teal-300 shrink-0">
+            <MapPin className="w-4 h-4 text-teal-600 shrink-0" />
+            <span>تصفية الأقساط بالمنطقة:</span>
+          </div>
+          <CascadingGeoPicker
+            zones={storeDeliveryZones}
+            hierarchy={currentTenant.settings.deliveryHierarchy}
+            mode="filter"
+            compact
+            showLabels={false}
+            value={geoFilter}
+            onChange={setGeoFilter}
+            className="flex-1"
+          />
+          {hasGeoFilter && (
+            <button
+              type="button"
+              onClick={() =>
+                setGeoFilter({ governorate: '', district: '', village: '', deliveryZoneId: '' })
+              }
+              className="px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 text-xs font-bold hover:bg-rose-50 dark:hover:bg-rose-950/30 inline-flex items-center gap-1 shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>كل المناطق</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -1599,6 +1697,8 @@ export const InstallmentsView: React.FC = () => {
                         ? Math.min(100, Math.round((p.totalPaidInstallments / p.financedAmount) * 100))
                         : 100;
                     const nextItem = getNextUnpaidInstallment(p);
+                    const planGeo = resolvePlanGeo(p);
+                    const planGeoStr = formatGeoPath(planGeo);
                     return (
                       <tr key={p.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                         <td className="py-3 px-3">
@@ -1614,6 +1714,13 @@ export const InstallmentsView: React.FC = () => {
                           <div className="text-[11px] text-slate-500">
                             {p.salesRepName || 'بدون مندوب'}
                           </div>
+                          {(planGeoStr || planGeo.address) && (
+                            <div className="text-[10.5px] text-teal-700 dark:text-teal-400 truncate max-w-[220px]">
+                              {planGeoStr}
+                              {planGeoStr && planGeo.address ? ' · ' : ''}
+                              {planGeo.address}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3 tabular-nums">
                           <div className="font-bold">{formatMoney(p.totalAmount)}</div>
@@ -2783,13 +2890,22 @@ export const InstallmentsView: React.FC = () => {
                         </td>
                       </tr>
                     ) : (
-                      rows.map((r) => (
+                      rows.map((r) => {
+                        const rowPlan = geoScopedPlans.find((p) => p.id === r.planId);
+                        const rowGeo = rowPlan ? resolvePlanGeo(rowPlan) : null;
+                        const rowGeoStr = rowGeo ? formatGeoPath(rowGeo) : '';
+                        return (
                         <tr key={`${r.planId}-${r.installmentNumber}`}>
                           <td className="py-2.5 px-3">
                             <div className="font-bold">{r.customerName}</div>
                             <div className="text-[11px] text-slate-500">
                               {r.planNumber} · {r.invoiceNumber}
                             </div>
+                            {rowGeoStr && (
+                              <div className="text-[10.5px] text-teal-700 dark:text-teal-400">
+                                {rowGeoStr}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3">{r.salesRepName}</td>
                           <td className="py-2.5 px-3 font-bold">{r.sequenceLabel}</td>
@@ -2835,7 +2951,8 @@ export const InstallmentsView: React.FC = () => {
                             </div>
                           </td>
                         </tr>
-                      ))
+                        );
+                      })
                     )}
                   </tbody>
                   {rows.length > 0 && (
@@ -3652,11 +3769,23 @@ export const InstallmentsView: React.FC = () => {
               </div>
             </div>
             <div>
-              <label className="block mb-1 font-bold">العنوان</label>
+              <CascadingGeoPicker
+                zones={storeDeliveryZones}
+                hierarchy={currentTenant.settings.deliveryHierarchy}
+                branchId={invBranchId}
+                mode="select"
+                compact
+                value={newCustGeo}
+                onChange={setNewCustGeo}
+              />
+            </div>
+            <div>
+              <label className="block mb-1 font-bold">العنوان التفصيلي (الشارع / المعلم)</label>
               <input
                 type="text"
                 value={newCustAddress}
                 onChange={(e) => setNewCustAddress(e.target.value)}
+                placeholder="اسم الشارع، رقم المنزل أو أقرب معلم..."
                 className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               />
             </div>

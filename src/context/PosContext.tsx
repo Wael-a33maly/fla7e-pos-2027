@@ -211,7 +211,15 @@ interface PosContextValue {
   addQuickCustomer: (
     name: string,
     phone: string,
-    extra?: { accountNumber?: string; address?: string; salesRepId?: string }
+    extra?: {
+      accountNumber?: string;
+      address?: string;
+      governorate?: string;
+      district?: string;
+      village?: string;
+      deliveryZoneId?: string;
+      salesRepId?: string;
+    }
   ) => Customer;
   upsertCustomer: (customer: Customer) => void;
   deleteCustomer: (customerId: string) => void;
@@ -397,6 +405,7 @@ interface PosContextValue {
   upsertStoreCoupon: (coupon: StoreCoupon) => void;
   deleteStoreCoupon: (id: string) => void;
   upsertStoreDeliveryZone: (zone: StoreDeliveryZone) => void;
+  importStoreDeliveryZonesBulk: (zones: StoreDeliveryZone[], stats?: { added: number; updated: number }) => void;
   deleteStoreDeliveryZone: (id: string) => void;
   upsertStoreDriver: (driver: StoreDriver) => void;
   deleteStoreDriver: (id: string) => void;
@@ -745,6 +754,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...raw,
       settings: {
         ...raw.settings,
+        allowNegativeStock: raw.settings.allowNegativeStock ?? true,
+        installmentsEnabled: raw.settings.installmentsEnabled ?? true,
         invoiceSystemMode: raw.settings.invoiceSystemMode || 'thermal_only',
         defaultPrintFormat: raw.settings.defaultPrintFormat || 'thermal',
         invoicePrintTemplates: mergeInvoicePrintTemplates(raw.settings.invoicePrintTemplates),
@@ -2056,15 +2067,30 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (
       name: string,
       phone: string,
-      extra?: { accountNumber?: string; address?: string; salesRepId?: string }
+      extra?: {
+        accountNumber?: string;
+        address?: string;
+        governorate?: string;
+        district?: string;
+        village?: string;
+        deliveryZoneId?: string;
+        salesRepId?: string;
+      }
     ): Customer => {
       const assignedRep = extra?.salesRepId ? salesReps.find((r) => r.id === extra.salesRepId) : undefined;
+      const matchedZone = extra?.deliveryZoneId
+        ? storeDeliveryZones.find((z) => z.id === extra.deliveryZoneId)
+        : undefined;
       const c: Customer = {
         id: `cus_${Date.now().toString(36)}`,
         tenantId: currentTenant.id,
         name,
         phone,
         accountNumber: extra?.accountNumber?.trim() || `120301-${String(customers.length + 1).padStart(3, '0')}`,
+        governorate: extra?.governorate?.trim() || matchedZone?.governorate || undefined,
+        district: extra?.district?.trim() || matchedZone?.district || undefined,
+        village: extra?.village?.trim() || matchedZone?.village || matchedZone?.name || undefined,
+        deliveryZoneId: matchedZone?.id || extra?.deliveryZoneId?.trim() || undefined,
         address: extra?.address?.trim() || undefined,
         salesRepId: assignedRep?.id,
         salesRepName: assignedRep?.name,
@@ -2079,7 +2105,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       notifyToast('success', `تمت إضافة العميل ${name}`);
       return c;
     },
-    [currentTenant.id, customers, notifyToast, persistSnapshotToServer, salesReps]
+    [currentTenant.id, customers, notifyToast, persistSnapshotToServer, salesReps, storeDeliveryZones]
   );
 
   const upsertCustomer = useCallback(
@@ -2089,18 +2115,47 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
       const rep = customer.salesRepId ? salesReps.find((r) => r.id === customer.salesRepId) : undefined;
+      const matchedZone = customer.deliveryZoneId
+        ? storeDeliveryZones.find((z) => z.id === customer.deliveryZoneId)
+        : undefined;
       const normalized: Customer = {
         ...customer,
+        governorate: customer.governorate?.trim() || matchedZone?.governorate || undefined,
+        district: customer.district?.trim() || matchedZone?.district || undefined,
+        village: customer.village?.trim() || matchedZone?.village || matchedZone?.name || undefined,
+        deliveryZoneId: matchedZone?.id || customer.deliveryZoneId || undefined,
         salesRepName: rep?.name || customer.salesRepName,
       };
       const exists = customers.some((c) => c.id === normalized.id);
       const next = exists ? customers.map((c) => (c.id === normalized.id ? normalized : c)) : [normalized, ...customers];
       setCustomers(next);
       offlineDb.customers.put(normalized).catch(() => {});
-      persistSnapshotToServer({ customers: next });
+
+      const affectedPlans = installmentPlans.filter((p) => p.customerId === normalized.id);
+      if (affectedPlans.length > 0) {
+        const nextPlans = installmentPlans.map((p) =>
+          p.customerId === normalized.id
+            ? {
+                ...p,
+                customerName: normalized.name,
+                customerPhone: normalized.phone,
+                customerAccountNumber: normalized.accountNumber,
+                customerGovernorate: normalized.governorate,
+                customerDistrict: normalized.district,
+                customerVillage: normalized.village,
+                customerDeliveryZoneId: normalized.deliveryZoneId,
+                customerAddress: normalized.address,
+              }
+            : p
+        );
+        setInstallmentPlans(nextPlans);
+        persistSnapshotToServer({ customers: next, installmentPlans: nextPlans });
+      } else {
+        persistSnapshotToServer({ customers: next });
+      }
       notifyToast('success', exists ? 'تم تحديث بيانات العميل.' : 'تمت إضافة العميل بنجاح.');
     },
-    [can, customers, notifyToast, persistSnapshotToServer, salesReps]
+    [can, customers, installmentPlans, notifyToast, persistSnapshotToServer, salesReps, storeDeliveryZones]
   );
 
   const deleteCustomer = useCallback(
@@ -2948,6 +3003,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         customerName: inv.customerName || cust?.name || 'عميل',
         customerPhone: cust?.phone,
         customerAccountNumber: cust?.accountNumber,
+        customerGovernorate: cust?.governorate,
+        customerDistrict: cust?.district,
+        customerVillage: cust?.village,
+        customerDeliveryZoneId: cust?.deliveryZoneId,
+        customerAddress: cust?.address,
         salesRepId: repId,
         salesRepName: repName,
         salesRepPhone: repObj?.phone,
@@ -3308,6 +3368,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         customerName: cust.name,
         customerPhone: cust.phone,
         customerAccountNumber: cust.accountNumber,
+        customerGovernorate: cust.governorate,
+        customerDistrict: cust.district,
+        customerVillage: cust.village,
+        customerDeliveryZoneId: cust.deliveryZoneId,
+        customerAddress: cust.address,
         salesRepId: repId,
         salesRepName: repName,
         salesRepPhone: repObj?.phone,
@@ -4166,6 +4231,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         customerName: nextCust.name,
         customerPhone: nextCust.phone,
         customerAccountNumber: nextCust.accountNumber,
+        customerGovernorate: nextCust.governorate,
+        customerDistrict: nextCust.district,
+        customerVillage: nextCust.village,
+        customerDeliveryZoneId: nextCust.deliveryZoneId,
+        customerAddress: nextCust.address,
         productFixedCommissionTotal: computeItemsFixedCommission(
           isStandalone ? nextItems : inv.items,
           nextProducts,
@@ -5630,25 +5700,150 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const upsertStoreDeliveryZone = useCallback(
     (zone: StoreDeliveryZone) => {
-      const exists = storeDeliveryZones.some((z) => z.id === zone.id);
+      if (!isSuperAdmin && !can('catalog.manage') && !can('store.delivery')) {
+        notifyToast('error', 'ليست لديك صلاحية إدارة مناطق التوصيل.');
+        return;
+      }
+      if (!isSuperAdmin && currentUser.branchId !== 'all' && zone.branchId !== currentUser.branchId) {
+        notifyToast('error', 'لا يمكنك إنشاء أو تعديل منطقة توصيل لفرع آخر.');
+        return;
+      }
+      const cleanVillage = (zone.village || zone.name || '').trim();
+      const enriched: StoreDeliveryZone = {
+        ...zone,
+        village: cleanVillage,
+        name: cleanVillage || zone.name,
+        governorate: zone.governorate?.trim() || undefined,
+        district: zone.district?.trim() || undefined,
+        accountId: 'coa_320104_del',
+        accountCode: '320104',
+        accountName:
+          zone.accountName || 'إيرادات التوصيل والشحن (المتجر الإلكتروني)',
+        updatedAt: new Date().toISOString(),
+      };
+      const exists = storeDeliveryZones.some((z) => z.id === enriched.id);
       const next = exists
-        ? storeDeliveryZones.map((z) => (z.id === zone.id ? zone : z))
-        : [...storeDeliveryZones, zone];
+        ? storeDeliveryZones.map((z) => (z.id === enriched.id ? enriched : z))
+        : [...storeDeliveryZones, enriched];
       setStoreDeliveryZones(next);
       persistSnapshotToServer({ storeDeliveryZones: next });
+      if (isOnline && currentUserId && sessionIdRef.current) {
+        const scopedZones =
+          !isSuperAdmin && currentUser.branchId !== 'all'
+            ? next.filter((z) => z.branchId === currentUser.branchId)
+            : next;
+        fetch('/api/v1/delivery-zones', {
+          method: 'PUT',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            zones: scopedZones,
+            branchId: !isSuperAdmin && currentUser.branchId !== 'all' ? currentUser.branchId : undefined,
+          }),
+        }).catch(() => {});
+      }
       notifyToast('success', exists ? 'تم تحديث منطقة التوصيل.' : 'تمت إضافة منطقة التوصيل.');
     },
-    [notifyToast, persistSnapshotToServer, storeDeliveryZones]
+    [
+      can,
+      currentUser.branchId,
+      currentUserId,
+      getAuthHeaders,
+      isOnline,
+      isSuperAdmin,
+      notifyToast,
+      persistSnapshotToServer,
+      storeDeliveryZones,
+    ]
+  );
+
+  const importStoreDeliveryZonesBulk = useCallback(
+    (nextZones: StoreDeliveryZone[], stats?: { added: number; updated: number }) => {
+      if (!isSuperAdmin && !can('catalog.manage') && !can('store.delivery')) {
+        notifyToast('error', 'ليست لديك صلاحية استيراد مناطق التوصيل.');
+        return;
+      }
+      const stamped = nextZones.map((z) => ({
+        ...z,
+        tenantId: currentTenant.id,
+        accountId: 'coa_320104_del',
+        accountCode: '320104',
+        accountName: z.accountName || 'إيرادات التوصيل والشحن (المتجر الإلكتروني)',
+        updatedAt: z.updatedAt || new Date().toISOString(),
+      }));
+      const finalZones =
+        !isSuperAdmin && currentUser.branchId !== 'all'
+          ? [
+              ...storeDeliveryZones.filter((z) => z.branchId !== currentUser.branchId),
+              ...stamped.filter((z) => z.branchId === currentUser.branchId),
+            ]
+          : stamped;
+      setStoreDeliveryZones(finalZones);
+      persistSnapshotToServer({ storeDeliveryZones: finalZones });
+      if (isOnline && currentUserId && sessionIdRef.current) {
+        const scopedZones =
+          !isSuperAdmin && currentUser.branchId !== 'all'
+            ? finalZones.filter((z) => z.branchId === currentUser.branchId)
+            : finalZones;
+        fetch('/api/v1/delivery-zones', {
+          method: 'PUT',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            zones: scopedZones,
+            branchId: !isSuperAdmin && currentUser.branchId !== 'all' ? currentUser.branchId : undefined,
+          }),
+        }).catch(() => {});
+      }
+      const added = stats?.added ?? 0;
+      const updated = stats?.updated ?? 0;
+      notifyToast('success', `تم استيراد مناطق التوصيل بنجاح (جديد: ${added} · محدّث: ${updated}).`);
+    },
+    [
+      can,
+      currentTenant.id,
+      currentUser.branchId,
+      currentUserId,
+      getAuthHeaders,
+      isOnline,
+      isSuperAdmin,
+      notifyToast,
+      persistSnapshotToServer,
+      storeDeliveryZones,
+    ]
   );
 
   const deleteStoreDeliveryZone = useCallback(
     (id: string) => {
+      if (!isSuperAdmin && !can('catalog.manage') && !can('store.delivery')) {
+        notifyToast('error', 'ليست لديك صلاحية حذف مناطق التوصيل.');
+        return;
+      }
+      const target = storeDeliveryZones.find((z) => z.id === id);
+      if (target && !isSuperAdmin && currentUser.branchId !== 'all' && target.branchId !== currentUser.branchId) {
+        notifyToast('error', 'لا يمكنك حذف منطقة توصيل تتبع فرعاً آخر.');
+        return;
+      }
       const next = storeDeliveryZones.filter((z) => z.id !== id);
       setStoreDeliveryZones(next);
       persistSnapshotToServer({ storeDeliveryZones: next });
+      if (isOnline && currentUserId && sessionIdRef.current) {
+        fetch(`/api/v1/delivery-zones/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: getAuthHeaders(),
+        }).catch(() => {});
+      }
       notifyToast('info', 'تم حذف منطقة التوصيل.');
     },
-    [notifyToast, persistSnapshotToServer, storeDeliveryZones]
+    [
+      can,
+      currentUser.branchId,
+      currentUserId,
+      getAuthHeaders,
+      isOnline,
+      isSuperAdmin,
+      notifyToast,
+      persistSnapshotToServer,
+      storeDeliveryZones,
+    ]
   );
 
   const upsertStoreDriver = useCallback(
@@ -5820,6 +6015,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
       const invoiceId = `inv_onl_${Date.now().toString(36)}`;
       const isActuallyPaid = effectivePayStatus === 'paid';
+      const matchedDeliveryZone = storeDeliveryZones.find(
+        (z) =>
+          (order.zoneId && z.id === order.zoneId) ||
+          (z.branchId === order.branchId && order.zoneName && z.name === order.zoneName)
+      );
       const newInvoice: Invoice = {
         id: invoiceId,
         uuid: uuidv4(),
@@ -5860,7 +6060,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         onlinePaymentMethod: order.paymentMethodLabel,
         deliveryFee: order.deliveryFee,
         deliveryDriverName: driver?.name || order.driverName,
-        deliveryZoneName: order.zoneName,
+        deliveryZoneId: order.zoneId || matchedDeliveryZone?.id,
+        deliveryZoneName: order.zoneName || matchedDeliveryZone?.name,
+        deliveryAccountId: 'coa_320104_del',
         couponCode: order.couponCode,
         invoiceNotes: `طلب متجر إلكتروني ${order.orderNumber} (${order.fulfillmentType === 'delivery' ? 'توصيل' : 'استلام من الفرع'})${isActuallyPaid ? '' : ' — غير محتسب مالياً حتى الدفع الفعلي'}`,
         createdOffline: false,
@@ -5961,6 +6163,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       persistSnapshotToServer,
       products,
       shifts,
+      storeDeliveryZones,
       storeDrivers,
       storeOrders,
       units,
@@ -6240,6 +6443,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     upsertStoreCoupon,
     deleteStoreCoupon,
     upsertStoreDeliveryZone,
+    importStoreDeliveryZonesBulk,
     deleteStoreDeliveryZone,
     upsertStoreDriver,
     deleteStoreDriver,

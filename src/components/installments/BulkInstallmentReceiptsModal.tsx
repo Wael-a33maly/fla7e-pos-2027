@@ -8,6 +8,7 @@ import {
   getTodayIsoDate,
   roundMoney,
 } from '../../utils/installmentsEngine';
+import { formatCustomerReceiptLocation } from '../../utils/deliveryHelpers';
 
 export interface BulkReceiptEntry {
   plan: InstallmentPlan;
@@ -28,7 +29,7 @@ export const BulkInstallmentReceiptsModal: React.FC<BulkInstallmentReceiptsModal
   entries,
   onClose,
 }) => {
-  const { currentTenant, branches, salesReps, formatMoney } = usePos();
+  const { currentTenant, branches, customers, salesReps, storeDeliveryZones, formatMoney } = usePos();
   const decimals = currentTenant.settings.decimals;
   const logoUrl = currentTenant.settings.logoDataUrl || '';
   const todayIso = getTodayIsoDate();
@@ -98,6 +99,17 @@ export const BulkInstallmentReceiptsModal: React.FC<BulkInstallmentReceiptsModal
           const remainingAfterThis = getRemainingAfterInstallment(plan, installmentNumber, decimals);
           const channelLabel = voucher.channel === 'bank' ? 'تحويل/بنكي' : 'نقدي';
           const needsPageBreak = index > 0 && index % 3 === 0;
+          const cust = customers.find((c) => c.id === plan.customerId);
+          const customerLoc = formatCustomerReceiptLocation(
+            {
+              deliveryZoneId: plan.customerDeliveryZoneId || cust?.deliveryZoneId,
+              governorate: plan.customerGovernorate || cust?.governorate,
+              district: plan.customerDistrict || cust?.district,
+              village: plan.customerVillage || cust?.village,
+              address: plan.customerAddress || cust?.address,
+            },
+            storeDeliveryZones
+          );
 
           return (
             <div
@@ -184,6 +196,13 @@ export const BulkInstallmentReceiptsModal: React.FC<BulkInstallmentReceiptsModal
                       </span>
                     )}
                   </div>
+                  {(customerLoc.geoPath || customerLoc.address) && (
+                    <div className="text-[10px] font-semibold text-slate-700 leading-tight mt-0.5 line-clamp-2">
+                      {customerLoc.geoPath && <span>{customerLoc.geoPath}</span>}
+                      {customerLoc.geoPath && customerLoc.address && <span> · </span>}
+                      {customerLoc.address && <span>{customerLoc.address}</span>}
+                    </div>
+                  )}
                 </div>
 
                 <div className="rounded-md border border-slate-400 bg-slate-50/80 px-3 py-2 flex flex-col justify-center">

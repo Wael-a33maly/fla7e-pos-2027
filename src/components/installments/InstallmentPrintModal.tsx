@@ -21,6 +21,7 @@ import {
   getTodayIsoDate,
 } from '../../utils/installmentsEngine';
 import { buildWhatsAppShareUrl, shareOrCopyText } from '../../utils/shareDocument';
+import { formatCustomerReceiptLocation } from '../../utils/deliveryHelpers';
 import { InstallmentPayModal } from './InstallmentPayModal';
 import { InstallmentEditModal } from './InstallmentEditModal';
 
@@ -73,7 +74,9 @@ export const InstallmentPrintModal: React.FC<InstallmentPrintModalProps> = ({
   const {
     currentTenant,
     branches,
+    customers,
     salesReps,
+    storeDeliveryZones,
     installmentPlans,
     formatMoney,
     notifyToast,
@@ -101,6 +104,20 @@ export const InstallmentPrintModal: React.FC<InstallmentPrintModalProps> = ({
     () => branches.find((b) => b.id === plan.branchId),
     [branches, plan.branchId]
   );
+
+  const customerLoc = useMemo(() => {
+    const cust = customers.find((c) => c.id === plan.customerId);
+    return formatCustomerReceiptLocation(
+      {
+        deliveryZoneId: plan.customerDeliveryZoneId || cust?.deliveryZoneId,
+        governorate: plan.customerGovernorate || cust?.governorate,
+        district: plan.customerDistrict || cust?.district,
+        village: plan.customerVillage || cust?.village,
+        address: plan.customerAddress || cust?.address,
+      },
+      storeDeliveryZones
+    );
+  }, [customers, plan, storeDeliveryZones]);
 
   const repInfo = useMemo(() => {
     const found = plan.salesRepId ? salesReps.find((r) => r.id === plan.salesRepId) : undefined;
@@ -357,6 +374,13 @@ export const InstallmentPrintModal: React.FC<InstallmentPrintModalProps> = ({
                 </span>
               )}
             </div>
+            {(customerLoc.geoPath || customerLoc.address) && (
+              <div className="text-[10px] font-semibold text-slate-700 leading-tight mt-0.5 line-clamp-2">
+                {customerLoc.geoPath && <span>{customerLoc.geoPath}</span>}
+                {customerLoc.geoPath && customerLoc.address && <span> · </span>}
+                {customerLoc.address && <span>{customerLoc.address}</span>}
+              </div>
+            )}
           </div>
 
           {/* Invoice & Plan Box */}
@@ -658,6 +682,13 @@ export const InstallmentPrintModal: React.FC<InstallmentPrintModalProps> = ({
                     {plan.customerPhone || 'بدون هاتف'}
                     {plan.customerAccountNumber ? ` · حساب: ${plan.customerAccountNumber}` : ''}
                   </div>
+                  {(customerLoc.geoPath || customerLoc.address) && (
+                    <div className="text-[10.5px] text-slate-700 mt-0.5 font-semibold">
+                      {customerLoc.geoPath}
+                      {customerLoc.geoPath && customerLoc.address ? ' · ' : ''}
+                      {customerLoc.address}
+                    </div>
+                  )}
                   {repInfo.name && (
                     <div className="text-[11px] text-slate-700 mt-0.5 font-semibold flex items-center gap-1.5 flex-wrap">
                       <span>المندوب: {repInfo.name}</span>

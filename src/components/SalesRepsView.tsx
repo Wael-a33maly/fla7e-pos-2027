@@ -10,10 +10,12 @@ import {
   FileSpreadsheet,
   Landmark,
   Layers,
+  MapPin,
   Pencil,
   Plus,
   Printer,
   Receipt,
+  RotateCcw,
   Search,
   Trash2,
   TrendingUp,
@@ -56,6 +58,8 @@ import { BarcodeSvg } from './BarcodeSvg';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { InvoicePrintDocument } from './InvoicePrintDocument';
 import { printDocument } from '../utils/print';
+import { CascadingGeoPicker, CascadingGeoValue } from './ui/CascadingGeoPicker';
+import { formatGeoPath, matchesGeoFilter, resolveEntityGeo } from '../utils/deliveryHelpers';
 
 type SalesRepSubTab =
   | 'sales_reps_dashboard'
@@ -109,6 +113,7 @@ export const SalesRepsView: React.FC = () => {
     salesReps,
     salesRepCommissionSchemes,
     installmentPlans,
+    storeDeliveryZones,
     upsertSalesRep,
     deleteSalesRep,
     upsertCommissionScheme,
@@ -154,6 +159,12 @@ export const SalesRepsView: React.FC = () => {
   const [repFilter, setRepFilter] = useState<string>('all');
   const effectiveRepFilter = isSalesRep ? linkedSalesRepId || '__none__' : repFilter;
   const [search, setSearch] = useState('');
+  const [repGeoFilter, setRepGeoFilter] = useState<CascadingGeoValue>({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
 
   // Cross-matrix & Invoice filters
   const [catFilter, setCatFilter] = useState<'all' | InvoiceCategory>('all');
@@ -173,6 +184,12 @@ export const SalesRepsView: React.FC = () => {
   const [repCommission, setRepCommission] = useState('0');
   const [repInstCollectionRate, setRepInstCollectionRate] = useState('0');
   const [repActive, setRepActive] = useState(true);
+  const [repGeo, setRepGeo] = useState<CascadingGeoValue>({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
   const [confirmDeleteRepId, setConfirmDeleteRepId] = useState<string | null>(null);
 
   // Commission Scheme Builder & Monthly Settlement State
@@ -315,6 +332,118 @@ export const SalesRepsView: React.FC = () => {
     [isSalesRep, linkedSalesRepId, salesReps]
   );
 
+  const customerById = useMemo(() => new Map(customers.map((c) => [c.id, c])), [customers]);
+  const repById = useMemo(() => new Map(salesReps.map((r) => [r.id, r])), [salesReps]);
+
+  const hasRepGeoFilter = Boolean(
+    repGeoFilter.governorate ||
+      repGeoFilter.district ||
+      repGeoFilter.village ||
+      repGeoFilter.deliveryZoneId
+  );
+
+  const matchesGeoEntity = (
+    customerId?: string | null,
+    zoneId?: string | null,
+    zoneName?: string | null,
+    salesRepId?: string | null
+  ): boolean => {
+    if (!hasRepGeoFilter) return true;
+    const cust = customerId ? customerById.get(customerId) : undefined;
+    if (cust && (cust.deliveryZoneId || cust.governorate || cust.district || cust.village)) {
+      return matchesGeoFilter(cust, repGeoFilter, storeDeliveryZones);
+    }
+    if (zoneId || zoneName) {
+      return matchesGeoFilter(
+        { deliveryZoneId: zoneId || undefined, zoneName: zoneName || undefined },
+        repGeoFilter,
+        storeDeliveryZones
+      );
+    }
+    if (salesRepId) {
+      const rep = repById.get(salesRepId);
+      if (rep && (rep.deliveryZoneId || rep.governorate || rep.district || rep.village)) {
+        return matchesGeoFilter(rep, repGeoFilter, storeDeliveryZones);
+      }
+    }
+    return false;
+  };
+
+  const geoFilteredCustomers = useMemo(() => {
+    if (!hasRepGeoFilter) return customers;
+    return customers.filter((c) => matchesGeoFilter(c, repGeoFilter, storeDeliveryZones));
+  }, [customers, hasRepGeoFilter, repGeoFilter, storeDeliveryZones]);
+
+  const geoFilteredInvoices = useMemo(() => {
+    if (!hasRepGeoFilter) return scopedInvoices;
+    return scopedInvoices.filter((inv) =>
+      matchesGeoEntity(inv.customerId, inv.deliveryZoneId, inv.deliveryZoneName, inv.salesRepId)
+    );
+  }, [customerById, hasRepGeoFilter, repById, repGeoFilter, scopedInvoices, storeDeliveryZones]);
+
+  const geoFilteredVouchers = useMemo(() => {
+    if (!hasRepGeoFilter) return scopedVouchers;
+    return scopedVouchers.filter((v) => {
+      const linkedInv =
+        (v.linkedInvoiceId ? scopedInvoices.find((i) => i.id === v.linkedInvoiceId) : undefined) ||
+        (v.referenceNo ? scopedInvoices.find((i) => i.invoiceNumber === v.referenceNo) : undefined);
+      return matchesGeoEntity(
+        v.partyType === 'customer' ? v.partyId : linkedInv?.customerId,
+        linkedInv?.deliveryZoneId,
+        linkedInv?.deliveryZoneName,
+        v.salesRepId || linkedInv?.salesRepId
+      );
+    });
+  }, [customerById, hasRepGeoFilter, repById, repGeoFilter, scopedInvoices, scopedVouchers, storeDeliveryZones]);
+
+  const geoFilteredPlans = useMemo(() => {
+    if (!hasRepGeoFilter) return scopedInstallmentPlans;
+    return scopedInstallmentPlans.filter((p) => {
+      const cust = customerById.get(p.customerId);
+      const hasPlanOrCustGeo = Boolean(
+        p.customerDeliveryZoneId ||
+          p.customerGovernorate ||
+          p.customerDistrict ||
+          p.customerVillage ||
+          cust?.deliveryZoneId ||
+          cust?.governorate ||
+          cust?.district ||
+          cust?.village
+      );
+      if (hasPlanOrCustGeo) {
+        return matchesGeoFilter(
+          {
+            deliveryZoneId: p.customerDeliveryZoneId || cust?.deliveryZoneId,
+            governorate: p.customerGovernorate || cust?.governorate,
+            district: p.customerDistrict || cust?.district,
+            village: p.customerVillage || cust?.village,
+          },
+          repGeoFilter,
+          storeDeliveryZones
+        );
+      }
+      const rep = p.salesRepId ? repById.get(p.salesRepId) : undefined;
+      return rep ? matchesGeoFilter(rep, repGeoFilter, storeDeliveryZones) : false;
+    });
+  }, [customerById, hasRepGeoFilter, repById, repGeoFilter, scopedInstallmentPlans, storeDeliveryZones]);
+
+  const geoFilteredReps = useMemo(() => {
+    if (!hasRepGeoFilter) return visibleSalesReps;
+    const activeRepIds = new Set<string>();
+    geoFilteredCustomers.forEach((c) => {
+      if (c.salesRepId) activeRepIds.add(c.salesRepId);
+    });
+    geoFilteredInvoices.forEach((inv) => {
+      if (inv.salesRepId) activeRepIds.add(inv.salesRepId);
+    });
+    geoFilteredVouchers.forEach((v) => {
+      if (v.salesRepId) activeRepIds.add(v.salesRepId);
+    });
+    return visibleSalesReps.filter(
+      (r) => matchesGeoFilter(r, repGeoFilter, storeDeliveryZones) || activeRepIds.has(r.id)
+    );
+  }, [geoFilteredCustomers, geoFilteredInvoices, geoFilteredVouchers, hasRepGeoFilter, repGeoFilter, storeDeliveryZones, visibleSalesReps]);
+
   const snapshot = useMemo(
     () =>
       computeAccountingSnapshot({
@@ -324,40 +453,42 @@ export const SalesRepsView: React.FC = () => {
         shiftClosingMode: 'closed_only',
         chartOfAccounts: currentTenant.settings.chartOfAccounts,
         branches,
-        customers,
-        invoices: scopedInvoices,
+        customers: geoFilteredCustomers,
+        invoices: geoFilteredInvoices,
         purchases: scopedPurchases,
         expenses: scopedExpenses,
         warehouseInvoices: scopedWarehouse,
-        accountingVouchers: scopedVouchers,
+        accountingVouchers: geoFilteredVouchers,
         paymentMethods,
         suppliers,
         products,
         shifts: scopedShifts,
-        salesReps: visibleSalesReps,
+        salesReps: geoFilteredReps,
         salesRepCommissionSchemes,
-        installmentPlans: scopedInstallmentPlans,
+        installmentPlans: geoFilteredPlans,
+        storeDeliveryZones,
         decimals: currentTenant.settings.decimals,
       }),
     [
       branches,
       currentTenant.settings.chartOfAccounts,
       currentTenant.settings.decimals,
-      customers,
       dateFrom,
       dateTo,
       effectiveBranchFilter,
-      installmentPlans,
+      geoFilteredCustomers,
+      geoFilteredInvoices,
+      geoFilteredPlans,
+      geoFilteredReps,
+      geoFilteredVouchers,
       paymentMethods,
       products,
       salesRepCommissionSchemes,
-      salesReps,
       scopedExpenses,
-      scopedInvoices,
       scopedPurchases,
       scopedShifts,
-      scopedVouchers,
       scopedWarehouse,
+      storeDeliveryZones,
       suppliers,
     ]
   );
@@ -371,19 +502,20 @@ export const SalesRepsView: React.FC = () => {
       shiftClosingMode: 'closed_only',
       chartOfAccounts: currentTenant.settings.chartOfAccounts,
       branches,
-      customers,
-      invoices: scopedInvoices,
+      customers: geoFilteredCustomers,
+      invoices: geoFilteredInvoices,
       purchases: scopedPurchases,
       expenses: scopedExpenses,
       warehouseInvoices: scopedWarehouse,
-      accountingVouchers: scopedVouchers,
+      accountingVouchers: geoFilteredVouchers,
       paymentMethods,
       suppliers,
       products,
       shifts: scopedShifts,
-      salesReps,
+      salesReps: geoFilteredReps,
       salesRepCommissionSchemes,
-      installmentPlans,
+      installmentPlans: geoFilteredPlans,
+      storeDeliveryZones,
       decimals: currentTenant.settings.decimals,
     });
   }, [
@@ -391,24 +523,22 @@ export const SalesRepsView: React.FC = () => {
     commissionMonth,
     currentTenant.settings.chartOfAccounts,
     currentTenant.settings.decimals,
-    customers,
     effectiveBranchFilter,
-    installmentPlans,
+    geoFilteredCustomers,
+    geoFilteredInvoices,
+    geoFilteredPlans,
+    geoFilteredReps,
+    geoFilteredVouchers,
     paymentMethods,
     products,
     salesRepCommissionSchemes,
-    salesReps,
     scopedExpenses,
-    scopedInvoices,
     scopedPurchases,
     scopedShifts,
-    scopedVouchers,
     scopedWarehouse,
+    storeDeliveryZones,
     suppliers,
   ]);
-
-  const customerById = useMemo(() => new Map(customers.map((c) => [c.id, c])), [customers]);
-  const repById = useMemo(() => new Map(salesReps.map((r) => [r.id, r])), [salesReps]);
 
   const resolveRepIdForInvoice = (inv: Invoice): string => {
     if (inv.salesRepId) return inv.salesRepId;
@@ -521,13 +651,13 @@ export const SalesRepsView: React.FC = () => {
       return created;
     };
 
-    salesReps.forEach((r) => {
+    geoFilteredReps.forEach((r) => {
       if (effectiveBranchFilter === 'all' || r.branchId === effectiveBranchFilter) {
         ensure(r.id);
       }
     });
 
-    scopedInvoices
+    geoFilteredInvoices
       .filter((inv) => {
         if (inv.status !== 'completed') return false;
         if (effectiveBranchFilter !== 'all' && inv.branchId !== effectiveBranchFilter) return false;
@@ -557,7 +687,7 @@ export const SalesRepsView: React.FC = () => {
         else row.cashTotal += sign * inv.netTotal;
       });
 
-    scopedVouchers
+    geoFilteredVouchers
       .filter((v) => {
         if (v.type !== 'receipt') return false;
         if (effectiveBranchFilter !== 'all' && v.branchId !== effectiveBranchFilter) return false;
@@ -594,16 +724,16 @@ export const SalesRepsView: React.FC = () => {
     effectiveBranchFilter,
     effectiveRepFilter,
     fromTs,
+    geoFilteredInvoices,
+    geoFilteredReps,
+    geoFilteredVouchers,
     repById,
-    salesReps,
-    scopedInvoices,
-    scopedVouchers,
     toTs,
   ]);
 
   const filteredInvoicesList = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return scopedInvoices
+    return geoFilteredInvoices
       .filter((inv) => {
         if (inv.status !== 'completed') return false;
         if (effectiveBranchFilter !== 'all' && inv.branchId !== effectiveBranchFilter) return false;
@@ -638,15 +768,15 @@ export const SalesRepsView: React.FC = () => {
     effectiveBranchFilter,
     effectiveRepFilter,
     fromTs,
+    geoFilteredInvoices,
     invTypeFilter,
-    scopedInvoices,
     search,
     toTs,
   ]);
 
   const filteredReceipts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return scopedVouchers
+    return geoFilteredVouchers
       .filter((v) => {
         if (v.type !== 'receipt') return false;
         if (effectiveBranchFilter !== 'all' && v.branchId !== effectiveBranchFilter) return false;
@@ -667,11 +797,11 @@ export const SalesRepsView: React.FC = () => {
         );
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [effectiveBranchFilter, effectiveRepFilter, fromTs, repById, scopedVouchers, search, toTs]);
+  }, [effectiveBranchFilter, effectiveRepFilter, fromTs, geoFilteredVouchers, repById, search, toTs]);
 
   const pendingReceivableInvoices = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return scopedInvoices
+    return geoFilteredInvoices
       .filter((inv) => {
         if (inv.status !== 'completed' || inv.type !== 'sale') return false;
         const cat = resolveInvoiceCategory(inv);
@@ -691,7 +821,7 @@ export const SalesRepsView: React.FC = () => {
         );
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [effectiveBranchFilter, effectiveRepFilter, scopedInvoices, search]);
+  }, [effectiveBranchFilter, effectiveRepFilter, geoFilteredInvoices, search]);
 
   const filteredMatrixRows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -720,6 +850,7 @@ export const SalesRepsView: React.FC = () => {
     setRepCommission('0');
     setRepInstCollectionRate('0');
     setRepActive(true);
+    setRepGeo({ governorate: '', district: '', village: '', deliveryZoneId: '' });
     setShowRepModal(true);
   };
 
@@ -736,6 +867,13 @@ export const SalesRepsView: React.FC = () => {
       rep.installmentCollectionCommissionRate ? String(rep.installmentCollectionCommissionRate) : '0'
     );
     setRepActive(rep.active);
+    const resolved = resolveEntityGeo(rep, storeDeliveryZones);
+    setRepGeo({
+      governorate: resolved.governorate,
+      district: resolved.district,
+      village: resolved.village,
+      deliveryZoneId: resolved.deliveryZoneId,
+    });
     setShowRepModal(true);
   };
 
@@ -758,6 +896,10 @@ export const SalesRepsView: React.FC = () => {
       nameEn: repNameEn.trim() || undefined,
       phone: repPhone.trim(),
       branchId: repBranchId || currentBranch.id,
+      deliveryZoneId: repGeo.deliveryZoneId || undefined,
+      governorate: repGeo.governorate || undefined,
+      district: repGeo.district || undefined,
+      village: repGeo.village || undefined,
       commissionSchemeId: repSchemeId || undefined,
       commissionRate: Math.max(0, parseFloat(repCommission) || 0),
       installmentCollectionCommissionRate: Math.max(0, parseFloat(repInstCollectionRate) || 0),
@@ -1244,7 +1386,7 @@ export const SalesRepsView: React.FC = () => {
               <option value="__none__">غير مرتبط ببطاقة مندوب</option>
             )}
           </select>
-          {(search || repFilter !== 'all' || datePreset !== 'all') && (
+          {(search || repFilter !== 'all' || datePreset !== 'all' || hasRepGeoFilter) && (
             <button
               type="button"
               onClick={() => {
@@ -1254,12 +1396,33 @@ export const SalesRepsView: React.FC = () => {
                 setCatFilter('all');
                 setInvTypeFilter('all');
                 setColStatusFilter('all');
+                setRepGeoFilter({ governorate: '', district: '', village: '', deliveryZoneId: '' });
               }}
-              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-1"
             >
-              إعادة ضبط التصفية
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>إعادة ضبط التصفية</span>
             </button>
           )}
+        </div>
+
+        {/* 3-Level Delivery Area Filter Row */}
+        <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center gap-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-teal-700 dark:text-teal-300 shrink-0">
+            <MapPin className="w-3.5 h-3.5 shrink-0" />
+            <span>تصفية بالمنطقة:</span>
+          </div>
+          <CascadingGeoPicker
+            zones={storeDeliveryZones}
+            hierarchy={currentTenant.settings.deliveryHierarchy}
+            branchId={effectiveBranchFilter !== 'all' ? effectiveBranchFilter : undefined}
+            mode="filter"
+            compact
+            showLabels={false}
+            value={repGeoFilter}
+            onChange={setRepGeoFilter}
+            className="flex-1"
+          />
         </div>
       </div>
       )}
@@ -1692,30 +1855,38 @@ export const SalesRepsView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {salesReps
+                {geoFilteredReps
                   .filter((r) => {
                     if (effectiveBranchFilter !== 'all' && r.branchId !== effectiveBranchFilter) return false;
                     if (!search.trim()) return true;
                     const q = search.trim().toLowerCase();
+                    const rGeo = formatGeoPath(resolveEntityGeo(r, storeDeliveryZones)).toLowerCase();
                     return (
                       r.name.toLowerCase().includes(q) ||
                       (r.nameEn || '').toLowerCase().includes(q) ||
                       r.code.toLowerCase().includes(q) ||
-                      r.phone.toLowerCase().includes(q)
+                      r.phone.toLowerCase().includes(q) ||
+                      rGeo.includes(q)
                     );
                   })
                   .map((rep) => {
                     const stats = snapshot.analytical.salesReps.find((s) => s.salesRepId === rep.id);
-                    const custCount = customers.filter((c) => c.salesRepId === rep.id).length;
+                    const custCount = geoFilteredCustomers.filter((c) => c.salesRepId === rep.id).length;
                     const linkedScheme = rep.commissionSchemeId
                       ? salesRepCommissionSchemes.find((s) => s.id === rep.commissionSchemeId)
                       : undefined;
+                    const repGeoStr = formatGeoPath(resolveEntityGeo(rep, storeDeliveryZones));
                     return (
                       <tr key={rep.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                         <td className="py-3 px-4 font-mono-tabular font-bold">{rep.code}</td>
                         <td className="py-3 px-4">
                           <div className="font-bold">{rep.name}</div>
                           {rep.nameEn && <div className="text-[11px] text-slate-400" dir="ltr">{rep.nameEn}</div>}
+                          {repGeoStr && (
+                            <div className="text-[10.5px] text-teal-700 dark:text-teal-400 mt-0.5">
+                              {repGeoStr}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-4 font-mono-tabular">{rep.phone || '—'}</td>
                         <td className="py-3 px-4">{branches.find((b) => b.id === rep.branchId)?.name || rep.branchId}</td>
@@ -3136,6 +3307,20 @@ export const SalesRepsView: React.FC = () => {
                     ))}
                   </select>
                 </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                  النطاق الجغرافي الأساسي للمندوب (اختياري)
+                </div>
+                <CascadingGeoPicker
+                  zones={storeDeliveryZones}
+                  hierarchy={currentTenant.settings.deliveryHierarchy}
+                  branchId={repBranchId}
+                  mode="select"
+                  compact
+                  value={repGeo}
+                  onChange={setRepGeo}
+                />
               </div>
               <label className="inline-flex items-center gap-2 font-semibold cursor-pointer pt-1">
                 <input

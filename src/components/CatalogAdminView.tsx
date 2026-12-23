@@ -6,6 +6,8 @@ import {
   Eye,
   FileSpreadsheet,
   FolderTree,
+  Lock,
+  MapPin,
   Package,
   Plus,
   Printer,
@@ -19,7 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
-import { Branch, Category, Customer, Product, ProductVariant, Unit } from '../types/pos';
+import { Branch, Category, Customer, DeliveryHierarchyConfig, Product, ProductVariant, StoreDeliveryZone, Unit } from '../types/pos';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
 import {
   WAREHOUSE_TYPE_META,
@@ -29,11 +31,29 @@ import {
 import { BarcodeSvg } from './BarcodeSvg';
 import { printDocument } from '../utils/print';
 import { OpeningBalanceEditor, getOpeningBalanceTotal } from './ui/OpeningBalanceEditor';
+import { CascadingGeoPicker } from './ui/CascadingGeoPicker';
 import type { OpeningBalanceInstallmentRow, OpeningBalanceMode } from '../types/pos';
 import { getTodayIsoDate } from '../utils/installmentsEngine';
 import { exportStyledExcelWorkbook, readExcelFileRows } from '../utils/excelExport';
+import { mergeChartOfAccounts } from '../utils/accountingEngine';
+import {
+  buildDeliveryLocationTree,
+  formatGeoPath,
+  getZoneVillageName,
+  matchesGeoFilter,
+  mergeHierarchyWithNames,
+  normalizeGeoLabel,
+  resolveEntityGeo,
+} from '../utils/deliveryHelpers';
 
-type CatalogSubTab = 'products' | 'categories' | 'units' | 'branches' | 'customers' | 'customers_new';
+type CatalogSubTab =
+  | 'products'
+  | 'categories'
+  | 'units'
+  | 'branches'
+  | 'delivery_zones'
+  | 'customers'
+  | 'customers_new';
 
 export const CatalogAdminView: React.FC = () => {
   const {
@@ -52,6 +72,8 @@ export const CatalogAdminView: React.FC = () => {
     customers,
     salesReps,
     shifts,
+    invoices,
+    storeDeliveryZones,
     formatMoney,
     upsertProduct,
     importProductsBulk,
@@ -63,8 +85,12 @@ export const CatalogAdminView: React.FC = () => {
     deleteUnit,
     upsertBranch,
     deleteBranch,
+    upsertStoreDeliveryZone,
+    importStoreDeliveryZonesBulk,
+    deleteStoreDeliveryZone,
     upsertCustomer,
     deleteCustomer,
+    updateTenantSettings,
     notifyToast,
     activeSubTab,
     setActiveSubTab,
@@ -72,6 +98,7 @@ export const CatalogAdminView: React.FC = () => {
   } = usePos();
 
   const canCatalog = can('catalog.manage');
+  const canDeliveryZones = canCatalog || can('store.delivery');
   const canEditCommission = can('catalog.commission_edit') || can('catalog.manage');
   const canManageCustomers = can('customers.manage');
   const canCustomers = can('customers.view') || canManageCustomers;
@@ -82,7 +109,11 @@ export const CatalogAdminView: React.FC = () => {
   );
 
   const [subTab, setSubTab] = useState<CatalogSubTab>(() =>
-    !canCatalog && canCustomers ? 'customers' : 'products'
+    !canCatalog && canDeliveryZones
+      ? 'delivery_zones'
+      : !canCatalog && canCustomers
+      ? 'customers'
+      : 'products'
   );
 
   useEffect(() => {
@@ -91,16 +122,29 @@ export const CatalogAdminView: React.FC = () => {
       activeSubTab === 'categories' ||
       activeSubTab === 'units' ||
       activeSubTab === 'branches' ||
+      activeSubTab === 'delivery_zones' ||
       activeSubTab === 'customers' ||
       activeSubTab === 'customers_new'
     ) {
+      if (activeSubTab === 'delivery_zones') {
+        if (!canDeliveryZones) {
+          setSubTab(canCustomers ? 'customers' : 'products');
+          return;
+        }
+        setSubTab('delivery_zones');
+        return;
+      }
       const isCustTab = activeSubTab === 'customers' || activeSubTab === 'customers_new';
       if (activeSubTab === 'customers_new' && !canManageCustomers) {
-        setSubTab(canCustomers ? 'customers' : 'products');
+        setSubTab(canCustomers ? 'customers' : canDeliveryZones ? 'delivery_zones' : 'products');
         return;
       }
       if (isCustTab && !canCustomers && canCatalog) {
         setSubTab('products');
+        return;
+      }
+      if (!isCustTab && !canCatalog && canDeliveryZones) {
+        setSubTab('delivery_zones');
         return;
       }
       if (!isCustTab && !canCatalog && canCustomers) {
@@ -109,7 +153,7 @@ export const CatalogAdminView: React.FC = () => {
       }
       setSubTab(activeSubTab);
     }
-  }, [activeSubTab, canCatalog, canCustomers, canManageCustomers]);
+  }, [activeSubTab, canCatalog, canCustomers, canDeliveryZones, canManageCustomers]);
 
   const switchSubTab = (next: CatalogSubTab) => {
     setSubTab(next);
@@ -125,7 +169,23 @@ export const CatalogAdminView: React.FC = () => {
   const [catSearch, setCatSearch] = useState('');
   const [unitSearch, setUnitSearch] = useState('');
   const [branchSearch, setBranchSearch] = useState('');
+  const [zoneSearch, setZoneSearch] = useState('');
+  const [zoneBranchFilter, setZoneBranchFilter] = useState(!isSuperAdmin ? currentBranch.id : 'all');
+  const effectiveZoneBranchFilter = isSuperAdmin ? zoneBranchFilter : currentBranch.id;
+  const [zoneStatusFilter, setZoneStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+  const [zoneGeoFilter, setZoneGeoFilter] = useState({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
   const [custSearch, setCustSearch] = useState('');
+  const [custGeoFilter, setCustGeoFilter] = useState({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
   const [custSort, setCustSort] = useState<'spent_desc' | 'points_desc' | 'newest' | 'name_asc'>('spent_desc');
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
@@ -185,11 +245,109 @@ export const CatalogAdminView: React.FC = () => {
   const [branchIp, setBranchIp] = useState('192.168.1.210');
   const [branchShowInStore, setBranchShowInStore] = useState(true);
 
+  // Delivery Zones form & Excel import state (auto-linked to protected system account 320104)
+  const protectedDeliveryAccount = useMemo(() => {
+    const merged = mergeChartOfAccounts(currentTenant.settings.chartOfAccounts);
+    const sysAcc =
+      merged.find(
+        (a) => a.id === 'coa_320104_del' || a.systemKey === 'delivery_revenue' || a.code === '320104'
+      ) || merged.find((a) => !a.isGroup && a.type === 'revenue');
+    return {
+      id: sysAcc?.id || 'coa_320104_del',
+      code: sysAcc?.code || '320104',
+      name: sysAcc?.name || 'إيرادات التوصيل والشحن (المتجر الإلكتروني)',
+    };
+  }, [currentTenant.settings.chartOfAccounts]);
+
+  // 3-Level Delivery Hierarchy (Governorates -> Districts -> Villages/Zones)
+  const effectiveHierarchy = useMemo<DeliveryHierarchyConfig>(() => {
+    return mergeHierarchyWithNames(
+      currentTenant.settings.deliveryHierarchy,
+      storeDeliveryZones.map((z) => ({ governorate: z.governorate, district: z.district }))
+    );
+  }, [currentTenant.settings.deliveryHierarchy, storeDeliveryZones]);
+
+  const [newGovName, setNewGovName] = useState('');
+  const [selectedMgmtGovId, setSelectedMgmtGovId] = useState('');
+  const [newDistName, setNewDistName] = useState('');
+  const [editingParentItem, setEditingParentItem] = useState<{
+    kind: 'gov' | 'dist';
+    id: string;
+    name: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const govs = effectiveHierarchy.governorates;
+    if (govs.length > 0 && !govs.some((g) => g.id === selectedMgmtGovId)) {
+      setSelectedMgmtGovId(govs[0].id);
+    }
+  }, [effectiveHierarchy.governorates, selectedMgmtGovId]);
+
+  const saveDeliveryHierarchy = (nextHierarchy: DeliveryHierarchyConfig) => {
+    updateTenantSettings({
+      ...currentTenant,
+      settings: {
+        ...currentTenant.settings,
+        deliveryHierarchy: nextHierarchy,
+      },
+    });
+  };
+
+  const [editingZoneId, setEditingZoneId] = useState<string | null>(null);
+  const [zoneBranchId, setZoneBranchId] = useState(currentBranch.id);
+  const [zoneGov, setZoneGov] = useState('');
+  const [zoneDist, setZoneDist] = useState('');
+  const [zoneCode, setZoneCode] = useState('');
+  const [zoneName, setZoneName] = useState('');
+  const [zoneFee, setZoneFee] = useState('1');
+  const [zoneMins, setZoneMins] = useState('45');
+  const [zoneMinOrder, setZoneMinOrder] = useState('0');
+  const [zoneFreeThreshold, setZoneFreeThreshold] = useState('0');
+  const [zoneActive, setZoneActive] = useState(true);
+
+  useEffect(() => {
+    if (!isSuperAdmin) {
+      setZoneBranchId(currentBranch.id);
+    } else if (!zoneBranchId && branches[0]?.id) {
+      setZoneBranchId(branches[0].id);
+    }
+  }, [branches, currentBranch.id, isSuperAdmin, zoneBranchId]);
+
+  interface ParsedZoneExcelRow {
+    rowIndex: number;
+    branchId: string;
+    branchName: string;
+    governorate: string;
+    district: string;
+    code: string;
+    name: string;
+    fee: number;
+    estimatedMinutes: number;
+    minOrderAmount: number;
+    freeDeliveryThreshold: number;
+    accountId: string;
+    accountCode: string;
+    accountName: string;
+    active: boolean;
+    actionLabel: 'منطقة جديدة' | 'تحديث منطقة';
+  }
+  const [showZoneImportModal, setShowZoneImportModal] = useState(false);
+  const [zoneImportFileName, setZoneImportFileName] = useState('');
+  const [zoneImportRows, setZoneImportRows] = useState<ParsedZoneExcelRow[]>([]);
+  const [zoneImportError, setZoneImportError] = useState('');
+  const zoneExcelInputRef = useRef<HTMLInputElement | null>(null);
+
   // Customer form (create or edit)
   const [editingCustomerId, setEditingCustomerId] = useState<string | null>(null);
   const [custName, setCustName] = useState('');
   const [custPhone, setCustPhone] = useState('');
   const [custAccountNumber, setCustAccountNumber] = useState('');
+  const [custGeo, setCustGeo] = useState({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
   const [custAddress, setCustAddress] = useState('');
   const [custSalesRepId, setCustSalesRepId] = useState('');
   const [custPoints, setCustPoints] = useState('0');
@@ -302,6 +460,116 @@ export const CatalogAdminView: React.FC = () => {
     );
   }, [branchSearch, scopedBranches]);
 
+  // Delivery Zones Scoping, Filtering & Realized Revenue Stats
+  const scopedDeliveryZones = useMemo(
+    () =>
+      isSuperAdmin
+        ? storeDeliveryZones
+        : storeDeliveryZones.filter((z) => z.branchId === currentBranch.id),
+    [currentBranch.id, isSuperAdmin, storeDeliveryZones]
+  );
+
+  const zoneRealizedStats = useMemo(() => {
+    const byZoneId = new Map<string, { ordersCount: number; revenue: number }>();
+    const byBranchAndName = new Map<string, { ordersCount: number; revenue: number }>();
+    for (const inv of invoices) {
+      if (inv.type === 'return' || inv.status === 'voided') continue;
+      if (!inv.isOnlineOrder && !inv.deliveryZoneId && !(inv.deliveryFee && inv.deliveryFee > 0)) {
+        continue;
+      }
+      if (inv.isOnlineOrder && inv.onlinePaymentStatus === 'pending') continue;
+      if (!isSuperAdmin && inv.branchId !== currentBranch.id) continue;
+      const fee = Math.max(0, Number(inv.deliveryFee || 0));
+      if (inv.deliveryZoneId) {
+        const prev = byZoneId.get(inv.deliveryZoneId) || { ordersCount: 0, revenue: 0 };
+        byZoneId.set(inv.deliveryZoneId, {
+          ordersCount: prev.ordersCount + 1,
+          revenue: prev.revenue + fee,
+        });
+      }
+      if (inv.deliveryZoneName) {
+        const k = `${inv.branchId}::${inv.deliveryZoneName.trim().toLowerCase()}`;
+        const prev = byBranchAndName.get(k) || { ordersCount: 0, revenue: 0 };
+        byBranchAndName.set(k, {
+          ordersCount: prev.ordersCount + 1,
+          revenue: prev.revenue + fee,
+        });
+      }
+    }
+    return { byZoneId, byBranchAndName };
+  }, [currentBranch.id, invoices, isSuperAdmin]);
+
+  const getZoneMetrics = (z: StoreDeliveryZone) => {
+    const direct = zoneRealizedStats.byZoneId.get(z.id);
+    if (direct && direct.ordersCount > 0) return direct;
+    const byName = zoneRealizedStats.byBranchAndName.get(`${z.branchId}::${z.name.trim().toLowerCase()}`);
+    return byName || direct || { ordersCount: 0, revenue: 0 };
+  };
+
+  const filteredDeliveryZones = useMemo(() => {
+    const q = zoneSearch.trim().toLowerCase();
+    return scopedDeliveryZones
+      .filter((z) => effectiveZoneBranchFilter === 'all' || z.branchId === effectiveZoneBranchFilter)
+      .filter((z) => {
+        if (zoneStatusFilter === 'active') return z.active !== false;
+        if (zoneStatusFilter === 'inactive') return z.active === false;
+        return true;
+      })
+      .filter((z) =>
+        matchesGeoFilter(
+          {
+            governorate: z.governorate,
+            district: z.district,
+            village: z.village || z.name,
+            deliveryZoneId: z.id,
+          },
+          zoneGeoFilter,
+          scopedDeliveryZones
+        )
+      )
+      .filter((z) => {
+        if (!q) return true;
+        const brName = branches.find((b) => b.id === z.branchId)?.name || '';
+        return (
+          z.name.toLowerCase().includes(q) ||
+          (z.village || '').toLowerCase().includes(q) ||
+          (z.governorate || '').toLowerCase().includes(q) ||
+          (z.district || '').toLowerCase().includes(q) ||
+          (z.code || '').toLowerCase().includes(q) ||
+          brName.toLowerCase().includes(q) ||
+          (z.accountCode || '').toLowerCase().includes(q) ||
+          (z.accountName || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const brCmp = String(a.branchId).localeCompare(String(b.branchId));
+        if (brCmp !== 0) return brCmp;
+        const govCmp = String(a.governorate || '').localeCompare(String(b.governorate || ''), 'ar');
+        if (govCmp !== 0) return govCmp;
+        const distCmp = String(a.district || '').localeCompare(String(b.district || ''), 'ar');
+        if (distCmp !== 0) return distCmp;
+        return (a.village || a.name).localeCompare(b.village || b.name, 'ar');
+      });
+  }, [branches, effectiveZoneBranchFilter, scopedDeliveryZones, zoneGeoFilter, zoneSearch, zoneStatusFilter]);
+
+  const zoneKpis = useMemo(() => {
+    const activeCount = scopedDeliveryZones.filter((z) => z.active !== false).length;
+    const avgFee =
+      scopedDeliveryZones.length > 0
+        ? scopedDeliveryZones.reduce((s, z) => s + Number(z.fee || 0), 0) / scopedDeliveryZones.length
+        : 0;
+    const totalDeliveryRevenue = scopedDeliveryZones.reduce(
+      (s, z) => s + getZoneMetrics(z).revenue,
+      0
+    );
+    return {
+      total: scopedDeliveryZones.length,
+      activeCount,
+      avgFee,
+      totalDeliveryRevenue,
+    };
+  }, [scopedDeliveryZones, zoneRealizedStats]);
+
   const visibleCustomers = useMemo(() => {
     if (!isSalesRep) return customers;
     if (!linkedSalesRepId) return [];
@@ -310,15 +578,21 @@ export const CatalogAdminView: React.FC = () => {
 
   const filteredCustomers = useMemo(() => {
     const q = custSearch.trim().toLowerCase();
-    const list = visibleCustomers.filter(
-      (c) =>
-        !q ||
-        c.name.toLowerCase().includes(q) ||
-        c.phone.toLowerCase().includes(q) ||
-        (c.accountNumber || '').toLowerCase().includes(q) ||
-        (c.address || '').toLowerCase().includes(q) ||
-        (c.salesRepName || '').toLowerCase().includes(q)
-    );
+    const list = visibleCustomers
+      .filter((c) => matchesGeoFilter(c, custGeoFilter, storeDeliveryZones))
+      .filter((c) => {
+        if (!q) return true;
+        const resolved = resolveEntityGeo(c, storeDeliveryZones);
+        const geoStr = formatGeoPath(resolved).toLowerCase();
+        return (
+          c.name.toLowerCase().includes(q) ||
+          c.phone.toLowerCase().includes(q) ||
+          (c.accountNumber || '').toLowerCase().includes(q) ||
+          (c.address || '').toLowerCase().includes(q) ||
+          geoStr.includes(q) ||
+          (c.salesRepName || '').toLowerCase().includes(q)
+        );
+      });
     return [...list].sort((a, b) => {
       switch (custSort) {
         case 'points_desc':
@@ -332,7 +606,7 @@ export const CatalogAdminView: React.FC = () => {
           return b.totalSpent - a.totalSpent;
       }
     });
-  }, [custSearch, custSort, visibleCustomers]);
+  }, [custGeoFilter, custSearch, custSort, storeDeliveryZones, visibleCustomers]);
 
   const customerStats = useMemo(() => {
     const count = visibleCustomers.length;
@@ -857,6 +1131,499 @@ export const CatalogAdminView: React.FC = () => {
     setImportFileName('');
   };
 
+  // ==================== DELIVERY ZONES CRUD & EXCEL ====================
+  const handleAddGovernorate = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = normalizeGeoLabel(newGovName);
+    if (!clean) return;
+    const exists = effectiveHierarchy.governorates.some(
+      (g) => g.name.toLowerCase() === clean.toLowerCase()
+    );
+    if (exists) {
+      notifyToast('warning', 'المحافظة مسجلة بالفعل.');
+      return;
+    }
+    const newGov = {
+      id: `gov_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      name: clean,
+    };
+    saveDeliveryHierarchy({
+      ...effectiveHierarchy,
+      governorates: [...effectiveHierarchy.governorates, newGov],
+    });
+    setSelectedMgmtGovId(newGov.id);
+    if (!zoneGov) setZoneGov(clean);
+    setNewGovName('');
+    notifyToast('success', `تمت إضافة محافظة "${clean}".`);
+  };
+
+  const handleAddDistrict = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = normalizeGeoLabel(newDistName);
+    const parentGov = effectiveHierarchy.governorates.find((g) => g.id === selectedMgmtGovId);
+    if (!clean || !parentGov) {
+      notifyToast('warning', 'اختر المحافظة أولاً ثم أدخل اسم المركز أو المدينة.');
+      return;
+    }
+    const exists = effectiveHierarchy.districts.some(
+      (d) => d.governorateId === parentGov.id && d.name.toLowerCase() === clean.toLowerCase()
+    );
+    if (exists) {
+      notifyToast('warning', 'المركز / المدينة مسجل بالفعل تحت هذه المحافظة.');
+      return;
+    }
+    const newDist = {
+      id: `dist_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      governorateId: parentGov.id,
+      name: clean,
+    };
+    saveDeliveryHierarchy({
+      ...effectiveHierarchy,
+      districts: [...effectiveHierarchy.districts, newDist],
+    });
+    if (!zoneGov) setZoneGov(parentGov.name);
+    if (!zoneDist) setZoneDist(clean);
+    setNewDistName('');
+    notifyToast('success', `تمت إضافة "${clean}" تحت محافظة "${parentGov.name}".`);
+  };
+
+  const handleDeleteGovernorate = (govId: string) => {
+    const targetGov = effectiveHierarchy.governorates.find((g) => g.id === govId);
+    if (!targetGov) return;
+    const hasZones = storeDeliveryZones.some(
+      (z) => normalizeGeoLabel(z.governorate).toLowerCase() === targetGov.name.toLowerCase()
+    );
+    if (hasZones) {
+      notifyToast('warning', 'لا يمكن حذف المحافظة لوجود قرى/مناطق مرتبطة بها حالياً.');
+      return;
+    }
+    saveDeliveryHierarchy({
+      governorates: effectiveHierarchy.governorates.filter((g) => g.id !== govId),
+      districts: effectiveHierarchy.districts.filter((d) => d.governorateId !== govId),
+    });
+    notifyToast('info', `تم حذف محافظة "${targetGov.name}".`);
+  };
+
+  const handleDeleteDistrict = (distId: string) => {
+    const targetDist = effectiveHierarchy.districts.find((d) => d.id === distId);
+    if (!targetDist) return;
+    const parentGov = effectiveHierarchy.governorates.find((g) => g.id === targetDist.governorateId);
+    const hasZones = storeDeliveryZones.some(
+      (z) =>
+        normalizeGeoLabel(z.district).toLowerCase() === targetDist.name.toLowerCase() &&
+        (!parentGov || normalizeGeoLabel(z.governorate).toLowerCase() === parentGov.name.toLowerCase())
+    );
+    if (hasZones) {
+      notifyToast('warning', 'لا يمكن حذف المركز/المدينة لوجود قرى/مناطق مرتبطة به.');
+      return;
+    }
+    saveDeliveryHierarchy({
+      ...effectiveHierarchy,
+      districts: effectiveHierarchy.districts.filter((d) => d.id !== distId),
+    });
+    notifyToast('info', `تم حذف "${targetDist.name}".`);
+  };
+
+  const handleSaveParentRename = () => {
+    if (!editingParentItem) return;
+    const clean = normalizeGeoLabel(editingParentItem.name);
+    if (!clean) return;
+    if (editingParentItem.kind === 'gov') {
+      const oldGov = effectiveHierarchy.governorates.find((g) => g.id === editingParentItem.id);
+      if (!oldGov) return;
+      saveDeliveryHierarchy({
+        ...effectiveHierarchy,
+        governorates: effectiveHierarchy.governorates.map((g) =>
+          g.id === oldGov.id ? { ...g, name: clean } : g
+        ),
+      });
+      const updatedZones = storeDeliveryZones.map((z) =>
+        normalizeGeoLabel(z.governorate).toLowerCase() === oldGov.name.toLowerCase()
+          ? { ...z, governorate: clean, updatedAt: new Date().toISOString() }
+          : z
+      );
+      if (updatedZones.some((z, idx) => z !== storeDeliveryZones[idx])) {
+        importStoreDeliveryZonesBulk(updatedZones);
+      }
+      if (normalizeGeoLabel(zoneGov).toLowerCase() === oldGov.name.toLowerCase()) setZoneGov(clean);
+    } else {
+      const oldDist = effectiveHierarchy.districts.find((d) => d.id === editingParentItem.id);
+      if (!oldDist) return;
+      const parentGov = effectiveHierarchy.governorates.find((g) => g.id === oldDist.governorateId);
+      saveDeliveryHierarchy({
+        ...effectiveHierarchy,
+        districts: effectiveHierarchy.districts.map((d) =>
+          d.id === oldDist.id ? { ...d, name: clean } : d
+        ),
+      });
+      const updatedZones = storeDeliveryZones.map((z) =>
+        normalizeGeoLabel(z.district).toLowerCase() === oldDist.name.toLowerCase() &&
+        (!parentGov || normalizeGeoLabel(z.governorate).toLowerCase() === parentGov.name.toLowerCase())
+          ? { ...z, district: clean, updatedAt: new Date().toISOString() }
+          : z
+      );
+      if (updatedZones.some((z, idx) => z !== storeDeliveryZones[idx])) {
+        importStoreDeliveryZonesBulk(updatedZones);
+      }
+      if (normalizeGeoLabel(zoneDist).toLowerCase() === oldDist.name.toLowerCase()) setZoneDist(clean);
+    }
+    setEditingParentItem(null);
+    notifyToast('success', 'تم تحديث الاسم وتعميمه على المناطق المرتبطة.');
+  };
+
+  const resetZoneForm = () => {
+    setEditingZoneId(null);
+    setZoneBranchId(isSuperAdmin ? effectiveZoneBranchFilter !== 'all' ? effectiveZoneBranchFilter : currentBranch.id : currentBranch.id);
+    setZoneCode('');
+    setZoneName('');
+    setZoneFee('1');
+    setZoneMins('45');
+    setZoneMinOrder('0');
+    setZoneFreeThreshold('0');
+    setZoneActive(true);
+  };
+
+  const handleSaveZone = (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetBranchId = isSuperAdmin ? zoneBranchId || currentBranch.id : currentBranch.id;
+    const cleanGov = normalizeGeoLabel(zoneGov);
+    const cleanDist = normalizeGeoLabel(zoneDist);
+    const cleanVillage = normalizeGeoLabel(zoneName);
+    if (!cleanGov || !cleanDist) {
+      notifyToast('warning', 'يرجى تحديد المحافظة والمركز / المدينة قبل حفظ القرية أو المنطقة.');
+      return;
+    }
+    if (!cleanVillage) {
+      notifyToast('warning', 'يرجى إدخال اسم القرية أو المنطقة (المستوى الثالث).');
+      return;
+    }
+    const feeNum = Math.max(0, Number(zoneFee || 0));
+    const minsNum = Math.max(5, Math.round(Number(zoneMins || 45)));
+    const minOrderNum = Math.max(0, Number(zoneMinOrder || 0));
+    const freeThresholdNum = Math.max(0, Number(zoneFreeThreshold || 0));
+
+    const nextHierarchy = mergeHierarchyWithNames(effectiveHierarchy, [
+      { governorate: cleanGov, district: cleanDist },
+    ]);
+    saveDeliveryHierarchy(nextHierarchy);
+    const govObj = nextHierarchy.governorates.find((g) => g.name.toLowerCase() === cleanGov.toLowerCase());
+    const distObj = nextHierarchy.districts.find(
+      (d) => d.governorateId === govObj?.id && d.name.toLowerCase() === cleanDist.toLowerCase()
+    );
+
+    const payload: StoreDeliveryZone = {
+      id: editingZoneId || `zone_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      tenantId: currentTenant.id,
+      branchId: targetBranchId,
+      code: zoneCode.trim() || undefined,
+      governorateId: govObj?.id,
+      governorate: cleanGov,
+      districtId: distObj?.id,
+      district: cleanDist,
+      village: cleanVillage,
+      name: cleanVillage,
+      fee: Number(feeNum.toFixed(currentTenant.settings.decimals)),
+      estimatedMinutes: minsNum,
+      minOrderAmount: minOrderNum > 0 ? Number(minOrderNum.toFixed(currentTenant.settings.decimals)) : undefined,
+      freeDeliveryThreshold:
+        freeThresholdNum > 0 ? Number(freeThresholdNum.toFixed(currentTenant.settings.decimals)) : undefined,
+      accountId: protectedDeliveryAccount.id,
+      accountCode: protectedDeliveryAccount.code,
+      accountName: protectedDeliveryAccount.name,
+      active: zoneActive,
+      updatedAt: new Date().toISOString(),
+    };
+    upsertStoreDeliveryZone(payload);
+    notifyToast(
+      'success',
+      editingZoneId
+        ? 'تم تحديث القرية/المنطقة مع حفظ الربط المحاسبي الآلي.'
+        : 'تمت إضافة القرية/المنطقة وربطها آلياً بحساب إيراد التوصيل.'
+    );
+    resetZoneForm();
+  };
+
+  const handleExportZonesExcel = async () => {
+    const headers = [
+      'الفرع',
+      'المحافظة',
+      'المركز / المدينة',
+      'كود المنطقة',
+      'القرية / المنطقة',
+      'رسوم التوصيل',
+      'مدة التوصيل (دقيقة)',
+      'الحد الأدنى للطلب',
+      'حد التوصيل المجاني',
+      'كود الحساب المحاسبي',
+      'الحساب المحاسبي',
+      'الطلبات المحققة',
+      'إيرادات التوصيل المحققة',
+      'الحالة',
+    ];
+    const rows = filteredDeliveryZones.map((z) => {
+      const br = branches.find((b) => b.id === z.branchId);
+      const metrics = getZoneMetrics(z);
+      return [
+        br?.name || z.branchId,
+        z.governorate || '—',
+        z.district || '—',
+        z.code || '—',
+        getZoneVillageName(z),
+        Number(z.fee || 0),
+        Number(z.estimatedMinutes || 45),
+        Number(z.minOrderAmount || 0),
+        Number(z.freeDeliveryThreshold || 0),
+        protectedDeliveryAccount.code,
+        protectedDeliveryAccount.name,
+        metrics.ordersCount,
+        Number(metrics.revenue.toFixed(currentTenant.settings.decimals)),
+        z.active !== false ? 'نشط' : 'متوقف',
+      ];
+    });
+
+    await exportStyledExcelWorkbook({
+      filename: `delivery-zones-${currentTenant.slug}.xlsx`,
+      title: 'تقرير المحافظات والمراكز والقرى ورسوم التوصيل والربط المحاسبي',
+      context: {
+        companyName: currentTenant.name,
+        branchName:
+          effectiveZoneBranchFilter === 'all'
+            ? 'جميع الفروع'
+            : branches.find((b) => b.id === effectiveZoneBranchFilter)?.name || currentBranch.name,
+        currency: currentTenant.settings.currency,
+        decimals: currentTenant.settings.decimals,
+      },
+      sheets: [
+        {
+          name: 'مناطق_التوصيل',
+          title: 'مناطق ورسوم التوصيل على مستوى الفروع (3 مستويات)',
+          headers,
+          rows,
+          includeTotalsRow: true,
+          skipSumColumns: [5, 6, 7, 8],
+          forceSumColumns: [11, 12],
+        },
+      ],
+    });
+    notifyToast('success', 'تم تصدير جدول مناطق التوصيل بصيغة Excel بنجاح.');
+  };
+
+  const handleDownloadZonesTemplate = async () => {
+    const sampleBranch = scopedBranches[0] || currentBranch;
+
+    const headers = [
+      'الفرع',
+      'المحافظة',
+      'المركز / المدينة',
+      'كود المنطقة',
+      'القرية / المنطقة',
+      'رسوم التوصيل',
+      'مدة التوصيل (دقيقة)',
+      'الحد الأدنى للطلب',
+      'حد التوصيل المجاني',
+      'الحالة (نشط/متوقف)',
+    ];
+
+    const sampleRows = [
+      [sampleBranch.name, 'حولي', 'السالمية', 'ZN-01', 'السالمية الوسطى', 1.0, 35, 0, 20, 'نشط'],
+      [sampleBranch.name, 'حولي', 'حولي', 'ZN-02', 'حولي المركز', 1.5, 40, 3, 25, 'نشط'],
+      [sampleBranch.name, 'العاصمة', 'مدينة الكويت', 'ZN-03', 'شرق والمرقاب', 2.0, 50, 5, 30, 'نشط'],
+    ];
+
+    const refHeaders = ['رمز الفرع', 'اسم الفرع المعتمد', 'الربط المحاسبي التلقائي'];
+    const refRows: (string | number)[][] = scopedBranches.map((b) => [
+      b.code || b.id,
+      b.name,
+      `${protectedDeliveryAccount.code} — ${protectedDeliveryAccount.name} (محمي وتلقائي)`,
+    ]);
+
+    await exportStyledExcelWorkbook({
+      filename: `delivery-zones-template-${currentTenant.slug}.xlsx`,
+      title: 'نموذج استيراد المحافظات والمراكز والقرى ورسوم التوصيل',
+      context: {
+        companyName: currentTenant.name,
+        branchName: isSuperAdmin ? 'متعدد الفروع' : currentBranch.name,
+        currency: currentTenant.settings.currency,
+        decimals: currentTenant.settings.decimals,
+      },
+      sheets: [
+        {
+          name: 'مناطق_التوصيل',
+          title: 'نموذج استيراد مناطق التوصيل (المحافظة ← المركز/المدينة ← القرية/المنطقة)',
+          subtitle: `أدخل القرية/المنطقة وتصنيفها الجغرافي في كل صف — يتم الربط المحاسبي آلياً بحساب ${protectedDeliveryAccount.code} (${protectedDeliveryAccount.name})`,
+          headers,
+          rows: sampleRows,
+          includeTotalsRow: false,
+          footerNote: 'يمكنك تعديل الصفوف التوضيحية أعلاه ثم حفظ الملف وإعادة استيراده من شاشة مناطق التوصيل.',
+        },
+        {
+          name: 'مرجع_الفروع',
+          title: 'مرجع الفروع المعتمدة',
+          subtitle: 'استخدم نفس أسماء أو رموز الفروع أدناه لضمان توزيع المناطق على الفروع بدقة',
+          headers: refHeaders,
+          rows: refRows,
+          includeTotalsRow: false,
+        },
+      ],
+    });
+    notifyToast('success', 'تم تنزيل نموذج مناطق التوصيل المنسق بنجاح.');
+  };
+
+  const handleZoneExcelFileChange = async (file: File | null) => {
+    if (!file) return;
+    setZoneImportError('');
+    setZoneImportFileName(file.name);
+    try {
+      const buffer = await file.arrayBuffer();
+      const rawRows = await readExcelFileRows(buffer, file.name);
+      if (rawRows.length === 0) {
+        setZoneImportError('الملف فارغ أو لا يحتوي على صفوف بيانات صالحة.');
+        setZoneImportRows([]);
+        return;
+      }
+
+      const parsed: ParsedZoneExcelRow[] = [];
+      rawRows.forEach((raw, idx) => {
+        const name = getCellValue(raw, ['القرية / المنطقة', 'القرية', 'اسم المنطقة', 'المنطقة', 'village', 'zone', 'zone name', 'name']);
+        if (!name) return;
+
+        const governorate = getCellValue(raw, ['المحافظة', 'governorate', 'gov']) || 'حولي';
+        const district = getCellValue(raw, ['المركز / المدينة', 'المركز', 'المدينة', 'district', 'city']) || 'المركز';
+
+        const branchRaw = getCellValue(raw, ['الفرع', 'branch', 'رمز الفرع', 'branch code', 'branch name']);
+        let resolvedBranch = currentBranch;
+        if (isSuperAdmin && branchRaw) {
+          const normBr = branchRaw.trim().toLowerCase();
+          resolvedBranch =
+            branches.find(
+              (b) =>
+                b.id.toLowerCase() === normBr ||
+                b.code.trim().toLowerCase() === normBr ||
+                b.name.trim().toLowerCase() === normBr
+            ) || currentBranch;
+        }
+
+        const code = getCellValue(raw, ['كود المنطقة', 'الرمز', 'الكود', 'code', 'zone code']);
+        const feeVal = parseFloat(getCellValue(raw, ['رسوم التوصيل', 'الرسوم', 'سعر التوصيل', 'fee'])) || 0;
+        const minsVal =
+          parseInt(getCellValue(raw, ['مدة التوصيل (دقيقة)', 'مدة التوصيل', 'الدقائق', 'minutes', 'estimated minutes']), 10) ||
+          45;
+        const minOrderVal =
+          parseFloat(getCellValue(raw, ['الحد الأدنى للطلب', 'الحد الادنى', 'min order', 'minorder'])) || 0;
+        const freeThresholdVal =
+          parseFloat(
+            getCellValue(raw, ['حد التوصيل المجاني', 'التوصيل المجاني', 'free delivery', 'freedelivery'])
+          ) || 0;
+
+        const statusVal = getCellValue(raw, ['الحالة (نشط/متوقف)', 'الحالة', 'status', 'active']).toLowerCase();
+        const active = !['متوقف', 'inactive', 'no', 'false', '0', 'لا'].includes(statusVal);
+
+        const existingMatch = scopedDeliveryZones.some(
+          (z) =>
+            z.branchId === resolvedBranch.id &&
+            ((code && z.code && z.code.trim().toLowerCase() === code.trim().toLowerCase()) ||
+              getZoneVillageName(z).toLowerCase() === name.trim().toLowerCase())
+        );
+
+        parsed.push({
+          rowIndex: idx + 1,
+          branchId: resolvedBranch.id,
+          branchName: resolvedBranch.name,
+          governorate: normalizeGeoLabel(governorate),
+          district: normalizeGeoLabel(district),
+          code,
+          name: name.trim(),
+          fee: Math.max(0, Number(feeVal.toFixed(currentTenant.settings.decimals))),
+          estimatedMinutes: Math.max(5, minsVal),
+          minOrderAmount: Math.max(0, Number(minOrderVal.toFixed(currentTenant.settings.decimals))),
+          freeDeliveryThreshold: Math.max(0, Number(freeThresholdVal.toFixed(currentTenant.settings.decimals))),
+          accountId: protectedDeliveryAccount.id,
+          accountCode: protectedDeliveryAccount.code,
+          accountName: protectedDeliveryAccount.name,
+          active,
+          actionLabel: existingMatch ? 'تحديث منطقة' : 'منطقة جديدة',
+        });
+      });
+
+      if (parsed.length === 0) {
+        setZoneImportError('لم يتم العثور على أعمدة صالحة تحتوي على "القرية / المنطقة" أو "اسم المنطقة". يرجى استخدام النموذج المعتمد.');
+      }
+      setZoneImportRows(parsed);
+    } catch (err) {
+      setZoneImportError(
+        err instanceof Error && err.message.includes('.xls')
+          ? err.message
+          : 'تعذر قراءة الملف. تأكد من أنه ملف Excel (.xlsx) أو CSV صالح.'
+      );
+      setZoneImportRows([]);
+    }
+  };
+
+  const handleConfirmZoneExcelImport = () => {
+    if (zoneImportRows.length === 0) return;
+    const nextHierarchy = mergeHierarchyWithNames(
+      effectiveHierarchy,
+      zoneImportRows.map((r) => ({ governorate: r.governorate, district: r.district }))
+    );
+    saveDeliveryHierarchy(nextHierarchy);
+
+    const workingZones = [...storeDeliveryZones];
+    let addedCount = 0;
+    let updatedCount = 0;
+
+    zoneImportRows.forEach((r, i) => {
+      const targetBranchId = isSuperAdmin ? r.branchId : currentBranch.id;
+      const existingIdx = workingZones.findIndex(
+        (z) =>
+          z.branchId === targetBranchId &&
+          ((r.code && z.code && z.code.trim().toLowerCase() === r.code.trim().toLowerCase()) ||
+            getZoneVillageName(z).toLowerCase() === r.name.trim().toLowerCase())
+      );
+      const existing = existingIdx >= 0 ? workingZones[existingIdx] : undefined;
+      const govObj = nextHierarchy.governorates.find(
+        (g) => g.name.toLowerCase() === r.governorate.toLowerCase()
+      );
+      const distObj = nextHierarchy.districts.find(
+        (d) => d.governorateId === govObj?.id && d.name.toLowerCase() === r.district.toLowerCase()
+      );
+      const nextZone: StoreDeliveryZone = {
+        id:
+          existing?.id ||
+          `zone_${Date.now().toString(36)}_${i}_${Math.random().toString(36).slice(2, 5)}`,
+        tenantId: currentTenant.id,
+        branchId: targetBranchId,
+        code: r.code || existing?.code || undefined,
+        governorateId: govObj?.id,
+        governorate: r.governorate,
+        districtId: distObj?.id,
+        district: r.district,
+        village: r.name,
+        name: r.name,
+        fee: r.fee,
+        estimatedMinutes: r.estimatedMinutes,
+        minOrderAmount: r.minOrderAmount > 0 ? r.minOrderAmount : undefined,
+        freeDeliveryThreshold: r.freeDeliveryThreshold > 0 ? r.freeDeliveryThreshold : undefined,
+        accountId: protectedDeliveryAccount.id,
+        accountCode: protectedDeliveryAccount.code,
+        accountName: protectedDeliveryAccount.name,
+        active: r.active,
+        updatedAt: new Date().toISOString(),
+      };
+      if (existingIdx >= 0) {
+        workingZones[existingIdx] = nextZone;
+        updatedCount += 1;
+      } else {
+        workingZones.push(nextZone);
+        addedCount += 1;
+      }
+    });
+
+    importStoreDeliveryZonesBulk(workingZones, { added: addedCount, updated: updatedCount });
+    setShowZoneImportModal(false);
+    setZoneImportRows([]);
+    setZoneImportFileName('');
+  };
+
   const subTabDetails: Record<CatalogSubTab, { title: string; subtitle: string }> = {
     products: {
       title: 'المنتجات والتباينات',
@@ -874,6 +1641,11 @@ export const CatalogAdminView: React.FC = () => {
       title: 'الفروع والمستودعات',
       subtitle: 'إدارة الفروع وبيانات الاتصال وعناوين طابعات الفواتير والملصقات',
     },
+    delivery_zones: {
+      title: 'مناطق ورسوم التوصيل',
+      subtitle:
+        'تعريف مناطق التوصيل ورسومها لكل فرع وربطها بحسابات الإيرادات في شجرة الحسابات والمتجر الإلكتروني مع الاستيراد والتصدير',
+    },
     customers: {
       title: 'قائمة العملاء ونقاط الولاء',
       subtitle: 'قاعدة بيانات العملاء المسجلين وأرصدة نقاط الولاء وإجمالي المشتريات وأرصدة أول المدة',
@@ -884,10 +1656,10 @@ export const CatalogAdminView: React.FC = () => {
     },
   };
 
-  if (!canCatalog && !canCustomers) {
+  if (!canCatalog && !canCustomers && !canDeliveryZones) {
     return (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500">
-        ليس لديك صلاحية إدارة الكتالوج أو العملاء.
+        ليس لديك صلاحية إدارة الكتالوج أو مناطق التوصيل أو العملاء.
       </div>
     );
   }
@@ -895,7 +1667,7 @@ export const CatalogAdminView: React.FC = () => {
   return (
     <div className="space-y-5">
       {/* Print Header */}
-      {!showProductModal && !activePreviewProduct && !showImportModal && (
+      {!showProductModal && !activePreviewProduct && !showImportModal && !showZoneImportModal && (
         <div className="hidden print:block border-b border-slate-300 pb-3 mb-4 text-xs">
           <div className="text-lg font-bold">
             {currentTenant.name} — {subTabDetails[subTab].title}
@@ -1739,6 +2511,657 @@ export const CatalogAdminView: React.FC = () => {
       )}
 
       {/* =========================================================
+          TAB 4B: مناطق ورسوم التوصيل (على مستوى الفرع + الربط المحاسبي)
+         ========================================================= */}
+      {subTab === 'delivery_zones' && (
+        <div className={showZoneImportModal ? 'space-y-4 no-print' : 'space-y-4'}>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-slate-500">المحافظات والمراكز</div>
+              <div className="text-xl font-bold tabular-nums mt-1">
+                {effectiveHierarchy.governorates.length} / {effectiveHierarchy.districts.length}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-slate-500">القرى والمناطق النشطة</div>
+              <div className="text-xl font-bold tabular-nums mt-1 text-emerald-700 dark:text-emerald-400">
+                {zoneKpis.activeCount} / {zoneKpis.total}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-slate-500">متوسط رسوم التوصيل</div>
+              <div className="text-xl font-bold tabular-nums mt-1 text-teal-700 dark:text-teal-400">
+                {formatMoney(zoneKpis.avgFee)}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-slate-500">إيرادات التوصيل المحققة</div>
+              <div className="text-xl font-bold tabular-nums mt-1 text-indigo-700 dark:text-indigo-400">
+                {formatMoney(zoneKpis.totalDeliveryRevenue)}
+              </div>
+            </div>
+          </div>
+
+          {/* 3-Level Parent Hierarchy Builder (Level 1 Governorates & Level 2 Districts/Cities) */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 text-xs no-print">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-bold text-sm flex items-center gap-2">
+                  <FolderTree className="w-4 h-4 text-teal-700" />
+                  <span>التقسيم الجغرافي الهرمي (المستوى 1: المحافظات ← المستوى 2: المراكز / المدن)</span>
+                </h2>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  أضف المحافظات ثم المراكز والمدن التابعة لكل محافظة، وبعدها حدّد القرى والمناطق ورسوم التوصيل في المستوى الثالث.
+                </p>
+              </div>
+              {editingParentItem && (
+                <div className="flex items-center gap-1.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1">
+                  <input
+                    type="text"
+                    value={editingParentItem.name}
+                    onChange={(e) => setEditingParentItem({ ...editingParentItem, name: e.target.value })}
+                    className="rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-bold"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSaveParentRename}
+                    className="px-2.5 py-1 rounded bg-teal-700 text-white font-bold"
+                  >
+                    حفظ الاسم
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingParentItem(null)}
+                    className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Level 1: Governorates */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 space-y-2.5">
+                <div className="font-bold text-slate-700 dark:text-slate-200">
+                  1. المحافظات ({effectiveHierarchy.governorates.length})
+                </div>
+                <form onSubmit={handleAddGovernorate} className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newGovName}
+                    onChange={(e) => setNewGovName(e.target.value)}
+                    placeholder="اسم المحافظة الجديدة (مثال: الجيزة، حولي...)"
+                    className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 shrink-0"
+                  >
+                    + محافظة
+                  </button>
+                </form>
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                  {effectiveHierarchy.governorates.map((g) => {
+                    const isSelected = g.id === selectedMgmtGovId;
+                    const distCount = effectiveHierarchy.districts.filter((d) => d.governorateId === g.id).length;
+                    return (
+                      <div
+                        key={g.id}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border cursor-pointer transition ${
+                          isSelected
+                            ? 'bg-teal-700 text-white border-teal-700'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-teal-500'
+                        }`}
+                        onClick={() => {
+                          setSelectedMgmtGovId(g.id);
+                          setZoneGov(g.name);
+                          const firstDist = effectiveHierarchy.districts.find((d) => d.governorateId === g.id);
+                          if (firstDist) setZoneDist(firstDist.name);
+                        }}
+                      >
+                        <span className="font-bold">{g.name}</span>
+                        <span className={`text-[10px] ${isSelected ? 'text-teal-100' : 'text-slate-400'}`}>
+                          ({distCount})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            setEditingParentItem({ kind: 'gov', id: g.id, name: g.name });
+                          }}
+                          className={`p-0.5 rounded ${isSelected ? 'hover:bg-teal-800' : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}
+                          title="تعديل اسم المحافظة"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            handleDeleteGovernorate(g.id);
+                          }}
+                          className={`p-0.5 rounded ${isSelected ? 'hover:bg-rose-700 text-rose-100' : 'hover:bg-rose-50 text-rose-600'}`}
+                          title="حذف المحافظة"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Level 2: Districts / Cities under Selected Governorate */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 space-y-2.5">
+                <div className="font-bold text-slate-700 dark:text-slate-200">
+                  2. المراكز / المدن التابعة لـ{' '}
+                  <span className="text-teal-700 dark:text-teal-400">
+                    {effectiveHierarchy.governorates.find((g) => g.id === selectedMgmtGovId)?.name || '—'}
+                  </span>
+                </div>
+                <form onSubmit={handleAddDistrict} className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newDistName}
+                    onChange={(e) => setNewDistName(e.target.value)}
+                    disabled={!selectedMgmtGovId}
+                    placeholder="اسم المركز أو المدينة (مثال: السالمية، 6 أكتوبر...)"
+                    className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 disabled:opacity-50"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!selectedMgmtGovId}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700 shrink-0 disabled:opacity-40"
+                  >
+                    + مركز / مدينة
+                  </button>
+                </form>
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                  {effectiveHierarchy.districts
+                    .filter((d) => d.governorateId === selectedMgmtGovId)
+                    .map((d) => {
+                      const parentGovName = effectiveHierarchy.governorates.find((g) => g.id === selectedMgmtGovId)?.name || '';
+                      const isSelDist = normalizeGeoLabel(zoneDist).toLowerCase() === d.name.toLowerCase();
+                      return (
+                        <div
+                          key={d.id}
+                          onClick={() => {
+                            if (parentGovName) setZoneGov(parentGovName);
+                            setZoneDist(d.name);
+                          }}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border cursor-pointer transition ${
+                            isSelDist
+                              ? 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-500'
+                          }`}
+                        >
+                          <span className="font-bold">{d.name}</span>
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              setEditingParentItem({ kind: 'dist', id: d.id, name: d.name });
+                            }}
+                            className={`p-0.5 rounded ${isSelDist ? 'hover:bg-indigo-700' : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}
+                            title="تعديل"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              handleDeleteDistrict(d.id);
+                            }}
+                            className={`p-0.5 rounded ${isSelDist ? 'hover:bg-rose-700 text-rose-100' : 'hover:bg-rose-50 text-rose-600'}`}
+                            title="حذف"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  {selectedMgmtGovId &&
+                    effectiveHierarchy.districts.filter((d) => d.governorateId === selectedMgmtGovId).length === 0 && (
+                      <span className="text-slate-400 py-1">لا توجد مراكز/مدن مضافة تحت هذه المحافظة بعد.</span>
+                    )}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            {/* Add / Edit Level-3 Village/Zone Form */}
+            <form
+              onSubmit={handleSaveZone}
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 text-xs h-fit no-print"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-bold text-sm flex items-center gap-2">
+                  <MapPin className="w-4 h-4 text-teal-700" />
+                  <span>{editingZoneId ? 'تعديل قرية / منطقة توصيل' : '3. إضافة قرية / منطقة وتسعيرها'}</span>
+                </h2>
+                {!isSuperAdmin && (
+                  <span className="text-[11px] font-bold text-teal-700 dark:text-teal-400">
+                    {currentBranch.name}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="col-span-2">
+                  <label className="block text-slate-500 mb-1">الفرع المختص بالتوصيل *</label>
+                  <select
+                    value={isSuperAdmin ? zoneBranchId : currentBranch.id}
+                    disabled={!isSuperAdmin}
+                    onChange={(e) => setZoneBranchId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 disabled:opacity-70"
+                  >
+                    {scopedBranches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} ({b.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-500 mb-1">المحافظة (المستوى 1) *</label>
+                  <select
+                    required
+                    value={zoneGov}
+                    onChange={(e) => {
+                      const nextG = e.target.value;
+                      setZoneGov(nextG);
+                      const govObj = effectiveHierarchy.governorates.find((g) => g.name === nextG);
+                      const firstD = govObj
+                        ? effectiveHierarchy.districts.find((d) => d.governorateId === govObj.id)
+                        : undefined;
+                      setZoneDist(firstD?.name || '');
+                    }}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+                  >
+                    <option value="">-- اختر المحافظة --</option>
+                    {effectiveHierarchy.governorates.map((g) => (
+                      <option key={g.id} value={g.name}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-500 mb-1">المركز / المدينة (المستوى 2) *</label>
+                  <select
+                    required
+                    value={zoneDist}
+                    onChange={(e) => setZoneDist(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+                  >
+                    <option value="">-- اختر المركز / المدينة --</option>
+                    {(() => {
+                      const govObj = effectiveHierarchy.governorates.find(
+                        (g) => g.name.toLowerCase() === normalizeGeoLabel(zoneGov).toLowerCase()
+                      );
+                      const distList = govObj
+                        ? effectiveHierarchy.districts.filter((d) => d.governorateId === govObj.id)
+                        : [];
+                      return distList.map((d) => (
+                        <option key={d.id} value={d.name}>
+                          {d.name}
+                        </option>
+                      ));
+                    })()}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-500 mb-1">كود القرية / المنطقة</label>
+                  <input
+                    type="text"
+                    value={zoneCode}
+                    onChange={(e) => setZoneCode(e.target.value)}
+                    placeholder="مثال: ZN-01"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono-tabular"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">القرية / المنطقة (المستوى 3) *</label>
+                  <input
+                    type="text"
+                    required
+                    value={zoneName}
+                    onChange={(e) => setZoneName(e.target.value)}
+                    placeholder="مثال: قرية كذا / حي كذا"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-500 mb-1">رسوم التوصيل ({currentTenant.settings.currency}) *</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    required
+                    value={zoneFee}
+                    onChange={(e) => setZoneFee(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 tabular-nums font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">مدة التوصيل (دقيقة)</label>
+                  <input
+                    type="number"
+                    min="5"
+                    step="5"
+                    value={zoneMins}
+                    onChange={(e) => setZoneMins(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-500 mb-1">الحد الأدنى للطلب</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={zoneMinOrder}
+                    onChange={(e) => setZoneMinOrder(e.target.value)}
+                    placeholder="0 = الإعداد العام"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">حد التوصيل المجاني</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={zoneFreeThreshold}
+                    onChange={(e) => setZoneFreeThreshold(e.target.value)}
+                    placeholder="0 = الإعداد العام"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 tabular-nums"
+                  />
+                </div>
+
+                <div className="col-span-2 rounded-lg border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 px-3 py-2 flex items-start gap-2">
+                  <Lock className="w-3.5 h-3.5 text-indigo-700 dark:text-indigo-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="font-bold text-indigo-900 dark:text-indigo-200">
+                      ربط محاسبي تلقائي ومحمي ({protectedDeliveryAccount.code})
+                    </div>
+                    <div className="text-[11px] text-indigo-700 dark:text-indigo-300">
+                      {protectedDeliveryAccount.name} — مربوط آلياً مع جميع القرى والمناطق ولا يمكن فك ارتباطه.
+                    </div>
+                  </div>
+                </div>
+
+                <label className="col-span-2 flex items-center gap-2 pt-1 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={zoneActive}
+                    onChange={(e) => setZoneActive(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-700"
+                  />
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    القرية/المنطقة نشطة ومتاحة للعملاء في المتجر الإلكتروني
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="submit"
+                  className="flex-1 py-2 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 inline-flex items-center justify-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{editingZoneId ? 'حفظ التعديلات' : 'حفظ القرية / المنطقة'}</span>
+                </button>
+                {editingZoneId && (
+                  <button
+                    type="button"
+                    onClick={resetZoneForm}
+                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700"
+                  >
+                    إلغاء
+                  </button>
+                )}
+              </div>
+            </form>
+
+            {/* Delivery Zones Table & Actions */}
+            <div className="lg:col-span-2 space-y-3">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-2.5 no-print">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0 text-xs">
+                    <div className="relative flex-1 min-w-[160px] max-w-xs">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={zoneSearch}
+                        onChange={(e) => setZoneSearch(e.target.value)}
+                        placeholder="بحث بالمحافظة أو المركز أو القرية..."
+                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
+                      />
+                    </div>
+                    {isSuperAdmin && (
+                      <select
+                        value={zoneBranchFilter}
+                        onChange={(e) => setZoneBranchFilter(e.target.value)}
+                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
+                      >
+                        <option value="all">كل الفروع</option>
+                        {branches.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <select
+                      value={zoneStatusFilter}
+                      onChange={(e) => setZoneStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
+                    >
+                      <option value="all">كل الحالات</option>
+                      <option value="active">نشطة فقط</option>
+                      <option value="inactive">متوقفة فقط</option>
+                    </select>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={handleDownloadZonesTemplate}
+                      className="px-2.5 py-1.5 rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/30 text-teal-800 dark:text-teal-300 font-semibold inline-flex items-center gap-1 hover:bg-teal-100"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>نموذج إكسيل</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setZoneImportError('');
+                        setZoneImportRows([]);
+                        setZoneImportFileName('');
+                        setShowZoneImportModal(true);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold inline-flex items-center gap-1 hover:bg-indigo-700"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>استيراد إكسيل</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportZonesExcel}
+                      className="px-2.5 py-1.5 rounded-lg bg-teal-700 text-white font-semibold inline-flex items-center gap-1 hover:bg-teal-800"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>تصدير إكسيل</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => printDocument()}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-semibold inline-flex items-center gap-1 hover:bg-slate-50"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>طباعة</span>
+                    </button>
+                  </div>
+                </div>
+
+                <CascadingGeoPicker
+                  zones={scopedDeliveryZones}
+                  hierarchy={effectiveHierarchy}
+                  branchId={effectiveZoneBranchFilter}
+                  mode="filter"
+                  showLabels={false}
+                  compact
+                  value={zoneGeoFilter}
+                  onChange={setZoneGeoFilter}
+                />
+              </div>
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-right text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                      <tr>
+                        <th className="py-2.5 px-3">القرية / المنطقة (المستوى 3)</th>
+                        <th className="py-2.5 px-3">المحافظة / المركز</th>
+                        <th className="py-2.5 px-3">الفرع</th>
+                        <th className="py-2.5 px-3">رسوم التوصيل</th>
+                        <th className="py-2.5 px-3">المدة / الحدود</th>
+                        <th className="py-2.5 px-3">الربط المحاسبي</th>
+                        <th className="py-2.5 px-3">الأداء المحقق</th>
+                        <th className="py-2.5 px-3">الحالة</th>
+                        <th className="py-2.5 px-3 no-print">إجراءات</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {filteredDeliveryZones.length === 0 ? (
+                        <tr>
+                          <td colSpan={9} className="py-8 text-center text-slate-400">
+                            لا توجد مناطق توصيل مطابقة للبحث أو الفلتر المحدد.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredDeliveryZones.map((z) => {
+                          const br = branches.find((b) => b.id === z.branchId);
+                          const metrics = getZoneMetrics(z);
+                          return (
+                            <tr key={z.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                              <td className="py-2.5 px-3">
+                                <div className="font-bold text-slate-900 dark:text-slate-100">
+                                  {getZoneVillageName(z)}
+                                </div>
+                                {z.code && (
+                                  <div className="text-[11px] font-mono-tabular text-slate-400">{z.code}</div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-[11px] text-slate-600 dark:text-slate-300">
+                                <div className="font-semibold">{z.governorate || '—'}</div>
+                                <div className="text-slate-400">{z.district || '—'}</div>
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
+                                {br?.name || z.branchId}
+                              </td>
+                              <td className="py-2.5 px-3 font-extrabold tabular-nums text-teal-700 dark:text-teal-400">
+                                {formatMoney(z.fee)}
+                              </td>
+                              <td className="py-2.5 px-3 text-[11px] text-slate-500">
+                                <div>~{z.estimatedMinutes} دقيقة</div>
+                                {(Number(z.minOrderAmount || 0) > 0 ||
+                                  Number(z.freeDeliveryThreshold || 0) > 0) && (
+                                  <div className="text-[10px] text-slate-400 mt-0.5 space-x-2 space-x-reverse">
+                                    {Number(z.minOrderAmount || 0) > 0 && (
+                                      <span>أدنى: {formatMoney(Number(z.minOrderAmount))}</span>
+                                    )}
+                                    {Number(z.freeDeliveryThreshold || 0) > 0 && (
+                                      <span className="text-emerald-600 dark:text-emerald-400">
+                                        مجاني ≥ {formatMoney(Number(z.freeDeliveryThreshold))}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-[11px]">
+                                <div className="inline-flex items-center gap-1 font-mono-tabular font-bold text-indigo-700 dark:text-indigo-400">
+                                  <Lock className="w-3 h-3" />
+                                  <span>{protectedDeliveryAccount.code}</span>
+                                </div>
+                                <div className="text-slate-500 truncate max-w-[140px]">
+                                  {protectedDeliveryAccount.name}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-[11px]">
+                                <div className="font-bold tabular-nums">{formatMoney(metrics.revenue)}</div>
+                                <div className="text-slate-400">{metrics.ordersCount} طلب</div>
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    upsertStoreDeliveryZone({
+                                      ...z,
+                                      active: z.active === false,
+                                      updatedAt: new Date().toISOString(),
+                                    })
+                                  }
+                                  className={`text-[11px] font-bold hover:underline ${
+                                    z.active !== false
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : 'text-rose-600'
+                                  }`}
+                                >
+                                  {z.active !== false ? 'نشط' : 'متوقف'}
+                                </button>
+                              </td>
+                              <td className="py-2.5 px-3 no-print">
+                                <div className="flex items-center gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingZoneId(z.id);
+                                      setZoneBranchId(z.branchId);
+                                      setZoneGov(z.governorate || '');
+                                      setZoneDist(z.district || '');
+                                      setZoneCode(z.code || '');
+                                      setZoneName(getZoneVillageName(z));
+                                      setZoneFee(String(z.fee));
+                                      setZoneMins(String(z.estimatedMinutes));
+                                      setZoneMinOrder(String(z.minOrderAmount || 0));
+                                      setZoneFreeThreshold(String(z.freeDeliveryThreshold || 0));
+                                      setZoneActive(z.active !== false);
+                                    }}
+                                    className="text-teal-700 dark:text-teal-400 font-semibold hover:underline inline-flex items-center gap-1"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    <span>تعديل</span>
+                                  </button>
+                                  {renderDeleteButton(`dz_${z.id}`, () => {
+                                    deleteStoreDeliveryZone(z.id);
+                                    if (editingZoneId === z.id) resetZoneForm();
+                                  })}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =========================================================
           TAB 5: العملاء
          ========================================================= */}
       {subTab === 'customers' && (
@@ -1765,83 +3188,113 @@ export const CatalogAdminView: React.FC = () => {
           </div>
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-            <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 no-print">
-              <span className="font-bold text-sm flex items-center gap-2">
-                <Users className="w-4 h-4 text-teal-700" />
-                <span>قائمة العملاء ({filteredCustomers.length})</span>
-              </span>
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={custSearch}
-                    onChange={(e) => setCustSearch(e.target.value)}
-                    placeholder="بحث بالاسم أو الهاتف أو الحساب أو المندوب..."
-                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
-                  />
+            <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 space-y-2.5 no-print">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-sm flex items-center gap-2">
+                  <Users className="w-4 h-4 text-teal-700" />
+                  <span>قائمة العملاء ({filteredCustomers.length})</span>
+                </span>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={custSearch}
+                      onChange={(e) => setCustSearch(e.target.value)}
+                      placeholder="بحث بالاسم أو الهاتف أو المنطقة أو المندوب..."
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
+                    />
+                  </div>
+                  <select
+                    value={custSort}
+                    onChange={(e) => setCustSort(e.target.value as typeof custSort)}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
+                  >
+                    <option value="spent_desc">الأعلى إنفاقاً</option>
+                    <option value="points_desc">الأعلى نقاطاً</option>
+                    <option value="newest">الأحدث تسجيلاً</option>
+                    <option value="name_asc">الاسم (أ - ي)</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      exportCsv(
+                        `customers-${currentTenant.slug}.csv`,
+                        [
+                          'الاسم',
+                          'رقم الحساب',
+                          'الهاتف',
+                          'المحافظة',
+                          'المركز / المدينة',
+                          'القرية / المنطقة',
+                          'العنوان التفصيلي',
+                          'المندوب',
+                          'نقاط الولاء',
+                          'إجمالي المشتريات',
+                          'تاريخ التسجيل',
+                        ],
+                        filteredCustomers.map((c) => {
+                          const resolved = resolveEntityGeo(c, storeDeliveryZones);
+                          return [
+                            c.name,
+                            c.accountNumber || '',
+                            c.phone,
+                            resolved.governorate,
+                            resolved.district,
+                            resolved.village,
+                            c.address || '',
+                            c.salesRepName || salesReps.find((r) => r.id === c.salesRepId)?.name || '',
+                            c.loyaltyPoints,
+                            c.totalSpent,
+                            formatDateEn(c.createdAt),
+                          ];
+                        })
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingCustomerId(null);
+                      setCustName('');
+                      setCustPhone('');
+                      setCustAccountNumber('');
+                      setCustGeo({ governorate: '', district: '', village: '', deliveryZoneId: '' });
+                      setCustAddress('');
+                      setCustSalesRepId('');
+                      setCustPoints('0');
+                      setCustOpenMode('fixed');
+                      setCustOpenFixed('0');
+                      setCustOpenDate(getTodayIsoDate());
+                      setCustOpenInstallments([]);
+                      switchSubTab('customers_new');
+                    }}
+                    className="px-3.5 py-1.5 rounded-lg bg-teal-700 text-white font-bold inline-flex items-center gap-1.5 hover:bg-teal-800"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>إضافة عميل جديد</span>
+                  </button>
                 </div>
-                <select
-                  value={custSort}
-                  onChange={(e) => setCustSort(e.target.value as typeof custSort)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
-                >
-                  <option value="spent_desc">الأعلى إنفاقاً</option>
-                  <option value="points_desc">الأعلى نقاطاً</option>
-                  <option value="newest">الأحدث تسجيلاً</option>
-                  <option value="name_asc">الاسم (أ - ي)</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={() =>
-                    exportCsv(
-                      `customers-${currentTenant.slug}.csv`,
-                      ['الاسم', 'رقم الحساب', 'الهاتف', 'العنوان', 'المندوب', 'نقاط الولاء', 'إجمالي المشتريات', 'تاريخ التسجيل'],
-                      filteredCustomers.map((c) => [
-                        c.name,
-                        c.accountNumber || '',
-                        c.phone,
-                        c.address || '',
-                        c.salesRepName || salesReps.find((r) => r.id === c.salesRepId)?.name || '',
-                        c.loyaltyPoints,
-                        c.totalSpent,
-                        formatDateEn(c.createdAt),
-                      ])
-                    )
-                  }
-                  className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold inline-flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>CSV</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingCustomerId(null);
-                    setCustName('');
-                    setCustPhone('');
-                    setCustAccountNumber('');
-                    setCustAddress('');
-                    setCustSalesRepId('');
-                    setCustPoints('0');
-                    setCustOpenMode('fixed');
-                    setCustOpenFixed('0');
-                    setCustOpenDate(getTodayIsoDate());
-                    setCustOpenInstallments([]);
-                    switchSubTab('customers_new');
-                  }}
-                  className="px-3.5 py-1.5 rounded-lg bg-teal-700 text-white font-bold inline-flex items-center gap-1.5 hover:bg-teal-800"
-                >
-                  <UserPlus className="w-3.5 h-3.5" />
-                  <span>إضافة عميل جديد</span>
-                </button>
               </div>
+              <CascadingGeoPicker
+                zones={storeDeliveryZones}
+                hierarchy={effectiveHierarchy}
+                mode="filter"
+                showLabels={false}
+                compact
+                value={custGeoFilter}
+                onChange={setCustGeoFilter}
+              />
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-right">
                 <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500">
                   <tr>
-                    <th className="py-2.5 px-4">الاسم</th>
+                    <th className="py-2.5 px-4">الاسم والمنطقة</th>
                     <th className="py-2.5 px-4">رقم الحساب</th>
                     <th className="py-2.5 px-4">الهاتف</th>
                     <th className="py-2.5 px-4">المندوب</th>
@@ -1861,6 +3314,8 @@ export const CatalogAdminView: React.FC = () => {
                   ) : (
                     filteredCustomers.map((c) => {
                       const repName = c.salesRepName || salesReps.find((r) => r.id === c.salesRepId)?.name;
+                      const resolvedGeo = resolveEntityGeo(c, storeDeliveryZones);
+                      const geoPath = formatGeoPath(resolvedGeo);
                       const openAmt =
                         c.openingBalanceMode === 'installments' && c.openingBalanceInstallments?.length
                           ? c.openingBalanceInstallments.reduce((s, r) => s + Number(r.amount || 0), 0)
@@ -1869,6 +3324,11 @@ export const CatalogAdminView: React.FC = () => {
                         <tr key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                           <td className="py-2.5 px-4">
                             <div className="font-bold">{c.name}</div>
+                            {geoPath && (
+                              <div className="text-[11px] font-semibold text-teal-700 dark:text-teal-400">
+                                {geoPath}
+                              </div>
+                            )}
                             {c.address && <div className="text-[11px] text-slate-400">{c.address}</div>}
                           </td>
                           <td className="py-2.5 px-4 font-mono-tabular text-slate-600 dark:text-slate-300">
@@ -1898,10 +3358,17 @@ export const CatalogAdminView: React.FC = () => {
                                 <button
                                   type="button"
                                   onClick={() => {
+                                    const rGeo = resolveEntityGeo(c, storeDeliveryZones);
                                     setEditingCustomerId(c.id);
                                     setCustName(c.name);
                                     setCustPhone(c.phone);
                                     setCustAccountNumber(c.accountNumber || '');
+                                    setCustGeo({
+                                      governorate: rGeo.governorate,
+                                      district: rGeo.district,
+                                      village: rGeo.village,
+                                      deliveryZoneId: rGeo.deliveryZoneId,
+                                    });
                                     setCustAddress(c.address || '');
                                     setCustSalesRepId(c.salesRepId || '');
                                     setCustPoints(String(c.loyaltyPoints));
@@ -1953,6 +3420,7 @@ export const CatalogAdminView: React.FC = () => {
                   setCustName('');
                   setCustPhone('');
                   setCustAccountNumber('');
+                  setCustGeo({ governorate: '', district: '', village: '', deliveryZoneId: '' });
                   setCustAddress('');
                   setCustSalesRepId('');
                   setCustPoints('0');
@@ -1993,6 +3461,10 @@ export const CatalogAdminView: React.FC = () => {
                 name: custName.trim(),
                 phone: custPhone.trim(),
                 accountNumber: custAccountNumber.trim() || undefined,
+                governorate: custGeo.governorate || undefined,
+                district: custGeo.district || undefined,
+                village: custGeo.village || undefined,
+                deliveryZoneId: custGeo.deliveryZoneId || undefined,
                 address: custAddress.trim() || undefined,
                 salesRepId: custSalesRepId || undefined,
                 salesRepName: selectedRep?.name || undefined,
@@ -2009,6 +3481,7 @@ export const CatalogAdminView: React.FC = () => {
               setCustName('');
               setCustPhone('');
               setCustAccountNumber('');
+              setCustGeo({ governorate: '', district: '', village: '', deliveryZoneId: '' });
               setCustAddress('');
               setCustSalesRepId('');
               setCustPoints('0');
@@ -2029,7 +3502,7 @@ export const CatalogAdminView: React.FC = () => {
                   {editingCustomerId ? 'تعديل بطاقة العميل' : 'بطاقة إضافة عميل جديد'}
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  أدخل بيانات العميل الأساسية وحدد المندوب ورصيد أول المدة إن وجد
+                  أدخل بيانات العميل الأساسية وحدد المحافظة والمركز والقرية والعنوان والمندوب
                 </p>
               </div>
             </div>
@@ -2085,11 +3558,22 @@ export const CatalogAdminView: React.FC = () => {
                     ))}
                 </select>
               </div>
+              <div className="sm:col-span-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 space-y-2.5">
+                <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                  النطاق الجغرافي للعميل (المحافظة ← المركز / المدينة ← القرية / المنطقة)
+                </div>
+                <CascadingGeoPicker
+                  zones={storeDeliveryZones}
+                  hierarchy={effectiveHierarchy}
+                  value={custGeo}
+                  onChange={setCustGeo}
+                />
+              </div>
               <div>
-                <label className="block mb-1.5 text-slate-600 dark:text-slate-300 font-bold">العنوان</label>
+                <label className="block mb-1.5 text-slate-600 dark:text-slate-300 font-bold">العنوان التفصيلي (الشارع / القطعة / المنزل)</label>
                 <input
                   type="text"
-                  placeholder="المدينة - المنطقة - الشارع"
+                  placeholder="الشارع - رقم المنزل / العمارة - علامة مميزة"
                   value={custAddress}
                   onChange={(e) => setCustAddress(e.target.value)}
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-xs"
@@ -3047,6 +4531,169 @@ export const CatalogAdminView: React.FC = () => {
                 className="px-5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 disabled:opacity-40"
               >
                 تأكيد استيراد {importRows.length > 0 ? `(${importRows.length} صف)` : ''}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =========================================================
+          MODAL: استيراد مناطق ورسوم التوصيل من Excel / CSV
+         ========================================================= */}
+      {showZoneImportModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4 no-print">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  استيراد مناطق ورسوم التوصيل من Excel
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  يدعم ملفات (.xlsx / .csv) مع مطابقة الفرع والحساب المحاسبي تلقائياً
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowZoneImportModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              <div className="rounded-xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/70 dark:bg-teal-950/20 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="font-bold text-teal-900 dark:text-teal-200">
+                    نطاق الفرع عند الاستيراد:{' '}
+                    {isSuperAdmin ? 'حسب عمود الفرع بالملف (افتراضي: الفرع الحالي)' : currentBranch.name}
+                  </div>
+                  <div className="text-teal-700 dark:text-teal-300 mt-0.5">
+                    يتم ربط جميع المناطق المستوردة آلياً بالحساب المحاسبي المحمي ({protectedDeliveryAccount.code} — {protectedDeliveryAccount.name}).
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDownloadZonesTemplate}
+                  className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-teal-300 dark:border-teal-800 text-teal-800 dark:text-teal-300 font-semibold inline-flex items-center gap-1.5 hover:bg-teal-50"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>تنزيل النموذج المعتمد</span>
+                </button>
+              </div>
+
+              <div className="border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-6 text-center space-y-2 bg-slate-50/70 dark:bg-slate-950/40">
+                <input
+                  ref={zoneExcelInputRef}
+                  type="file"
+                  accept=".xlsx,.csv"
+                  onChange={(e) => handleZoneExcelFileChange(e.target.files?.[0] || null)}
+                  className="hidden"
+                />
+                <Upload className="w-7 h-7 text-indigo-600 mx-auto" />
+                <div className="font-semibold text-slate-700 dark:text-slate-200">
+                  {zoneImportFileName ? `الملف المختار: ${zoneImportFileName}` : 'اختر ملف Excel (.xlsx) أو CSV'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => zoneExcelInputRef.current?.click()}
+                  className="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700 inline-flex items-center gap-1.5"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>اختيار ملف من الجهاز</span>
+                </button>
+              </div>
+
+              {zoneImportError && (
+                <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 p-3 text-rose-700 dark:text-rose-300 font-semibold">
+                  {zoneImportError}
+                </div>
+              )}
+
+              {zoneImportRows.length > 0 && (
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                  <div className="bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                    <span className="font-bold">معاينة المناطق المقروءة ({zoneImportRows.length} صف)</span>
+                    <span className="text-[11px] text-slate-500">
+                      جديد: {zoneImportRows.filter((r) => r.actionLabel === 'منطقة جديدة').length} · تحديث:{' '}
+                      {zoneImportRows.filter((r) => r.actionLabel === 'تحديث منطقة').length}
+                    </span>
+                  </div>
+                  <div className="max-h-72 overflow-auto">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3">الإجراء</th>
+                          <th className="py-2 px-3">الفرع</th>
+                          <th className="py-2 px-3">المحافظة</th>
+                          <th className="py-2 px-3">المركز / المدينة</th>
+                          <th className="py-2 px-3">الكود</th>
+                          <th className="py-2 px-3">القرية / المنطقة</th>
+                          <th className="py-2 px-3">الرسوم</th>
+                          <th className="py-2 px-3">المدة</th>
+                          <th className="py-2 px-3">الأدنى</th>
+                          <th className="py-2 px-3">المجاني</th>
+                          <th className="py-2 px-3">الحساب المحاسبي</th>
+                          <th className="py-2 px-3">الحالة</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {zoneImportRows.map((r) => (
+                          <tr key={r.rowIndex}>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <span
+                                className={`font-semibold ${
+                                  r.actionLabel === 'تحديث منطقة'
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-emerald-700 dark:text-emerald-400'
+                                }`}
+                              >
+                                {r.actionLabel}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3">{r.branchName}</td>
+                            <td className="py-2 px-3">{r.governorate}</td>
+                            <td className="py-2 px-3">{r.district}</td>
+                            <td className="py-2 px-3 font-mono-tabular">{r.code || '—'}</td>
+                            <td className="py-2 px-3 font-bold">{r.name}</td>
+                            <td className="py-2 px-3 tabular-nums font-bold text-teal-700 dark:text-teal-400">
+                              {formatMoney(r.fee)}
+                            </td>
+                            <td className="py-2 px-3 tabular-nums">{r.estimatedMinutes} د</td>
+                            <td className="py-2 px-3 tabular-nums">
+                              {r.minOrderAmount > 0 ? formatMoney(r.minOrderAmount) : '—'}
+                            </td>
+                            <td className="py-2 px-3 tabular-nums">
+                              {r.freeDeliveryThreshold > 0 ? formatMoney(r.freeDeliveryThreshold) : '—'}
+                            </td>
+                            <td className="py-2 px-3 text-[11px]">
+                              <span className="font-mono-tabular font-bold">{r.accountCode}</span> — {r.accountName}
+                            </td>
+                            <td className="py-2 px-3">{r.active ? 'نشط' : 'متوقف'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950/40">
+              <button
+                type="button"
+                onClick={() => setShowZoneImportModal(false)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+              >
+                إغلاق
+              </button>
+              <button
+                type="button"
+                disabled={zoneImportRows.length === 0}
+                onClick={handleConfirmZoneExcelImport}
+                className="px-5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 disabled:opacity-40"
+              >
+                تأكيد استيراد {zoneImportRows.length > 0 ? `(${zoneImportRows.length} منطقة)` : ''}
               </button>
             </div>
           </div>

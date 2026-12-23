@@ -35,6 +35,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { CascadingGeoPicker } from './ui/CascadingGeoPicker';
 import {
   getInvoiceCategoryLabel,
   isMandatoryA4Category,
@@ -163,6 +164,7 @@ export const PosTerminalView: React.FC = () => {
     notifyToast,
     setActiveTab,
     isSuperAdmin,
+    storeDeliveryZones,
     storeOrders,
     storeOffers,
     storeDrivers,
@@ -306,6 +308,12 @@ export const PosTerminalView: React.FC = () => {
   const [newCustName, setNewCustName] = useState('');
   const [newCustPhone, setNewCustPhone] = useState('');
   const [newCustAccountNumber, setNewCustAccountNumber] = useState('');
+  const [newCustGeo, setNewCustGeo] = useState({
+    governorate: '',
+    district: '',
+    village: '',
+    deliveryZoneId: '',
+  });
   const [newCustAddress, setNewCustAddress] = useState('');
   const [newCustSalesRepId, setNewCustSalesRepId] = useState('');
   const [showCustomerDisplay, setShowCustomerDisplay] = useState(false);
@@ -3534,7 +3542,7 @@ export const PosTerminalView: React.FC = () => {
       {/* Quick Add Customer Modal */}
       {showAddCustomer && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-sm p-5 space-y-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-md p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="font-bold text-sm">إضافة عميل سريع</h3>
               <button onClick={() => setShowAddCustomer(false)}><X className="w-4 h-4" /></button>
@@ -3545,6 +3553,10 @@ export const PosTerminalView: React.FC = () => {
                 if (!newCustName.trim()) return;
                 const c = addQuickCustomer(newCustName.trim(), newCustPhone.trim(), {
                   accountNumber: newCustAccountNumber.trim() || undefined,
+                  governorate: newCustGeo.governorate || undefined,
+                  district: newCustGeo.district || undefined,
+                  village: newCustGeo.village || undefined,
+                  deliveryZoneId: newCustGeo.deliveryZoneId || undefined,
                   address: newCustAddress.trim() || undefined,
                   salesRepId: newCustSalesRepId || undefined,
                 });
@@ -3553,6 +3565,7 @@ export const PosTerminalView: React.FC = () => {
                 setNewCustName('');
                 setNewCustPhone('');
                 setNewCustAccountNumber('');
+                setNewCustGeo({ governorate: '', district: '', village: '', deliveryZoneId: '' });
                 setNewCustAddress('');
                 setNewCustSalesRepId('');
                 setShowAddCustomer(false);
@@ -3582,9 +3595,17 @@ export const PosTerminalView: React.FC = () => {
                 onChange={(e) => setNewCustAccountNumber(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-tabular"
               />
+              <CascadingGeoPicker
+                zones={storeDeliveryZones}
+                hierarchy={currentTenant.settings.deliveryHierarchy}
+                activeOnly
+                compact
+                value={newCustGeo}
+                onChange={setNewCustGeo}
+              />
               <input
                 type="text"
-                placeholder="عنوان العميل (اختياري)"
+                placeholder="العنوان التفصيلي (الشارع / القطعة / المنزل)"
                 value={newCustAddress}
                 onChange={(e) => setNewCustAddress(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"

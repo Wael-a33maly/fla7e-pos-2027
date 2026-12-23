@@ -107,6 +107,8 @@ export const StoreAdminView: React.FC = () => {
     markOnlineOrderPaid,
     currentBranch,
     currentUser,
+    isSuperAdmin,
+    navigateTo,
   } = usePos();
 
   const resolvedActiveTab = ((): StoreAdminTab => {
@@ -324,31 +326,53 @@ export const StoreAdminView: React.FC = () => {
   };
 
   // ==================== ZONES & DRIVERS STATE ====================
-  const [zoneBranchId, setZoneBranchId] = useState(branches[0]?.id || '');
+  const scopedDeliveryBranches = useMemo(
+    () => (isSuperAdmin ? branches : branches.filter((b) => b.id === currentBranch.id)),
+    [branches, currentBranch.id, isSuperAdmin]
+  );
+  const scopedDeliveryZones = useMemo(
+    () =>
+      isSuperAdmin
+        ? storeDeliveryZones
+        : storeDeliveryZones.filter((z) => z.branchId === currentBranch.id),
+    [currentBranch.id, isSuperAdmin, storeDeliveryZones]
+  );
+
+  const [zoneBranchId, setZoneBranchId] = useState(currentBranch.id || branches[0]?.id || '');
+  const [zoneGov, setZoneGov] = useState('');
+  const [zoneDist, setZoneDist] = useState('');
   const [zoneName, setZoneName] = useState('');
   const [zoneFee, setZoneFee] = useState('1');
   const [zoneMins, setZoneMins] = useState('45');
 
-  const [driverBranchId, setDriverBranchId] = useState(branches[0]?.id || '');
+  const [driverBranchId, setDriverBranchId] = useState(currentBranch.id || branches[0]?.id || '');
   const [driverName, setDriverName] = useState('');
   const [driverPhone, setDriverPhone] = useState('');
   const [driverVehicle, setDriverVehicle] = useState('');
 
   const addZone = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!zoneName.trim() || !zoneBranchId) return;
+    const effectiveBranch = isSuperAdmin ? zoneBranchId : currentBranch.id;
+    if (!zoneName.trim() || !effectiveBranch) return;
     const z: StoreDeliveryZone = {
       id: `zone_${Date.now().toString(36)}`,
       tenantId: currentTenant.id,
-      branchId: zoneBranchId,
+      branchId: effectiveBranch,
+      governorate: zoneGov.trim() || undefined,
+      district: zoneDist.trim() || undefined,
+      village: zoneName.trim(),
       name: zoneName.trim(),
       fee: Math.max(0, Number(zoneFee || 0)),
       estimatedMinutes: Math.max(5, Number(zoneMins || 45)),
+      accountId: 'coa_320104_del',
+      accountCode: '320104',
+      accountName: 'إيرادات التوصيل والشحن (المتجر الإلكتروني)',
       active: true,
+      updatedAt: new Date().toISOString(),
     };
     upsertStoreDeliveryZone(z);
     setZoneName('');
-    notifyToast('success', 'تمت إضافة منطقة التوصيل');
+    notifyToast('success', 'تمت إضافة منطقة التوصيل وربطها محاسبياً (320104)');
   };
 
   const addDriver = (e: React.FormEvent) => {
@@ -1344,15 +1368,31 @@ export const StoreAdminView: React.FC = () => {
       {tab === 'delivery' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-            <h3 className="text-sm font-extrabold flex items-center gap-2">
-              <MapPin className="w-4 h-4 text-teal-700" />
-              <span>مناطق ورسوم التوصيل</span>
-            </h3>
-            <form onSubmit={addZone} className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              <select value={zoneBranchId} onChange={(e) => setZoneBranchId(e.target.value)} className="h-9 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs">
-                {branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-extrabold flex items-center gap-2">
+                <MapPin className="w-4 h-4 text-teal-700" />
+                <span>مناطق ورسوم التوصيل</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => navigateTo('catalog', 'delivery_zones')}
+                className="text-[11px] font-bold text-teal-700 dark:text-teal-400 hover:underline"
+              >
+                إدارة شاملة واستيراد/تصدير من التعريفات ←
+              </button>
+            </div>
+            <form onSubmit={addZone} className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+              <select
+                value={isSuperAdmin ? zoneBranchId : currentBranch.id}
+                disabled={!isSuperAdmin}
+                onChange={(e) => setZoneBranchId(e.target.value)}
+                className="h-9 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+              >
+                {scopedDeliveryBranches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
               </select>
-              <input type="text" required value={zoneName} onChange={(e) => setZoneName(e.target.value)} placeholder="اسم المنطقة" className="h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs" />
+              <input type="text" value={zoneGov} onChange={(e) => setZoneGov(e.target.value)} placeholder="المحافظة" className="h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs" />
+              <input type="text" value={zoneDist} onChange={(e) => setZoneDist(e.target.value)} placeholder="المركز / المدينة" className="h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs" />
+              <input type="text" required value={zoneName} onChange={(e) => setZoneName(e.target.value)} placeholder="القرية / المنطقة *" className="h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs" />
               <input type="number" step="0.1" min="0" value={zoneFee} onChange={(e) => setZoneFee(e.target.value)} placeholder="الرسوم" className="h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs" />
               <button type="submit" className="h-9 rounded-xl bg-teal-700 text-white text-xs font-bold flex items-center justify-center gap-1">
                 <Plus className="w-3.5 h-3.5" />
@@ -1360,15 +1400,31 @@ export const StoreAdminView: React.FC = () => {
               </button>
             </form>
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {storeDeliveryZones.map((z) => (
+              {scopedDeliveryZones.map((z) => (
                 <div key={z.id} className="py-2.5 flex items-center justify-between text-xs gap-2">
                   <div>
-                    <div className="font-bold">{z.name}</div>
+                    <div className="font-bold flex items-center gap-2">
+                      <span>{z.village || z.name}</span>
+                      {(z.governorate || z.district) && (
+                        <span className="text-[11px] font-semibold text-slate-500">
+                          ({[z.governorate, z.district].filter(Boolean).join(' - ')})
+                        </span>
+                      )}
+                      {z.code && <span className="text-[10px] font-mono-tabular text-slate-400">({z.code})</span>}
+                    </div>
                     <div className="text-[11px] text-slate-400">
-                      {branches.find((b) => b.id === z.branchId)?.name} · {z.estimatedMinutes} دقيقة
+                      {branches.find((b) => b.id === z.branchId)?.name} · {z.estimatedMinutes} دقيقة · حساب:{' '}
+                      <span className="font-mono-tabular">{z.accountCode || '320104'}</span>
                     </div>
                   </div>
                   <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => upsertStoreDeliveryZone({ ...z, active: z.active === false })}
+                      className={`text-[11px] font-bold hover:underline ${z.active !== false ? 'text-emerald-700' : 'text-rose-600'}`}
+                    >
+                      {z.active !== false ? 'نشط' : 'متوقف'}
+                    </button>
                     <span className="font-extrabold text-teal-700 tabular-nums">{formatMoney(z.fee)}</span>
                     <button type="button" onClick={() => deleteStoreDeliveryZone(z.id)} className="text-rose-500">
                       <Trash2 className="w-3.5 h-3.5" />
@@ -1385,8 +1441,13 @@ export const StoreAdminView: React.FC = () => {
               <span>السائقون والمناديب المخصصون للتوصيل</span>
             </h3>
             <form onSubmit={addDriver} className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              <select value={driverBranchId} onChange={(e) => setDriverBranchId(e.target.value)} className="h-9 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs">
-                {branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              <select
+                value={isSuperAdmin ? driverBranchId : currentBranch.id}
+                disabled={!isSuperAdmin}
+                onChange={(e) => setDriverBranchId(e.target.value)}
+                className="h-9 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+              >
+                {scopedDeliveryBranches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
               </select>
               <input type="text" required value={driverName} onChange={(e) => setDriverName(e.target.value)} placeholder="اسم السائق" className="h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs" />
               <input type="tel" required value={driverPhone} onChange={(e) => setDriverPhone(e.target.value)} placeholder="الهاتف" className="h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs" />

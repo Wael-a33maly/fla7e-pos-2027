@@ -758,6 +758,23 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       created_at VARCHAR(40) NOT NULL,
       INDEX idx_store_orders_tenant_status (tenant_id, status, created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}store_delivery_zones\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      code VARCHAR(40) NULL,
+      name VARCHAR(255) NOT NULL,
+      fee DECIMAL(14,3) NOT NULL DEFAULT 0,
+      estimated_minutes INT NOT NULL DEFAULT 45,
+      min_order_amount DECIMAL(14,3) NULL,
+      free_delivery_threshold DECIMAL(14,3) NULL,
+      account_id VARCHAR(80) NULL,
+      active TINYINT(1) NOT NULL DEFAULT 1,
+      zone_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      INDEX idx_delivery_zones_tenant_branch (tenant_id, branch_id, active)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   ];
 }
 
@@ -1034,6 +1051,7 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       storeCfgRows,
       storeCustRows,
       storeOrderRows,
+      storeDeliveryZoneRows,
     ] = await Promise.all([
       queryRows('branches'),
       queryRows('warehouses'),
@@ -1070,6 +1088,7 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       queryRows('store_configs'),
       queryRows('store_customers'),
       queryRows('store_orders'),
+      queryRows('store_delivery_zones'),
     ]);
 
     const coaByTenant = new Map<string, ChartAccountNode[]>();
@@ -1499,9 +1518,35 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       storeCoupons: storeCfgRows
         .filter((r) => String(r.config_key) === 'coupons')
         .flatMap((r) => safeParseJson<unknown[]>(String(r.config_json || '[]'), [])),
-      storeDeliveryZones: storeCfgRows
-        .filter((r) => String(r.config_key) === 'deliveryZones')
-        .flatMap((r) => safeParseJson<unknown[]>(String(r.config_json || '[]'), [])),
+      storeDeliveryZones:
+        storeDeliveryZoneRows.length > 0
+          ? storeDeliveryZoneRows.map((r) => {
+              const parsed = safeParseJson<Record<string, unknown>>(String(r.zone_json || '{}'), {});
+              return {
+                ...parsed,
+                id: String(r.id),
+                tenantId: String(r.tenant_id),
+                branchId: String(r.branch_id),
+                code: r.code ? String(r.code) : parsed.code,
+                name: String(r.name || parsed.name || ''),
+                fee: Number(r.fee ?? parsed.fee ?? 0),
+                estimatedMinutes: Number(r.estimated_minutes ?? parsed.estimatedMinutes ?? 45),
+                minOrderAmount:
+                  r.min_order_amount !== null && r.min_order_amount !== undefined
+                    ? Number(r.min_order_amount)
+                    : parsed.minOrderAmount,
+                freeDeliveryThreshold:
+                  r.free_delivery_threshold !== null && r.free_delivery_threshold !== undefined
+                    ? Number(r.free_delivery_threshold)
+                    : parsed.freeDeliveryThreshold,
+                accountId: r.account_id ? String(r.account_id) : parsed.accountId,
+                active: Boolean(r.active),
+                updatedAt: String(r.updated_at || parsed.updatedAt || ''),
+              };
+            })
+          : storeCfgRows
+              .filter((r) => String(r.config_key) === 'deliveryZones')
+              .flatMap((r) => safeParseJson<unknown[]>(String(r.config_json || '[]'), [])),
       storeDrivers: storeCfgRows
         .filter((r) => String(r.config_key) === 'drivers')
         .flatMap((r) => safeParseJson<unknown[]>(String(r.config_json || '[]'), [])),
@@ -2738,6 +2783,66 @@ export async function saveStateToMysql(
         ['config_json = VALUES(config_json)', 'updated_at = VALUES(updated_at)']
       );
     }
+
+    // 32b. Normalized Branch-Scoped Store Delivery Zones
+    const deliveryZones = snapshot.storeDeliveryZones || [];
+    await upsertChunks(
+      conn,
+      `${p}store_delivery_zones`,
+      [
+        'id',
+        'tenant_id',
+        'branch_id',
+        'code',
+        'name',
+        'fee',
+        'estimated_minutes',
+        'min_order_amount',
+        'free_delivery_threshold',
+        'account_id',
+        'active',
+        'zone_json',
+        'updated_at',
+      ],
+      deliveryZones
+        .filter((z) => Boolean(z && z.id))
+        .map((z) => [
+          String(z.id),
+          String(z.tenantId || ''),
+          String(z.branchId || ''),
+          z.code ? String(z.code) : null,
+          String(z.name || ''),
+          Number(z.fee || 0),
+          Math.max(5, Number(z.estimatedMinutes || 45)),
+          z.minOrderAmount !== undefined && z.minOrderAmount !== null ? Number(z.minOrderAmount) : null,
+          z.freeDeliveryThreshold !== undefined && z.freeDeliveryThreshold !== null
+            ? Number(z.freeDeliveryThreshold)
+            : null,
+          z.accountId ? String(z.accountId) : null,
+          z.active !== false ? 1 : 0,
+          JSON.stringify(z),
+          String(z.updatedAt || nowIso),
+        ]),
+      [
+        'branch_id = VALUES(branch_id)',
+        'code = VALUES(code)',
+        'name = VALUES(name)',
+        'fee = VALUES(fee)',
+        'estimated_minutes = VALUES(estimated_minutes)',
+        'min_order_amount = VALUES(min_order_amount)',
+        'free_delivery_threshold = VALUES(free_delivery_threshold)',
+        'account_id = VALUES(account_id)',
+        'active = VALUES(active)',
+        'zone_json = VALUES(zone_json)',
+        'updated_at = VALUES(updated_at)',
+      ]
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}store_delivery_zones`,
+      'id',
+      deliveryZones.filter((z) => Boolean(z && z.id)).map((z) => String(z.id))
+    );
 
     // 33. Store Customers
     const storeCustomers = snapshot.storeCustomers || [];

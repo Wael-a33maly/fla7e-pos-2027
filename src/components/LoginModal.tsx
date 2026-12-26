@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -9,8 +9,13 @@ import {
   Users,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import {
+  findMatchingOfflineUsers,
+  resolveEffectiveUserAuthMode,
+  saveOfflineCredentialVerifier,
+} from '../services/offlineAuth';
 import { ROLE_LABELS } from '../services/permissions';
-import { RoleKey } from '../types/pos';
+import { RoleKey, UserAuthMode } from '../types/pos';
 
 interface LoginModalProps {
   onSuccess: () => void;
@@ -23,19 +28,28 @@ interface CandidateUser {
   branchId: string;
 }
 
-const PIN_MAX_LENGTH = 8;
-const PIN_MIN_LENGTH = 4;
-
 export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
   const { users, currentTenant, branches, deviceId, login, isOnline } = usePos();
-  const [pin, setPin] = useState<string>('');
-  const [showPin, setShowPin] = useState<boolean>(false);
+  const [credential, setCredential] = useState<string>('');
+  const [showCredential, setShowCredential] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [lockSeconds, setLockSeconds] = useState<number>(0);
   const [failedAttempts, setFailedAttempts] = useState<number>(0);
   const [candidates, setCandidates] = useState<CandidateUser[] | null>(null);
   const [verifiedName, setVerifiedName] = useState<string>('');
+
+  const tenantSupportsPassword = useMemo(
+    () =>
+      users.some((u) => {
+        if (u.active === false) return false;
+        const m = resolveEffectiveUserAuthMode(u);
+        return m === 'password' || m === 'both';
+      }),
+    [users]
+  );
+
+  const isDigitsOnly = /^\d+$/.test(credential);
 
   useEffect(() => {
     if (lockSeconds <= 0) return;
@@ -64,12 +78,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
     [login, onSuccess]
   );
 
-  const submitPin = useCallback(
-    async (pinValue: string, chosenUserId?: string) => {
-      const cleanPin = pinValue.trim();
+  const submitCredential = useCallback(
+    async (rawSecret: string, chosenUserId?: string) => {
       if (lockSeconds > 0 || isSubmitting) return;
-      if (cleanPin.length < PIN_MIN_LENGTH) {
-        setError(`أدخل ${PIN_MIN_LENGTH} أرقام على الأقل`);
+      if (rawSecret.length === 0) {
+        setError(tenantSupportsPassword ? 'يرجى إدخال رمز الدخول أو كلمة المرور' : 'أدخل رمز الدخول');
         return;
       }
 
@@ -94,7 +107,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
             body: JSON.stringify({
               tenantId: currentTenant.id,
               userId: chosenUserId,
-              pinCode: cleanPin,
+              credential: rawSecret,
+              pinCode: rawSecret,
+              password: rawSecret,
               issueSession: true,
               deviceId,
               deviceLabel: `${browserHint} · ${deviceId}`,
@@ -107,7 +122,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
             retryAfterSeconds?: number;
             needsUserChoice?: boolean;
             candidates?: CandidateUser[];
-            user?: { id: string; name: string };
+            user?: { id: string; name: string; authMode?: UserAuthMode };
             session?: { sessionId?: string };
           } | null;
 
@@ -115,8 +130,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
             if (data?.code === 'PIN_LOCKED' && data.retryAfterSeconds) {
               setLockSeconds(data.retryAfterSeconds);
             }
-            setError(data?.message || 'رمز الدخول غير صحيح');
-            setPin('');
+            setError(data?.message || 'بيانات الدخول غير صحيحة');
+            setCredential('');
             setCandidates(null);
             return;
           }
@@ -127,15 +142,15 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
           }
 
           if (data.user) {
+            await saveOfflineCredentialVerifier(data.user.id, rawSecret, {
+              authMode: data.user.authMode,
+            });
             completeLogin(data.user.id, data.user.name, data.session?.sessionId);
             return;
           }
         }
 
-        const scoped = users.filter(
-          (u) => u.active !== false && u.pinCode && String(u.pinCode).trim() === cleanPin
-        );
-        const matches = chosenUserId ? scoped.filter((u) => u.id === chosenUserId) : scoped;
+        const matches = await findMatchingOfflineUsers(users, rawSecret, chosenUserId);
 
         if (matches.length === 0) {
           const nextFail = failedAttempts + 1;
@@ -145,9 +160,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
             setFailedAttempts(0);
             setError('تم قفل الدخول مؤقتاً');
           } else {
-            setError(`رمز الدخول غير صحيح (${5 - nextFail} متبقية)`);
+            setError(`بيانات الدخول غير صحيحة (${5 - nextFail} متبقية)`);
           }
-          setPin('');
+          setCredential('');
           setCandidates(null);
           return;
         }
@@ -171,7 +186,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
         setIsSubmitting(false);
       }
     },
-    [completeLogin, currentTenant.id, deviceId, failedAttempts, isOnline, isSubmitting, lockSeconds, users]
+    [completeLogin, currentTenant.id, deviceId, failedAttempts, isOnline, isSubmitting, lockSeconds, tenantSupportsPassword, users]
   );
 
   const branchNameById = (branchId: string) => {
@@ -214,7 +229,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
                   key={c.id}
                   type="button"
                   disabled={isSubmitting}
-                  onClick={() => submitPin(pin, c.id)}
+                  onClick={() => submitCredential(credential, c.id)}
                   className="w-full flex items-center justify-between gap-3 rounded-2xl border border-white/20 bg-white/10 hover:bg-white/20 px-4 py-3.5 text-right transition duration-150 disabled:opacity-50"
                 >
                   <div className="min-w-0">
@@ -231,7 +246,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
               type="button"
               onClick={() => {
                 setCandidates(null);
-                setPin('');
+                setCredential('');
                 setError('');
               }}
               className="w-full py-2 text-xs font-semibold text-white/70 hover:text-white transition"
@@ -243,7 +258,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              submitPin(pin);
+              submitCredential(credential);
             }}
             className="space-y-6"
           >
@@ -268,34 +283,41 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
               </h1>
             </div>
 
-            {/* Clean PIN Input (no numeric keypad) */}
+            {/* Unified Credential Input (PIN or Password of any length/symbols/language) */}
             <div className="space-y-2.5">
               <div className="relative">
                 <input
-                  type={showPin ? 'text' : 'password'}
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
+                  type={showCredential ? 'text' : 'password'}
+                  inputMode={tenantSupportsPassword ? 'text' : 'numeric'}
+                  autoComplete="current-password"
                   autoFocus
-                  maxLength={PIN_MAX_LENGTH}
                   disabled={lockSeconds > 0 || isSubmitting}
-                  value={pin}
+                  value={credential}
                   onChange={(e) => {
                     setError('');
                     setCandidates(null);
-                    setPin(e.target.value.replace(/\D/g, '').slice(0, PIN_MAX_LENGTH));
+                    setCredential(e.target.value);
                   }}
-                  placeholder="••••••"
-                  aria-label="رمز الدخول"
-                  dir="ltr"
-                  className="w-full h-13 rounded-2xl border border-white/25 bg-white/10 focus:bg-white/15 focus:border-teal-300/70 focus:outline-none focus:ring-2 focus:ring-teal-300/30 px-12 text-center text-xl font-bold tracking-[0.4em] text-white placeholder:text-white/40 placeholder:tracking-[0.3em] tabular-nums transition disabled:opacity-50"
+                  placeholder={tenantSupportsPassword ? 'أدخل رمز PIN أو كلمة المرور' : '••••••'}
+                  aria-label={tenantSupportsPassword ? 'رمز الدخول أو كلمة المرور' : 'رمز الدخول'}
+                  dir="auto"
+                  className={`w-full h-13 rounded-2xl border border-white/25 bg-white/10 focus:bg-white/15 focus:border-teal-300/70 focus:outline-none focus:ring-2 focus:ring-teal-300/30 px-12 text-center font-bold text-white placeholder:text-white/45 transition disabled:opacity-50 ${
+                    credential.length === 0
+                      ? 'text-sm tracking-normal'
+                      : showCredential && !isDigitsOnly
+                      ? 'text-base tracking-normal'
+                      : isDigitsOnly && credential.length <= 10
+                      ? 'text-xl tracking-[0.4em] tabular-nums'
+                      : 'text-base tracking-[0.15em]'
+                  }`}
                 />
                 <button
                   type="button"
-                  onClick={() => setShowPin((v) => !v)}
-                  aria-label={showPin ? 'إخفاء الرمز' : 'إظهار الرمز'}
+                  onClick={() => setShowCredential((v) => !v)}
+                  aria-label={showCredential ? 'إخفاء رمز الدخول' : 'إظهار رمز الدخول'}
                   className="absolute left-3.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-white/65 hover:text-white transition"
                 >
-                  {showPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  {showCredential ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
 
@@ -312,7 +334,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
 
             <button
               type="submit"
-              disabled={lockSeconds > 0 || isSubmitting || pin.length < PIN_MIN_LENGTH}
+              disabled={lockSeconds > 0 || isSubmitting || credential.length === 0}
               className="w-full h-12 rounded-2xl bg-teal-500/90 hover:bg-teal-400 active:scale-[0.99] disabled:bg-white/15 disabled:text-white/45 text-white font-bold text-sm border border-white/20 shadow-lg shadow-teal-950/40 transition duration-150 flex items-center justify-center gap-2"
             >
               {isSubmitting ? (

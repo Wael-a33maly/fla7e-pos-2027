@@ -32,9 +32,13 @@ export const AutoBackupPanel: React.FC = () => {
     suppliers,
     invoices,
     purchases,
+    purchaseOrders,
+    productBatches,
+    serialRecords,
     expenses,
     accountingVouchers,
     shifts,
+    restoreTenantBackup,
     notifyToast,
   } = usePos();
 
@@ -51,6 +55,8 @@ export const AutoBackupPanel: React.FC = () => {
     jsonPayload: string;
     summary: NonNullable<ReturnType<typeof inspectBackupPayload>['summary']>;
   } | null>(null);
+  const [confirmRestoreStep, setConfirmRestoreStep] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const schedule = currentTenant.settings.autoBackupSchedule || 'off';
@@ -68,6 +74,9 @@ export const AutoBackupPanel: React.FC = () => {
         suppliers,
         invoices,
         purchases,
+        purchaseOrders,
+        productBatches,
+        serialRecords,
         expenses,
         accountingVouchers,
         shifts,
@@ -128,6 +137,7 @@ export const AutoBackupPanel: React.FC = () => {
         notifyToast('error', check.error || 'ملف غير صالح.');
         return;
       }
+      setConfirmRestoreStep(false);
       setPreviewRestore({
         sourceLabel: file.name,
         jsonPayload: raw,
@@ -136,6 +146,29 @@ export const AutoBackupPanel: React.FC = () => {
     };
     reader.readAsText(file);
     e.target.value = '';
+  };
+
+  const handleConfirmLiveRestore = async () => {
+    if (!previewRestore) return;
+    if (!confirmRestoreStep) {
+      setConfirmRestoreStep(true);
+      return;
+    }
+    setRestoring(true);
+    try {
+      const parsed = JSON.parse(previewRestore.jsonPayload);
+      const result = await restoreTenantBackup(parsed);
+      if (!result.ok) {
+        notifyToast('error', result.message);
+        return;
+      }
+      setPreviewRestore(null);
+      setConfirmRestoreStep(false);
+    } catch {
+      notifyToast('error', 'تعذر تحليل ملف النسخة الاحتياطية للاستعادة.');
+    } finally {
+      setRestoring(false);
+    }
   };
 
   const handleDeleteBackup = (id: string) => {
@@ -344,20 +377,47 @@ export const AutoBackupPanel: React.FC = () => {
                 ))}
               </div>
               <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-[11px]">
-                ✓ الملف سليم وقابل للقراءة — حجم البيانات {formatSize(previewRestore.summary.byteSize)}. يمكنك تنزيل نسخة أمان قبل أي استبدال فعلي للبيانات من قاعدة البيانات.
+                ✓ الملف سليم وقابل للقراءة — حجم البيانات {formatSize(previewRestore.summary.byteSize)}. يمكنك تنزيل النسخة أو تنفيذ الاستعادة المباشرة على الخادم.
               </div>
-              <div className="flex justify-end gap-2 pt-1">
+              {confirmRestoreStep && (
+                <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-300 text-[11px] font-semibold">
+                  تأكيد نهائي: سيتم استبدال بيانات الشركة الحالية بمحتوى هذه اللقطة على الخادم وقاعدة البيانات. اضغط زر التأكيد للمتابعة.
+                </div>
+              )}
+              <div className="flex flex-wrap justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => handleDownloadJson(previewRestore.jsonPayload, previewRestore.summary.createdAt)}
-                  className="px-3.5 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold inline-flex items-center gap-1.5"
+                  disabled={restoring}
+                  onClick={() => void handleConfirmLiveRestore()}
+                  className={`px-3.5 py-2 rounded-lg text-white font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 ${
+                    confirmRestoreStep
+                      ? 'bg-rose-600 hover:bg-rose-700'
+                      : 'bg-teal-700 hover:bg-teal-800'
+                  }`}
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  <span>تنزيل هذه النسخة للاستعادة</span>
+                  <span>
+                    {restoring
+                      ? 'جارٍ الاستعادة...'
+                      : confirmRestoreStep
+                      ? 'تأكيد الاستعادة الآن'
+                      : 'استعادة هذه النسخة على الخادم'}
+                  </span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPreviewRestore(null)}
+                  onClick={() => handleDownloadJson(previewRestore.jsonPayload, previewRestore.summary.createdAt)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>تنزيل JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmRestoreStep(false);
+                    setPreviewRestore(null);
+                  }}
                   className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold"
                 >
                   إغلاق

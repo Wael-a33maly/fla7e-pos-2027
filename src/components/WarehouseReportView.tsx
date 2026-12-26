@@ -6,7 +6,9 @@ import {
   Calendar,
   Download,
   Printer,
+  RotateCcw,
   Search,
+  User,
   Warehouse as WarehouseIcon,
 } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
@@ -34,6 +36,7 @@ export const WarehouseReportView: React.FC = () => {
     invoices,
     purchases,
     warehouseInvoices,
+    users,
     formatMoney,
     setActiveTab,
     activeSubTab,
@@ -61,9 +64,77 @@ export const WarehouseReportView: React.FC = () => {
   const [warehouseFilter, setWarehouseFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [alertFilter, setAlertFilter] = useState<'all' | 'negative' | 'out' | 'low'>('all');
+  const [userFilter, setUserFilter] = useState<string>('all');
+  const [movementFilter, setMovementFilter] = useState<
+    'all' | 'has_movement' | 'opening' | 'purchase' | 'sale' | 'transfer' | 'adjustment' | 'waste'
+  >('all');
+  const [stockStatusFilter, setStockStatusFilter] = useState<'all' | 'negative' | 'out' | 'low' | 'healthy'>('all');
+  const [itemSortBy, setItemSortBy] = useState<'name_asc' | 'value_desc' | 'qty_desc' | 'qty_asc' | 'sold_desc' | 'waste_desc'>('name_asc');
+  const [datePreset, setDatePreset] = useState<'all' | 'today' | '7d' | '30d' | 'custom'>('all');
   const [search, setSearch] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+
+  const userOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    users.forEach((u) => map.set(u.id, u.name));
+    invoices.forEach((i) => {
+      if (i.userId && !map.has(i.userId)) map.set(i.userId, i.userName || i.userId);
+    });
+    purchases.forEach((p) => {
+      if (p.userId && !map.has(p.userId)) map.set(p.userId, p.userName || p.userId);
+    });
+    warehouseInvoices.forEach((w) => {
+      if (w.userId && !map.has(w.userId)) map.set(w.userId, w.userName || w.userId);
+    });
+    return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+  }, [invoices, purchases, users, warehouseInvoices]);
+
+  const applyDatePreset = (preset: 'all' | 'today' | '7d' | '30d') => {
+    setDatePreset(preset);
+    if (preset === 'all') {
+      setDateFrom('');
+      setDateTo('');
+      return;
+    }
+    const today = new Date();
+    const toStr = today.toISOString().slice(0, 10);
+    if (preset === 'today') {
+      setDateFrom(toStr);
+      setDateTo(toStr);
+      return;
+    }
+    const days = preset === '7d' ? 7 : 30;
+    const fromD = new Date(today.getTime() - (days - 1) * 86400000);
+    setDateFrom(fromD.toISOString().slice(0, 10));
+    setDateTo(toStr);
+  };
+
+  const hasActiveFilters =
+    (isSuperAdmin && branchFilter !== 'all') ||
+    warehouseFilter !== 'all' ||
+    categoryFilter !== 'all' ||
+    userFilter !== 'all' ||
+    movementFilter !== 'all' ||
+    stockStatusFilter !== 'all' ||
+    alertFilter !== 'all' ||
+    Boolean(search.trim()) ||
+    Boolean(dateFrom) ||
+    Boolean(dateTo);
+
+  const resetFilters = () => {
+    if (isSuperAdmin) setBranchFilter('all');
+    setWarehouseFilter('all');
+    setCategoryFilter('all');
+    setUserFilter('all');
+    setMovementFilter('all');
+    setStockStatusFilter('all');
+    setAlertFilter('all');
+    setSearch('');
+    setDatePreset('all');
+    setDateFrom('');
+    setDateTo('');
+  };
 
   const scopedBranches = useMemo(
     () => (isSuperAdmin ? branches : branches.filter((b) => b.id === currentBranch.id)),
@@ -133,15 +204,19 @@ export const WarehouseReportView: React.FC = () => {
         w.type === 'transfer' &&
         (w.targetWarehouseId ? w.targetWarehouseId === wh.id : w.targetBranchId === wh.branchId && wh.isDefault);
 
+      const matchesUser = (uid?: string) => userFilter === 'all' || uid === userFilter;
+
       const whOut = warehouseInvoices.filter(
         (w) =>
           matchesWhOut(w) &&
+          matchesUser(w.userId) &&
           inDateRange(w.createdAt) &&
           canAccessRecord({ userId: w.userId, branchId: w.branchId })
       );
       const whInTransfers = warehouseInvoices.filter(
         (w) =>
           matchesWhIn(w) &&
+          matchesUser(w.userId) &&
           inDateRange(w.createdAt) &&
           canAccessRecord({ userId: w.userId, branchId: w.targetBranchId || w.branchId })
       );
@@ -164,6 +239,7 @@ export const WarehouseReportView: React.FC = () => {
         .filter(
           (p) =>
             (p.warehouseId ? p.warehouseId === wh.id : p.branchId === wh.branchId && wh.isDefault) &&
+            matchesUser(p.userId) &&
             inDateRange(p.createdAt) &&
             canAccessRecord({ userId: p.userId, branchId: p.branchId })
         )
@@ -173,6 +249,7 @@ export const WarehouseReportView: React.FC = () => {
         .filter(
           (i) =>
             i.status === 'completed' &&
+            matchesUser(i.userId) &&
             (i.warehouseId ? i.warehouseId === wh.id : i.branchId === wh.branchId && wh.isDefault) &&
             inDateRange(i.createdAt) &&
             canAccessRecord(i)
@@ -200,7 +277,7 @@ export const WarehouseReportView: React.FC = () => {
         voucherCount: whOut.length + whInTransfers.length,
       };
     });
-  }, [activeWarehouses, branches, canAccessRecord, inDateRange, invoices, products, purchases, warehouseInvoices, warehouses]);
+  }, [activeWarehouses, branches, canAccessRecord, inDateRange, invoices, products, purchases, userFilter, warehouseInvoices, warehouses]);
 
   // Per-Branch Rollup Summary
   const branchSummaries = useMemo(() => {
@@ -258,9 +335,12 @@ export const WarehouseReportView: React.FC = () => {
     activeWarehouses.forEach((wh) => {
       const branchName = branches.find((b) => b.id === wh.branchId)?.name || wh.branchId;
 
+      const matchesUser = (uid?: string) => userFilter === 'all' || uid === userFilter;
+
       const whOutVouchers = warehouseInvoices.filter(
         (w) =>
           (w.warehouseId ? w.warehouseId === wh.id : w.branchId === wh.branchId && wh.isDefault) &&
+          matchesUser(w.userId) &&
           inDateRange(w.createdAt) &&
           canAccessRecord({ userId: w.userId, branchId: w.branchId })
       );
@@ -268,18 +348,21 @@ export const WarehouseReportView: React.FC = () => {
         (w) =>
           w.type === 'transfer' &&
           (w.targetWarehouseId ? w.targetWarehouseId === wh.id : w.targetBranchId === wh.branchId && wh.isDefault) &&
+          matchesUser(w.userId) &&
           inDateRange(w.createdAt) &&
           canAccessRecord({ userId: w.userId, branchId: w.targetBranchId || w.branchId })
       );
       const whPur = purchases.filter(
         (p) =>
           (p.warehouseId ? p.warehouseId === wh.id : p.branchId === wh.branchId && wh.isDefault) &&
+          matchesUser(p.userId) &&
           inDateRange(p.createdAt) &&
           canAccessRecord({ userId: p.userId, branchId: p.branchId })
       );
       const whInv = invoices.filter(
         (i) =>
           i.status === 'completed' &&
+          matchesUser(i.userId) &&
           (i.warehouseId ? i.warehouseId === wh.id : i.branchId === wh.branchId && wh.isDefault) &&
           inDateRange(i.createdAt) &&
           canAccessRecord(i)
@@ -371,8 +454,32 @@ export const WarehouseReportView: React.FC = () => {
       });
     });
 
-    return list.filter((r) => {
+    const filtered = list.filter((r) => {
       if (categoryFilter !== 'all' && r.categoryId !== categoryFilter) return false;
+      if (stockStatusFilter !== 'all' && r.status !== stockStatusFilter) return false;
+      if (movementFilter === 'has_movement') {
+        const moved =
+          Math.abs(r.openingQty) +
+          Math.abs(r.purchasedQty) +
+          Math.abs(r.soldQty) +
+          Math.abs(r.transferInQty) +
+          Math.abs(r.transferOutQty) +
+          Math.abs(r.adjustedQty) +
+          Math.abs(r.wasteQty);
+        if (moved <= 0.0001) return false;
+      } else if (movementFilter === 'opening' && Math.abs(r.openingQty) <= 0.0001) {
+        return false;
+      } else if (movementFilter === 'purchase' && Math.abs(r.purchasedQty) <= 0.0001) {
+        return false;
+      } else if (movementFilter === 'sale' && Math.abs(r.soldQty) <= 0.0001) {
+        return false;
+      } else if (movementFilter === 'transfer' && Math.abs(r.transferInQty) + Math.abs(r.transferOutQty) <= 0.0001) {
+        return false;
+      } else if (movementFilter === 'adjustment' && Math.abs(r.adjustedQty) <= 0.0001) {
+        return false;
+      } else if (movementFilter === 'waste' && Math.abs(r.wasteQty) <= 0.0001) {
+        return false;
+      }
       if (!q) return true;
       return (
         r.productName.toLowerCase().includes(q) ||
@@ -382,6 +489,24 @@ export const WarehouseReportView: React.FC = () => {
         r.branchName.toLowerCase().includes(q)
       );
     });
+
+    return [...filtered].sort((a, b) => {
+      switch (itemSortBy) {
+        case 'value_desc':
+          return b.endingCostValue - a.endingCostValue;
+        case 'qty_desc':
+          return b.endingQty - a.endingQty;
+        case 'qty_asc':
+          return a.endingQty - b.endingQty;
+        case 'sold_desc':
+          return b.soldQty - a.soldQty;
+        case 'waste_desc':
+          return b.wasteQty - a.wasteQty;
+        case 'name_asc':
+        default:
+          return a.productName.localeCompare(b.productName, 'ar');
+      }
+    });
   }, [
     activeWarehouses,
     branches,
@@ -390,10 +515,14 @@ export const WarehouseReportView: React.FC = () => {
     categoryFilter,
     inDateRange,
     invoices,
+    itemSortBy,
+    movementFilter,
     products,
     purchases,
     search,
+    stockStatusFilter,
     units,
+    userFilter,
     warehouseInvoices,
     warehouses,
   ]);
@@ -403,6 +532,7 @@ export const WarehouseReportView: React.FC = () => {
     const q = search.trim().toLowerCase();
     return warehouseInvoices
       .filter((w) => w.type === 'transfer' && inDateRange(w.createdAt))
+      .filter((w) => userFilter === 'all' || w.userId === userFilter)
       .filter((w) => {
         const srcOk =
           canAccessRecord({ userId: w.userId, branchId: w.branchId }) ||
@@ -424,7 +554,7 @@ export const WarehouseReportView: React.FC = () => {
         );
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [canAccessRecord, effectiveBranchFilter, effectiveWarehouseFilter, inDateRange, search, warehouseInvoices]);
+  }, [canAccessRecord, effectiveBranchFilter, effectiveWarehouseFilter, inDateRange, search, userFilter, warehouseInvoices]);
 
   const transferTotals = useMemo(() => {
     const count = transferRows.length;
@@ -613,90 +743,201 @@ export const WarehouseReportView: React.FC = () => {
         </div>
       </div>
 
-      {/* Shared Filters Bar */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 text-xs no-print">
-        {isSuperAdmin && (
+      {/* Shared Rich Filters Bar */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 text-xs no-print">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5">
+          <div className="relative lg:col-span-3">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="بحث بالصنف أو الباركود أو المرجع..."
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-2"
+            />
+          </div>
+
+          <div className="relative lg:col-span-3">
+            <User className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <select
+              value={userFilter}
+              onChange={(e) => setUserFilter(e.target.value)}
+              aria-label="تصفية حسب المستخدم"
+              className="w-full rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50/60 dark:bg-teal-950/30 pr-8 pl-2.5 py-2 font-semibold text-teal-900 dark:text-teal-200"
+            >
+              <option value="all">كل المستخدمين / المسؤولين</option>
+              {userOptions.map((u) => (
+                <option key={u.id} value={u.id}>
+                  المستخدم: {u.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {isSuperAdmin && (
+            <select
+              value={branchFilter}
+              onChange={(e) => {
+                setBranchFilter(e.target.value);
+                setWarehouseFilter('all');
+              }}
+              className="lg:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 font-semibold"
+            >
+              <option value="all">جميع الأفرع</option>
+              {branches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+          )}
           <select
-            value={branchFilter}
-            onChange={(e) => {
-              setBranchFilter(e.target.value);
-              setWarehouseFilter('all');
-            }}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 font-semibold"
+            value={effectiveWarehouseFilter}
+            onChange={(e) => setWarehouseFilter(e.target.value)}
+            className="lg:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 font-semibold"
           >
-            <option value="all">جميع الأفرع</option>
-            {branches.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.name}
+            <option value="all">جميع المخازن</option>
+            {scopedWarehouses.map((w) => (
+              <option key={w.id} value={w.id}>
+                {w.name} ({w.code})
               </option>
             ))}
           </select>
+          {reportTab !== 'transfers' && (
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="lg:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+            >
+              <option value="all">كل الفئات</option>
+              {categories.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        {reportTab === 'items' && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <select
+              value={movementFilter}
+              onChange={(e) => setMovementFilter(e.target.value as typeof movementFilter)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+            >
+              <option value="all">كل الأصناف (بحركة أو بدون)</option>
+              <option value="has_movement">أصناف بها حركة فقط</option>
+              <option value="opening">لها رصيد أول المدة فقط</option>
+              <option value="purchase">لها مشتريات فقط</option>
+              <option value="sale">لها مبيعات فقط</option>
+              <option value="transfer">لها تحويلات مخزنية فقط</option>
+              <option value="adjustment">لها تسويات جرد فقط</option>
+              <option value="waste">لها توالف فقط</option>
+            </select>
+            <select
+              value={stockStatusFilter}
+              onChange={(e) => setStockStatusFilter(e.target.value as typeof stockStatusFilter)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+            >
+              <option value="all">كل حالات الرصيد</option>
+              <option value="healthy">رصيد سليم (أعلى من الحد)</option>
+              <option value="low">منخفض (تحت حد التنبيه)</option>
+              <option value="out">نافد (0)</option>
+              <option value="negative">سالب (عجز)</option>
+            </select>
+            <select
+              value={itemSortBy}
+              onChange={(e) => setItemSortBy(e.target.value as typeof itemSortBy)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+            >
+              <option value="name_asc">ترتيب: الاسم (أ - ي)</option>
+              <option value="value_desc">ترتيب: الأعلى قيمة تكلفة</option>
+              <option value="qty_desc">ترتيب: الأعلى رصيداً</option>
+              <option value="qty_asc">ترتيب: الأقل رصيداً</option>
+              <option value="sold_desc">ترتيب: الأعلى مبيعاً</option>
+              <option value="waste_desc">ترتيب: الأعلى توالفاً</option>
+            </select>
+          </div>
         )}
-        <select
-          value={effectiveWarehouseFilter}
-          onChange={(e) => setWarehouseFilter(e.target.value)}
-          className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 font-semibold"
-        >
-          <option value="all">جميع المخازن</option>
-          {scopedWarehouses.map((w) => (
-            <option key={w.id} value={w.id}>
-              {w.name} ({w.code})
-            </option>
-          ))}
-        </select>
-        {reportTab !== 'transfers' && (
-          <select
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
-          >
-            <option value="all">كل الفئات</option>
-            {categories.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        )}
+
         {reportTab === 'alerts' && (
-          <select
-            value={alertFilter}
-            onChange={(e) => setAlertFilter(e.target.value as typeof alertFilter)}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
-          >
-            <option value="all">كل التنبيهات</option>
-            <option value="negative">أرصدة سالبة فقط</option>
-            <option value="out">نافد أو سالب (≤ 0)</option>
-            <option value="low">منخفض تحت الحد</option>
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={alertFilter}
+              onChange={(e) => setAlertFilter(e.target.value as typeof alertFilter)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2"
+            >
+              <option value="all">كل التنبيهات</option>
+              <option value="negative">أرصدة سالبة فقط</option>
+              <option value="out">نافد أو سالب (≤ 0)</option>
+              <option value="low">منخفض تحت الحد</option>
+            </select>
+          </div>
         )}
-        <div className="flex items-center gap-1.5">
-          <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-          <input
-            type="date"
-            value={dateFrom}
-            onChange={(e) => setDateFrom(e.target.value)}
-            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 tabular-nums"
-          />
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="text-slate-500">إلى:</span>
-          <input
-            type="date"
-            value={dateTo}
-            onChange={(e) => setDateTo(e.target.value)}
-            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 tabular-nums"
-          />
-        </div>
-        <div className="relative">
-          <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="بحث بالصنف أو الباركود أو المرجع..."
-            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
-          />
+
+        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-slate-100 dark:border-slate-800">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden bg-slate-50 dark:bg-slate-950">
+              {(
+                [
+                  { id: 'all', label: 'الكل' },
+                  { id: 'today', label: 'اليوم' },
+                  { id: '7d', label: '7 أيام' },
+                  { id: '30d', label: '30 يوماً' },
+                ] as const
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyDatePreset(p.id)}
+                  className={`px-2.5 py-1.5 font-semibold whitespace-nowrap ${
+                    datePreset === p.id
+                      ? 'bg-teal-700 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <span className="text-slate-500">من:</span>
+              <input
+                type="date"
+                value={dateFrom}
+                onChange={(e) => {
+                  setDateFrom(e.target.value);
+                  setDatePreset('custom');
+                }}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 tabular-nums"
+              />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-500">إلى:</span>
+              <input
+                type="date"
+                value={dateTo}
+                onChange={(e) => {
+                  setDateTo(e.target.value);
+                  setDatePreset('custom');
+                }}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 tabular-nums"
+              />
+            </div>
+          </div>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 font-semibold hover:bg-rose-50 dark:hover:bg-rose-950/30 whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>إعادة ضبط</span>
+            </button>
+          )}
         </div>
       </div>
 

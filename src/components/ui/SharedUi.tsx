@@ -39,7 +39,7 @@ const KPI_VALUE_COLOR: Record<StatusTone, string> = {
 };
 
 export const KpiCard: React.FC<KpiCardProps> = ({ label, value, hint, tone = 'neutral' }) => (
-  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+  <div className="ui-surface-card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
     <div className="text-xs text-slate-500 dark:text-slate-400">{label}</div>
     <div className={`text-xl font-bold tabular-nums mt-1 ${KPI_VALUE_COLOR[tone]}`}>{value}</div>
     {hint && <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">{hint}</div>}
@@ -130,7 +130,7 @@ export const Modal: React.FC<ModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4 no-print"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2 sm:p-4 no-print"
       onClick={closeOnBackdrop ? onClose : undefined}
     >
       <div
@@ -140,24 +140,24 @@ export const Modal: React.FC<ModalProps> = ({
         aria-modal="true"
         aria-labelledby={titleId}
         onClick={(e) => e.stopPropagation()}
-        className={`w-full ${maxWidthClass} max-h-[90dvh] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl flex flex-col overflow-hidden focus:outline-none`}
+        className={`ui-glass-modal w-full ${maxWidthClass} max-h-[92dvh] rounded-xl sm:rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl flex flex-col overflow-hidden focus:outline-none`}
       >
-        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
-          <h3 id={titleId} className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
+        <div className="px-4 sm:px-5 py-3 sm:py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+          <h3 id={titleId} className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 truncate">
             {title}
           </h3>
           <button
             type="button"
             onClick={onClose}
             aria-label="إغلاق النافذة"
-            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="p-2 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="p-5 overflow-y-auto flex-1">{children}</div>
+        <div className="p-3.5 sm:p-5 overflow-y-auto flex-1">{children}</div>
         {footer && (
-          <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 flex items-center justify-end gap-2 shrink-0">
+          <div className="px-4 sm:px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 flex flex-wrap items-center justify-end gap-2 shrink-0">
             {footer}
           </div>
         )}

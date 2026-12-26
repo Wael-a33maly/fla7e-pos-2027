@@ -6,16 +6,20 @@ import {
   Branch,
   Category,
   Customer,
+  DriverSettlement,
   Expense,
   Invoice,
   LabelTemplate,
   PaymentMethod,
   PrintJob,
   Product,
+  ProductBatch,
   PurchaseInvoice,
+  PurchaseOrder,
   PushRule,
   PushSubscriptionRecord,
   SalesRep,
+  SerialNumberRecord,
   Shift,
   StoreCoupon,
   StoreCustomerAccount,
@@ -72,8 +76,12 @@ export interface AppSeedBundle {
   storeCoupons?: StoreCoupon[];
   storeDeliveryZones?: StoreDeliveryZone[];
   storeDrivers?: StoreDriver[];
+  driverSettlements?: DriverSettlement[];
   storeCustomers?: StoreCustomerAccount[];
   storeOrders?: StoreOrder[];
+  purchaseOrders?: PurchaseOrder[];
+  productBatches?: ProductBatch[];
+  serialRecords?: SerialNumberRecord[];
 }
 
 const now = Date.now();

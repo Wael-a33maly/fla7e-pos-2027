@@ -1,8 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDownLeft,
-  ArrowLeftRight,
   ArrowUpRight,
   Banknote,
   BookOpen,
@@ -43,14 +42,17 @@ import {
   AccountComputedNode,
   computeAccountingSnapshot,
 } from '../utils/accountingEngine';
-import { getNextSequentialVoucherNumber } from '../utils/accountingCore';
+import { canUserAccessAccountSecurity, getNextSequentialVoucherNumber } from '../utils/accountingCore';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
 import { AccountSearchPicker } from './AccountSearchPicker';
 import { BarcodeSvg } from './BarcodeSvg';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
+import { PdfShareMenu } from './ui/PdfShareMenu';
 import { CompoundJournalForm } from './accounting/CompoundJournalForm';
 import { AdvancedAccountingReports } from './accounting/AdvancedAccountingReports';
+import { FiscalRolloverComparisonPanel } from './accounting/FiscalRolloverComparisonPanel';
 import { CustomerStatementPanel } from './accounting/CustomerStatementPanel';
+import { ChartOfAccountsSplitView } from './accounting/ChartOfAccountsSplitView';
 import { printDocument } from '../utils/print';
 
 type AccountingSubTab =
@@ -72,11 +74,14 @@ type AccountingSubTab =
   | 'payment'
   | 'journal'
   | 'journal_compound'
+  | 'opening'
   | 'vouchers'
   | 'aging'
   | 'cashflow'
   | 'vat'
-  | 'bank_recon';
+  | 'bank_recon'
+  | 'period_compare'
+  | 'fiscal_rollover';
 
 const VIEW_PAGE_HEADERS: Record<AccountingSubTab, { title: string; subtitle: string }> = {
   overview: {
@@ -144,16 +149,20 @@ const VIEW_PAGE_HEADERS: Record<AccountingSubTab, { title: string; subtitle: str
     subtitle: 'سند ديناميكي مربوط بشجرة الحسابات وكشوف الموردين مع تخصيص التاريخ والبحث المباشر وإضافة الحسابات',
   },
   journal: {
-    title: 'إصدار سند يومية (بسيط)',
-    subtitle: 'قيد مزدوج ديناميكي بين حسابين في شجرة الحسابات مع تخصيص التاريخ والبحث المباشر',
+    title: 'إصدار قيد يومية مركّب (متعدد الأسطر)',
+    subtitle: 'قيد مزدوج متعدد الحسابات والأسطر مع التحقق التلقائي من التوازن والمرفقات',
   },
   journal_compound: {
     title: 'إصدار قيد يومية مركّب (متعدد الأسطر)',
     subtitle: 'قيد مزدوج متعدد الحسابات والأسطر مع التحقق التلقائي من التوازن والمرفقات',
   },
+  opening: {
+    title: 'سند قيد افتتاحي (أرصدة بداية المدة)',
+    subtitle: 'إدخال الأرصدة الافتتاحية المتزنة لجميع الحسابات وتحديث الميزانية والأستاذ العام تلقائياً',
+  },
   vouchers: {
     title: 'سجل السندات المحاسبية',
-    subtitle: 'الأرشيف الكامل لسندات القبض والصرف واليومية المعتمدة مع المعاينة والطباعة والعكس المحاسبي',
+    subtitle: 'الأرشيف الكامل لسندات القبض والصرف واليومية والقيود الافتتاحية المعتمدة مع المعاينة والطباعة والعكس المحاسبي',
   },
   aging: {
     title: 'تقرير أعمار الديون (Aging Report)',
@@ -170,6 +179,14 @@ const VIEW_PAGE_HEADERS: Record<AccountingSubTab, { title: string; subtitle: str
   bank_recon: {
     title: 'مطابقة وتسوية كشف البنك',
     subtitle: 'تطابق الحركات الدفترية للبنك مع كشف الحساب البنكي الفعلي وتتبع الفروقات والمعلّقات',
+  },
+  period_compare: {
+    title: 'مقارنة كشوف فترتين ماليتين',
+    subtitle: 'مقارنة مؤشرات الأداء والمركز المالي بين فترتين زمنيتين أو مع أرشيف سنة مالية مقفولة',
+  },
+  fiscal_rollover: {
+    title: 'إقفال وتدوير السنة المالية',
+    subtitle: 'حفظ أرشيف كامل للنظام قبل التدوير وتصفير الحركات مع ترحيل الأرصدة بقيد افتتاحي آلي متزن',
   },
 };
 
@@ -306,12 +323,17 @@ function buildVoucherIsoTimestamp(dateStr: string): string {
 export const AccountingView: React.FC = () => {
   const {
     currentTenant,
+    currentUser,
     branches,
     warehouses,
     currentBranch,
     isSuperAdmin,
+    activeFiscalArchiveId,
+    switchFiscalArchive,
+    isBranchManager,
     can,
     canAccessRecord,
+    getAuthHeaders,
     invoices,
     purchases,
     expenses,
@@ -352,6 +374,7 @@ export const AccountingView: React.FC = () => {
   const [selectedStatementCustomerId, setSelectedStatementCustomerId] = useState<string>(
     () => customers[0]?.id || ''
   );
+  const voucherPrintRef = useRef<HTMLDivElement>(null);
 
   const existingVoucherNumbers = useMemo(
     () => accountingVouchers.map((v) => v.voucherNumber),
@@ -370,6 +393,10 @@ export const AccountingView: React.FC = () => {
       setViewTab('closing_trading');
       return;
     }
+    if (activeSubTab === 'journal' || activeSubTab === 'journal_compound') {
+      setViewTab('journal_compound');
+      return;
+    }
     if (
       activeSubTab === 'overview' ||
       activeSubTab === 'coa' ||
@@ -385,21 +412,23 @@ export const AccountingView: React.FC = () => {
       activeSubTab === 'ledger' ||
       activeSubTab === 'receipt' ||
       activeSubTab === 'payment' ||
-      activeSubTab === 'journal' ||
-      activeSubTab === 'journal_compound' ||
+      activeSubTab === 'opening' ||
       activeSubTab === 'vouchers' ||
       activeSubTab === 'aging' ||
       activeSubTab === 'cashflow' ||
       activeSubTab === 'vat' ||
-      activeSubTab === 'bank_recon'
+      activeSubTab === 'bank_recon' ||
+      activeSubTab === 'period_compare' ||
+      activeSubTab === 'fiscal_rollover'
     ) {
       setViewTab(activeSubTab);
     }
   }, [activeSubTab]);
 
   const switchViewTab = (next: AccountingSubTab) => {
-    setViewTab(next);
-    setActiveSubTab(next);
+    const resolved: AccountingSubTab = next === 'journal' ? 'journal_compound' : next;
+    setViewTab(resolved);
+    setActiveSubTab(resolved);
   };
 
   // Branch scoping: only Super Admin can switch or view 'all'
@@ -488,9 +517,29 @@ export const AccountingView: React.FC = () => {
     ]
   );
 
+  const accountSecurityCtx = useMemo(
+    () => ({ role: currentUser.role, isSuperAdmin, isBranchManager }),
+    [currentUser.role, isBranchManager, isSuperAdmin]
+  );
+
+  const visibleLedgerAccounts = useMemo(
+    () =>
+      snapshot.accountList.filter((a) =>
+        canUserAccessAccountSecurity(a.securityLevel, accountSecurityCtx)
+      ),
+    [accountSecurityCtx, snapshot.accountList]
+  );
+
   const postingAccounts = useMemo(
-    () => snapshot.accountList.filter((a) => !a.isGroup && a.active),
-    [snapshot.accountList]
+    () =>
+      snapshot.accountList.filter(
+        (a) =>
+          !a.isGroup &&
+          a.accountKind !== 'aggregate' &&
+          a.active &&
+          canUserAccessAccountSecurity(a.securityLevel, accountSecurityCtx)
+      ),
+    [accountSecurityCtx, snapshot.accountList]
   );
 
   const sysLabel = (key: SystemAccountKey, fallback: string): string => {
@@ -516,7 +565,7 @@ export const AccountingView: React.FC = () => {
   const [newAccIsGroup, setNewAccIsGroup] = useState(false);
 
   const groupAccounts = useMemo(
-    () => snapshot.accountList.filter((a) => a.isGroup && a.level < 4 && a.active),
+    () => snapshot.accountList.filter((a) => a.isGroup && a.accountKind !== 'aggregate' && a.level < 4 && a.active),
     [snapshot.accountList]
   );
 
@@ -699,6 +748,189 @@ export const AccountingView: React.FC = () => {
     notifyToast('success', `تم حذف الحساب (${acc.code} · ${acc.name}).`);
   };
 
+  const handleSaveSplitCoaAccount = (
+    saveMode: 'create' | 'edit',
+    payload: Partial<ChartAccountNode> & {
+      id?: string;
+      parentId: string | null;
+      code: string;
+      name: string;
+      isGroup: boolean;
+    }
+  ): ChartAccountNode | null => {
+    if (!canCoaManage) {
+      notifyToast('error', 'ليس لديك صلاحية إضافة أو تعديل حسابات شجرة الحسابات.');
+      return null;
+    }
+    const code = payload.code.trim();
+    const name = payload.name.trim();
+    if (!code || !name) {
+      notifyToast('error', 'يرجى إدخال رمز الحساب واسمه.');
+      return null;
+    }
+
+    const existingList = currentTenant.settings.chartOfAccounts || [];
+
+    if (saveMode === 'create') {
+      if (snapshot.chartAccounts.some((a) => a.code === code)) {
+        notifyToast('error', `رمز الحساب (${code}) مستخدم بالفعل.`);
+        return null;
+      }
+      const parent = payload.parentId
+        ? snapshot.chartAccounts.find((a) => a.id === payload.parentId)
+        : undefined;
+      const nextLevel = (parent ? Math.min(4, parent.level + 1) : 1) as 1 | 2 | 3 | 4;
+      const isAggregate = payload.accountKind === 'aggregate';
+      const isGroup = isAggregate ? false : nextLevel < 4 ? Boolean(payload.isGroup) : false;
+      const inferredType = parent?.type || 'asset';
+      const inferredNormal =
+        payload.accountSide === 'debit'
+          ? 'debit'
+          : payload.accountSide === 'credit'
+          ? 'credit'
+          : parent?.normalBalance || 'debit';
+      const cleanedAggIds = isAggregate
+        ? Array.from(new Set(payload.aggregateAccountIds || [])).filter(Boolean)
+        : undefined;
+
+      const newNode: ChartAccountNode = {
+        id: `coa_custom_${Date.now().toString(36)}`,
+        code,
+        name,
+        parentId: parent ? parent.id : null,
+        level: nextLevel,
+        type: inferredType,
+        normalBalance: inferredNormal,
+        subGroup: parent?.subGroup,
+        isGroup,
+        closingSection: payload.closingSection || 'balance_sheet',
+        isSystem: false,
+        active: payload.active ?? true,
+        nameEn: payload.nameEn,
+        notes: payload.notes,
+        branchId: payload.branchId,
+        accountKind: payload.accountKind,
+        ...(isAggregate ? { aggregateAccountIds: cleanedAggIds } : {}),
+        securityLevel: payload.securityLevel,
+        defaultCurrency: payload.defaultCurrency,
+        maxLimit: payload.maxLimit,
+        maxLimitSide: payload.maxLimitSide,
+        accountSide: payload.accountSide,
+      };
+
+      updateTenantSettings({
+        ...currentTenant,
+        settings: {
+          ...currentTenant.settings,
+          chartOfAccounts: [...existingList, newNode],
+        },
+      });
+      notifyToast('success', `تم إضافة الحساب (${code} · ${name}) إلى شجرة الحسابات.`);
+      return newNode;
+    }
+
+    // Edit mode
+    const existingNode = snapshot.chartAccounts.find((a) => a.id === payload.id);
+    if (!existingNode) {
+      notifyToast('error', 'لم يتم العثور على الحساب المطلوب تعديله.');
+      return null;
+    }
+
+    const nextKind = existingNode.isSystem
+      ? existingNode.accountKind
+      : (payload.accountKind ?? existingNode.accountKind);
+    const isAggregateEdit = nextKind === 'aggregate';
+    const hasChildren = snapshot.chartAccounts.some((a) => a.parentId === existingNode.id);
+    if (isAggregateEdit && hasChildren) {
+      notifyToast('error', 'لا يمكن تحويل حساب أب يحتوي على حسابات فرعية إلى حساب تجميعي.');
+      return null;
+    }
+    const nextIsGroup = existingNode.isSystem
+      ? existingNode.isGroup
+      : isAggregateEdit
+      ? false
+      : nextKind === 'group'
+      ? true
+      : hasChildren
+      ? true
+      : false;
+    const nextNormalBalance = existingNode.isSystem
+      ? existingNode.normalBalance
+      : payload.accountSide === 'debit'
+      ? 'debit'
+      : payload.accountSide === 'credit'
+      ? 'credit'
+      : existingNode.normalBalance;
+    const cleanedEditAggIds = isAggregateEdit
+      ? Array.from(new Set(payload.aggregateAccountIds || [])).filter((id) => id && id !== existingNode.id)
+      : undefined;
+
+    const updatedNode: ChartAccountNode = {
+      ...existingNode,
+      name,
+      parentId: existingNode.isSystem ? existingNode.parentId : (payload.parentId ?? existingNode.parentId),
+      isGroup: nextIsGroup,
+      normalBalance: nextNormalBalance,
+      closingSection: existingNode.isSystem
+        ? existingNode.closingSection
+        : (payload.closingSection || existingNode.closingSection),
+      active: existingNode.isSystem ? true : (payload.active ?? existingNode.active),
+      nameEn: payload.nameEn,
+      notes: payload.notes,
+      branchId: payload.branchId,
+      accountKind: nextKind,
+      aggregateAccountIds: cleanedEditAggIds,
+      securityLevel: payload.securityLevel ?? existingNode.securityLevel,
+      defaultCurrency: payload.defaultCurrency ?? existingNode.defaultCurrency,
+      maxLimit: payload.maxLimit ?? existingNode.maxLimit,
+      maxLimitSide: payload.maxLimitSide ?? existingNode.maxLimitSide,
+      accountSide: payload.accountSide ?? existingNode.accountSide,
+    };
+
+    const nextList = existingList.some((a) => a.id === existingNode.id)
+      ? existingList.map((a) => (a.id === existingNode.id ? { ...a, ...updatedNode } : a))
+      : [...existingList, updatedNode];
+
+    updateTenantSettings({
+      ...currentTenant,
+      settings: {
+        ...currentTenant.settings,
+        chartOfAccounts: nextList,
+      },
+    });
+    notifyToast('success', `تم حفظ تعديلات الحساب (${updatedNode.code} · ${updatedNode.name}).`);
+    return updatedNode;
+  };
+
+  const handleDeleteSplitCoaAccount = (acc: ChartAccountNode): boolean => {
+    if (!canCoaManage) {
+      notifyToast('error', 'ليس لديك صلاحية حذف حسابات من الشجرة.');
+      return false;
+    }
+    if (acc.isSystem) {
+      notifyToast('error', 'لا يمكن حذف حساب نظامي أساسي.');
+      return false;
+    }
+    if (snapshot.chartAccounts.some((a) => a.parentId === acc.id)) {
+      notifyToast('error', 'لا يمكن حذف حساب أب يحتوي على حسابات فرعية.');
+      return false;
+    }
+    if (snapshot.generalLedgerLines.some((l) => l.accountId === acc.id)) {
+      notifyToast('error', 'لا يمكن حذف حساب عليه قيود وحركات في دفتر الأستاذ.');
+      return false;
+    }
+    const existingCustom = currentTenant.settings.chartOfAccounts || [];
+    updateTenantSettings({
+      ...currentTenant,
+      settings: {
+        ...currentTenant.settings,
+        chartOfAccounts: existingCustom.filter((a) => a.id !== acc.id),
+      },
+    });
+    notifyToast('success', `تم حذف الحساب (${acc.code} · ${acc.name}).`);
+    return true;
+  };
+
   // =========================================================
   // General Ledger Filter State
   // =========================================================
@@ -712,11 +944,96 @@ export const AccountingView: React.FC = () => {
     [ledgerAccountFilter, snapshot.accountList]
   );
 
+  const isAggregateLedger = selectedLedgerAccount?.accountKind === 'aggregate';
+
+  const aggregateLedgerSections = useMemo(() => {
+    if (!selectedLedgerAccount || selectedLedgerAccount.accountKind !== 'aggregate') return [];
+    const dec = currentTenant.settings.decimals;
+    const q = ledgerSearch.trim().toLowerCase();
+    const accountMap = new Map(snapshot.accountList.map((a) => [a.id, a]));
+    const sections: Array<{
+      account: AccountComputedNode;
+      lines: Array<(typeof snapshot.generalLedgerLines)[number] & { runningBalance: number }>;
+      totalDebit: number;
+      totalCredit: number;
+      netBalance: number;
+    }> = [];
+
+    for (const targetId of selectedLedgerAccount.aggregateAccountIds || []) {
+      const target = accountMap.get(targetId);
+      if (!target || target.accountKind === 'aggregate') continue;
+      const leafIds = new Set<string>();
+      const collect = (node: AccountComputedNode) => {
+        if (node.accountKind === 'aggregate') return;
+        if (!node.isGroup && node.children.length === 0) {
+          leafIds.add(node.id);
+          return;
+        }
+        node.children.forEach(collect);
+      };
+      collect(target);
+
+      const matching = snapshot.generalLedgerLines.filter((line) => {
+        if (!leafIds.has(line.accountId)) return false;
+        if (ledgerModuleFilter !== 'all' && line.sourceModule !== ledgerModuleFilter) return false;
+        if (!line.isClosedPosted) return false;
+        if (!q) return true;
+        return (
+          line.accountCode.toLowerCase().includes(q) ||
+          line.accountName.toLowerCase().includes(q) ||
+          line.referenceNo.toLowerCase().includes(q) ||
+          line.description.toLowerCase().includes(q) ||
+          line.sourceLabel.toLowerCase().includes(q) ||
+          line.userName.toLowerCase().includes(q)
+        );
+      });
+
+      const asc = [...matching].sort(
+        (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+      );
+      let running = 0;
+      let totalDebit = 0;
+      let totalCredit = 0;
+      const withBal = asc.map((line) => {
+        totalDebit += line.debit;
+        totalCredit += line.credit;
+        const delta =
+          target.normalBalance === 'debit' ? line.debit - line.credit : line.credit - line.debit;
+        running = Number((running + delta).toFixed(dec));
+        return { ...line, runningBalance: running };
+      });
+      totalDebit = Number(totalDebit.toFixed(dec));
+      totalCredit = Number(totalCredit.toFixed(dec));
+      const netBalance = Number(
+        (target.normalBalance === 'debit' ? totalDebit - totalCredit : totalCredit - totalDebit).toFixed(dec)
+      );
+
+      sections.push({
+        account: target,
+        lines: ledgerSortDir === 'desc' ? withBal.reverse() : withBal,
+        totalDebit,
+        totalCredit,
+        netBalance,
+      });
+    }
+    return sections;
+  }, [
+    currentTenant.settings.decimals,
+    ledgerModuleFilter,
+    ledgerSearch,
+    ledgerSortDir,
+    selectedLedgerAccount,
+    snapshot.accountList,
+    snapshot.generalLedgerLines,
+  ]);
+
   const selectedLedgerAccountIds = useMemo(() => {
     if (!selectedLedgerAccount) return null;
+    if (selectedLedgerAccount.accountKind === 'aggregate') return new Set<string>();
     if (!selectedLedgerAccount.isGroup) return new Set<string>([selectedLedgerAccount.id]);
     const collected = new Set<string>();
     const walk = (node: AccountComputedNode) => {
+      if (node.accountKind === 'aggregate') return;
       if (!node.isGroup) collected.add(node.id);
       node.children.forEach(walk);
     };
@@ -725,6 +1042,7 @@ export const AccountingView: React.FC = () => {
   }, [selectedLedgerAccount]);
 
   const filteredGeneralLedger = useMemo(() => {
+    if (isAggregateLedger) return [];
     const q = ledgerSearch.trim().toLowerCase();
     const matching = snapshot.generalLedgerLines.filter((line) => {
       if (selectedLedgerAccountIds && !selectedLedgerAccountIds.has(line.accountId)) return false;
@@ -762,6 +1080,7 @@ export const AccountingView: React.FC = () => {
     return ordered.map((line) => ({ ...line, runningBalance: null as number | null }));
   }, [
     currentTenant.settings.decimals,
+    isAggregateLedger,
     ledgerModuleFilter,
     ledgerSearch,
     ledgerSortDir,
@@ -772,6 +1091,25 @@ export const AccountingView: React.FC = () => {
 
   const ledgerSummary = useMemo(() => {
     const dec = currentTenant.settings.decimals;
+    if (isAggregateLedger && selectedLedgerAccount) {
+      let count = 0;
+      let totalDebit = 0;
+      let totalCredit = 0;
+      for (const sec of aggregateLedgerSections) {
+        count += sec.lines.length;
+        totalDebit += sec.totalDebit;
+        totalCredit += sec.totalCredit;
+      }
+      totalDebit = Number(totalDebit.toFixed(dec));
+      totalCredit = Number(totalCredit.toFixed(dec));
+      const netBalance = Number(
+        (selectedLedgerAccount.normalBalance === 'debit'
+          ? totalDebit - totalCredit
+          : totalCredit - totalDebit
+        ).toFixed(dec)
+      );
+      return { count, postedCount: count, totalDebit, totalCredit, netBalance };
+    }
     let totalDebit = 0;
     let totalCredit = 0;
     for (const l of filteredGeneralLedger) {
@@ -795,7 +1133,13 @@ export const AccountingView: React.FC = () => {
       totalCredit,
       netBalance,
     };
-  }, [currentTenant.settings.decimals, filteredGeneralLedger, selectedLedgerAccount]);
+  }, [
+    aggregateLedgerSections,
+    currentTenant.settings.decimals,
+    filteredGeneralLedger,
+    isAggregateLedger,
+    selectedLedgerAccount,
+  ]);
 
   // =========================================================
   // Dynamic COA-driven Receipt Voucher Form State
@@ -941,10 +1285,50 @@ export const AccountingView: React.FC = () => {
   const [vSearch, setVSearch] = useState('');
   const [vTypeFilter, setVTypeFilter] = useState<'all' | AccountingVoucherType>('all');
   const [vChannelFilter, setVChannelFilter] = useState<'all' | AccountingChannel>('all');
+  const [vStatusFilter, setVStatusFilter] = useState<'all' | 'posted' | 'draft' | 'voided' | 'reversal'>('all');
+  const [vUserFilter, setVUserFilter] = useState<string>('all');
+  const [vDatePreset, setVDatePreset] = useState<'all' | 'today' | '7d' | '30d' | 'custom'>('all');
   const [vDateFrom, setVDateFrom] = useState('');
   const [vDateTo, setVDateTo] = useState('');
   const [previewVoucher, setPreviewVoucher] = useState<AccountingVoucher | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [expandedVoucherId, setExpandedVoucherId] = useState<string | null>(null);
+
+  const voucherUsers = useMemo(() => {
+    const names = new Set<string>();
+    scopedVouchers.forEach((v) => {
+      if (v.userName?.trim()) names.add(v.userName.trim());
+    });
+    return Array.from(names).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [scopedVouchers]);
+
+  const applyVoucherDatePreset = (preset: 'all' | 'today' | '7d' | '30d') => {
+    setVDatePreset(preset);
+    if (preset === 'all') {
+      setVDateFrom('');
+      setVDateTo('');
+      return;
+    }
+    const now = new Date();
+    const toStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const start = new Date(now);
+    if (preset === '7d') start.setDate(now.getDate() - 6);
+    if (preset === '30d') start.setDate(now.getDate() - 29);
+    const fromStr = `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, '0')}-${String(start.getDate()).padStart(2, '0')}`;
+    setVDateFrom(fromStr);
+    setVDateTo(toStr);
+  };
+
+  const resetVoucherFilters = () => {
+    setVSearch('');
+    setVTypeFilter('all');
+    setVChannelFilter('all');
+    setVStatusFilter('all');
+    setVUserFilter('all');
+    setVDatePreset('all');
+    setVDateFrom('');
+    setVDateTo('');
+  };
 
   useEffect(() => {
     if (!previewVoucher && !reversingVoucher) return;
@@ -968,6 +1352,11 @@ export const AccountingView: React.FC = () => {
         if (effectiveBranchFilter !== 'all' && v.branchId !== effectiveBranchFilter) return false;
         if (vTypeFilter !== 'all' && v.type !== vTypeFilter) return false;
         if (vChannelFilter !== 'all' && v.channel !== vChannelFilter) return false;
+        if (vUserFilter !== 'all' && v.userName !== vUserFilter) return false;
+        if (vStatusFilter === 'posted' && (v.status === 'voided' || v.status === 'draft')) return false;
+        if (vStatusFilter === 'draft' && v.status !== 'draft') return false;
+        if (vStatusFilter === 'voided' && v.status !== 'voided') return false;
+        if (vStatusFilter === 'reversal' && !v.reversedVoucherId) return false;
         const ts = new Date(v.createdAt).getTime();
         if (fromTs !== null && ts < fromTs) return false;
         if (toTs !== null && ts > toTs) return false;
@@ -975,14 +1364,54 @@ export const AccountingView: React.FC = () => {
         return (
           v.voucherNumber.toLowerCase().includes(q) ||
           v.category.toLowerCase().includes(q) ||
+          (v.referenceNo || '').toLowerCase().includes(q) ||
           (v.partyName || '').toLowerCase().includes(q) ||
+          (v.salesRepName || '').toLowerCase().includes(q) ||
           v.fromAccount.toLowerCase().includes(q) ||
           v.toAccount.toLowerCase().includes(q) ||
-          v.notes.toLowerCase().includes(q)
+          v.notes.toLowerCase().includes(q) ||
+          v.userName.toLowerCase().includes(q) ||
+          Boolean(v.lines?.some((l) => l.accountName.toLowerCase().includes(q) || (l.memo || '').toLowerCase().includes(q)))
         );
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [effectiveBranchFilter, scopedVouchers, vChannelFilter, vDateFrom, vDateTo, vSearch, vTypeFilter]);
+  }, [
+    effectiveBranchFilter,
+    scopedVouchers,
+    vChannelFilter,
+    vDateFrom,
+    vDateTo,
+    vSearch,
+    vStatusFilter,
+    vTypeFilter,
+    vUserFilter,
+  ]);
+
+  const voucherSummary = useMemo(() => {
+    let totalReceipts = 0;
+    let totalPayments = 0;
+    let totalJournals = 0;
+    let postedCount = 0;
+    let voidedCount = 0;
+    for (const v of filteredVouchers) {
+      if (v.status === 'voided') {
+        voidedCount += 1;
+        continue;
+      }
+      postedCount += 1;
+      if (v.type === 'receipt') totalReceipts += v.amount;
+      else if (v.type === 'payment') totalPayments += v.amount;
+      else totalJournals += v.amount;
+    }
+    return {
+      totalCount: filteredVouchers.length,
+      postedCount,
+      voidedCount,
+      totalReceipts,
+      totalPayments,
+      totalJournals,
+    };
+  }, [filteredVouchers]);
 
   const handleSubmitReceipt = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1483,7 +1912,7 @@ export const AccountingView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          {isSuperAdmin && (
+          {isSuperAdmin && viewTab !== 'coa' && (
             <select
               value={branchFilter}
               onChange={(e) => {
@@ -1520,43 +1949,45 @@ export const AccountingView: React.FC = () => {
         </div>
       </div>
 
-      {/* Date Filter Bar */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs no-print">
-        <div className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
-          <Lock className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-          <span>يعرض العمليات المالية المعتمدة والورديات المغلقة فقط</span>
-        </div>
+      {/* Date Filter Bar — Hidden on Chart of Accounts, Period Comparison & Fiscal Rollover */}
+      {viewTab !== 'coa' && viewTab !== 'fiscal_rollover' && viewTab !== 'period_compare' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs no-print">
+          <div className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
+            <Lock className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+            <span>يعرض العمليات المالية المعتمدة والورديات المغلقة فقط</span>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Calendar className="w-3.5 h-3.5 text-slate-400" />
-          <span className="text-slate-500">من:</span>
-          <input
-            type="date"
-            value={dateFrom}
-            onChange={(e) => setDateFrom(e.target.value)}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 tabular-nums"
-          />
-          <span className="text-slate-500">إلى:</span>
-          <input
-            type="date"
-            value={dateTo}
-            onChange={(e) => setDateTo(e.target.value)}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 tabular-nums"
-          />
-          {(dateFrom || dateTo) && (
-            <button
-              type="button"
-              onClick={() => {
-                setDateFrom('');
-                setDateTo('');
-              }}
-              className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              الكل
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <Calendar className="w-3.5 h-3.5 text-slate-400" />
+            <span className="text-slate-500">من:</span>
+            <input
+              type="date"
+              value={dateFrom}
+              onChange={(e) => setDateFrom(e.target.value)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 tabular-nums"
+            />
+            <span className="text-slate-500">إلى:</span>
+            <input
+              type="date"
+              value={dateTo}
+              onChange={(e) => setDateTo(e.target.value)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 tabular-nums"
+            />
+            {(dateFrom || dateTo) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDateFrom('');
+                  setDateTo('');
+                }}
+                className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                الكل
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* =========================================================
           TAB 1: OVERVIEW (Liquidity + Shift-Grouped Latest Movements)
@@ -1794,183 +2225,45 @@ export const AccountingView: React.FC = () => {
       )}
 
       {/* =========================================================
-          TAB 2: HIERARCHICAL CHART OF ACCOUNTS (شجرة الحسابات الهرمية)
+          TAB 2: HIERARCHICAL CHART OF ACCOUNTS (شجرة الحسابات — عرض الشجرتين)
          ========================================================= */}
       {viewTab === 'coa' && (
-        <div className="space-y-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs no-print">
-            <div className="flex flex-wrap items-center gap-2 flex-1">
-              <div className="relative min-w-[220px] flex-1 max-w-sm">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={coaSearch}
-                  onChange={(e) => setCoaSearch(e.target.value)}
-                  placeholder="بحث برمز الحساب أو اسمه في الشجرة..."
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const next: Record<string, boolean> = {};
-                  snapshot.chartAccounts.filter((a) => a.isGroup).forEach((a) => (next[a.id] = true));
-                  setExpandedNodes(next);
-                }}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                توسيع الكل
-              </button>
-              <button
-                type="button"
-                onClick={() => setExpandedNodes({})}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                طي الكل
-              </button>
-            </div>
-            <div className="flex items-center gap-2">
-              {canCoaManage && (
-                <button
-                  type="button"
-                  onClick={() => handleOpenAddAccount()}
-                  className="px-3.5 py-1.5 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 inline-flex items-center gap-1"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>إضافة حساب فرعي جديد</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() =>
-                  exportCsv(
-                    `chart-of-accounts-${currentTenant.slug}.csv`,
-                    ['رمز الحساب', 'اسم الحساب', 'المستوى', 'النوع', 'طبيعة الحساب', 'إجمالي مدين', 'إجمالي دائن', 'الرصيد'],
-                    snapshot.accountList.map((a) => [
-                      a.code,
-                      a.name,
-                      a.level,
-                      ACCOUNT_TYPE_META[a.type].label,
-                      a.isGroup ? 'تجميعي' : a.normalBalance === 'debit' ? 'مدين' : 'دائن',
-                      a.debitTotal,
-                      a.creditTotal,
-                      a.balance,
-                    ])
-                  )
-                }
-                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold inline-flex items-center gap-1"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>CSV</span>
-              </button>
-            </div>
-          </div>
-
-          {showAddAccount && (
-            <form
-              onSubmit={handleSaveCustomAccount}
-              className="bg-teal-50/70 dark:bg-teal-950/20 border border-teal-200 dark:border-teal-800 rounded-xl p-4 space-y-3 text-xs no-print"
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-sm text-teal-800 dark:text-teal-300">
-                  إضافة حساب جديد إلى شجرة الحسابات الهرمية
-                </span>
-                <button type="button" onClick={() => setShowAddAccount(false)} className="text-slate-500">
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block mb-1 font-semibold">الحساب الأب (التصنيف الرئيسي)</label>
-                  <select
-                    value={newAccParentId}
-                    onChange={(e) => {
-                      setNewAccParentId(e.target.value);
-                      setNewAccCode(suggestNextChildCode(e.target.value));
-                    }}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
-                  >
-                    {groupAccounts.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.code} — {g.name} ({ACCOUNT_TYPE_META[g.type].label})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block mb-1 font-semibold">رمز الحساب *</label>
-                  <input
-                    type="text"
-                    required
-                    value={newAccCode}
-                    onChange={(e) => setNewAccCode(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 font-semibold">اسم الحساب *</label>
-                  <input
-                    type="text"
-                    required
-                    value={newAccName}
-                    onChange={(e) => setNewAccName(e.target.value)}
-                    placeholder="مثال: مصاريف التسويق والإعلانات"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-                  />
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={newAccIsGroup}
-                    onChange={(e) => setNewAccIsGroup(e.target.checked)}
-                    className="rounded border-slate-300"
-                  />
-                  <span>حساب رئيسي تجميعي (يسمح بإضافة حسابات فرعية تحته — للمستويات أقل من 4)</span>
-                </label>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowAddAccount(false)}
-                    className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold"
-                  >
-                    إلغاء
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-4 py-1.5 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 inline-flex items-center gap-1"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>حفظ في الشجرة</span>
-                  </button>
-                </div>
-              </div>
-            </form>
-          )}
-
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-right">
-                <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
-                  <tr>
-                    <th className="py-2.5 px-3">الرمز</th>
-                    <th className="py-2.5 px-3">الحساب (هيكل هرمي 4 مستويات)</th>
-                    <th className="py-2.5 px-3">التصنيف</th>
-                    <th className="py-2.5 px-3">الطبيعة</th>
-                    <th className="py-2.5 px-3">إجمالي مدين</th>
-                    <th className="py-2.5 px-3">إجمالي دائن</th>
-                    <th className="py-2.5 px-3">الرصيد التجميعي / الحالي</th>
-                    <th className="py-2.5 px-3 text-left no-print">إجراءات</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {renderTreeRows(snapshot.chartTree)}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+        <ChartOfAccountsSplitView
+          chartAccounts={snapshot.chartAccounts}
+          accountList={snapshot.accountList}
+          chartTree={snapshot.chartTree}
+          groupAccounts={groupAccounts}
+          branches={branches}
+          defaultBranchId={targetBranchId}
+          currency={currentTenant.settings.currency}
+          canManage={canCoaManage}
+          formatMoney={formatMoney}
+          suggestNextChildCode={suggestNextChildCode}
+          onSaveAccount={handleSaveSplitCoaAccount}
+          onDeleteAccount={handleDeleteSplitCoaAccount}
+          onOpenLedgerForAccount={(accountId) => {
+            setLedgerAccountFilter(accountId);
+            switchViewTab('ledger');
+          }}
+          onExportCsv={() =>
+            exportCsv(
+              `chart-of-accounts-${currentTenant.slug}.csv`,
+              ['رمز الحساب', 'اسم الحساب', 'الاسم اللاتيني', 'المستوى', 'النوع', 'طبيعة الحساب', 'إجمالي مدين', 'إجمالي دائن', 'الرصيد'],
+              snapshot.accountList.map((a) => [
+                a.code,
+                a.name,
+                a.nameEn || '',
+                a.level,
+                ACCOUNT_TYPE_META[a.type].label,
+                a.isGroup ? 'تجميعي' : a.normalBalance === 'debit' ? 'مدين' : 'دائن',
+                a.debitTotal,
+                a.creditTotal,
+                a.balance,
+              ])
+            )
+          }
+          onClose={() => switchViewTab('overview')}
+        />
       )}
 
       {(viewTab === 'closing_trading' ||
@@ -2352,6 +2645,9 @@ export const AccountingView: React.FC = () => {
                     ['الأصول المتداولة (12)', sysLabel('bank_main', 'الحساب البنكي والشبكة (120201)'), bs.assets.currentAssets.bankMain],
                     ['الأصول المتداولة (12)', sysLabel('customers_ar', 'حسابات العملاء المدينة (120301)'), bs.assets.currentAssets.customersReceivable],
                     ['الأصول المتداولة (12)', sysLabel('inventory', 'مخزون البضاعة بالتكلفة (120401)'), bs.assets.currentAssets.inventory],
+                    ...(Math.abs(bs.assets.currentAssets.vatInput) > 0.0001
+                      ? [['الأصول المتداولة (12)', sysLabel('vat_input', 'ضريبة المدخلات القابلة للاسترداد (120402)'), bs.assets.currentAssets.vatInput]]
+                      : []),
                     ...(bs.assets.currentAssets.supplierAdvances > 0
                       ? [['الأصول المتداولة (12)', 'دفعات مقدمة للموردين', bs.assets.currentAssets.supplierAdvances]]
                       : []),
@@ -2456,6 +2752,12 @@ export const AccountingView: React.FC = () => {
                     <span>{sysLabel('inventory', 'مخزون البضاعة بالتكلفة (120401)')}</span>
                     <strong className="tabular-nums">{formatMoney(snapshot.closingStatements.balanceSheet.assets.currentAssets.inventory)}</strong>
                   </div>
+                  {Math.abs(snapshot.closingStatements.balanceSheet.assets.currentAssets.vatInput) > 0.0001 && (
+                    <div className="py-2 pr-3 flex justify-between">
+                      <span>{sysLabel('vat_input', 'ضريبة المدخلات القابلة للاسترداد (120402)')}</span>
+                      <strong className="tabular-nums">{formatMoney(snapshot.closingStatements.balanceSheet.assets.currentAssets.vatInput)}</strong>
+                    </div>
+                  )}
                   {snapshot.closingStatements.balanceSheet.assets.currentAssets.supplierAdvances > 0 && (
                     <div className="py-2 pr-3 flex justify-between">
                       <span>دفعات مقدمة للموردين</span>
@@ -3137,68 +3439,55 @@ export const AccountingView: React.FC = () => {
           TAB 5: GENERAL LEDGER (دفتر الأستاذ العام)
          ========================================================= */}
       {viewTab === 'ledger' && (
-        <div className="space-y-4">
-          <div className="bg-teal-50/70 dark:bg-teal-950/20 border border-teal-200 dark:border-teal-800 rounded-xl px-4 py-2.5 text-xs text-teal-900 dark:text-teal-200 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <BookOpen className="w-4 h-4 shrink-0 text-teal-700 dark:text-teal-400" />
-              <span>
-                <strong>قاعدة القيد في دفتر الأستاذ العام:</strong> جميع مبيعات ومرتجعات ومصروفات نقاط البيع تُقيد وتُغلق مبالغها في الأستاذ بإجمالي الوردية عند إقفالها فقط، بينما تُرحّل المشتريات وحركات المخازن والسندات المالية مباشرة.
-              </span>
-            </div>
-          </div>
-
-          {/* Searchable Account Picker & Filter Bar */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-3 text-xs no-print">
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-              <div className="md:col-span-5">
+        <div className="space-y-3">
+          {/* Compact Searchable Account Picker & Filter Bar */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2.5 text-xs no-print">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-end">
+              <div className="sm:col-span-2 lg:col-span-5 min-w-0">
                 <AccountSearchPicker
-                  label="اختيار الحساب بالبحث (من شجرة الحسابات — فرعي أو تجميعي)"
-                  accounts={snapshot.accountList}
+                  label="الحساب (فرعي / رئيسي / تجميعي)"
+                  accounts={visibleLedgerAccounts}
                   groupAccounts={groupAccounts}
                   value={ledgerAccountFilter}
                   onChange={(id) => setLedgerAccountFilter(id)}
                   allowAllOption
-                  allOptionLabel={`جميع حسابات شجرة الحسابات (${snapshot.generalLedgerLines.length} سطر قيد)`}
-                  placeholder="ابحث باسم الحساب أو الرمز (مثال: 120101 أو الصندوق أو المبيعات)..."
+                  allOptionLabel={`جميع الحسابات (${snapshot.generalLedgerLines.length} قيد)`}
+                  placeholder="ابحث بالرمز أو اسم الحساب..."
                   formatMoney={formatMoney}
                   hideBalanceLabel
                 />
               </div>
 
-              <div className="md:col-span-3">
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  بحث في القيود والمراجع
+              <div className="lg:col-span-4 min-w-0">
+                <label className="block font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                  بحث في المراجع والبيان
                 </label>
                 <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     value={ledgerSearch}
                     onChange={(e) => setLedgerSearch(e.target.value)}
                     placeholder="رقم مرجع، بيان، مستخدم..."
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pr-8 pl-3 py-2"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pr-8 pl-2.5 py-2"
                   />
                 </div>
               </div>
 
-              <div className="md:col-span-2">
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">القسم المصدر</label>
+              <div className="lg:col-span-3 min-w-0">
+                <label className="block font-semibold text-slate-600 dark:text-slate-400 mb-1">المصدر</label>
                 <select
                   value={ledgerModuleFilter}
                   onChange={(e) => setLedgerModuleFilter(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2"
                 >
-                  <option value="all">كل أقسام القيد</option>
-                  <option value="pos_shift">إجماليات ورديات POS</option>
+                  <option value="all">الكل</option>
+                  <option value="pos_shift">ورديات POS المغلقة</option>
                   <option value="purchases">المشتريات والمرتجعات</option>
-                  <option value="warehouse">المخازن (أول المدة/جرد/توالف)</option>
+                  <option value="warehouse">المخازن</option>
                   <option value="accounting">السندات المالية</option>
-                  <option value="opening">أرصدة التأسيس الافتتاحية</option>
+                  <option value="opening">القيد الافتتاحي</option>
                 </select>
-              </div>
-
-              <div className="md:col-span-2 flex items-end pb-2 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                القيود المعتمدة فقط
               </div>
             </div>
 
@@ -3258,40 +3547,99 @@ export const AccountingView: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    const headers = ['التاريخ', 'الرمز', 'الحساب', 'القسم', 'المرجع', 'البيان', 'المستخدم', 'مدين', 'دائن', 'الحالة', 'الرصيد التراكمي'];
+                    const rows = isAggregateLedger
+                      ? [
+                          ...aggregateLedgerSections.flatMap((sec, sIdx) => [
+                            [
+                              `حساب (${sIdx + 1})`,
+                              sec.account.code,
+                              sec.account.name,
+                              sec.account.normalBalance === 'debit' ? 'طبيعة: مدين' : 'طبيعة: دائن',
+                              '',
+                              `عدد الحركات: ${sec.lines.length}`,
+                              '',
+                              '',
+                              '',
+                              '',
+                              '',
+                            ],
+                            ...sec.lines.map((l) => [
+                              formatDateTimeEn(l.createdAt),
+                              l.accountCode,
+                              l.accountName,
+                              l.sourceLabel,
+                              l.referenceNo,
+                              l.description,
+                              l.userName,
+                              l.debit,
+                              l.credit,
+                              'مقيد ومعتمد',
+                              l.runningBalance,
+                            ]),
+                            [
+                              'إجمالي الحساب',
+                              sec.account.code,
+                              sec.account.name,
+                              '',
+                              '',
+                              `مجموع (${sec.lines.length}) حركة`,
+                              '',
+                              sec.totalDebit,
+                              sec.totalCredit,
+                              '',
+                              sec.netBalance,
+                            ],
+                          ]),
+                          [
+                            'الإجمالي الموحد',
+                            selectedLedgerAccount?.code || '',
+                            selectedLedgerAccount?.name || '',
+                            '',
+                            '',
+                            `${aggregateLedgerSections.length} حسابات · ${ledgerSummary.count} حركة`,
+                            '',
+                            ledgerSummary.totalDebit,
+                            ledgerSummary.totalCredit,
+                            '',
+                            ledgerSummary.netBalance,
+                          ],
+                        ]
+                      : [
+                          ...filteredGeneralLedger.map((l) => [
+                            formatDateTimeEn(l.createdAt),
+                            l.accountCode,
+                            l.accountName,
+                            l.sourceLabel,
+                            l.referenceNo,
+                            l.description,
+                            l.userName,
+                            l.debit,
+                            l.credit,
+                            'مقيد ومعتمد',
+                            l.runningBalance ?? '',
+                          ]),
+                          [
+                            'الإجماليات',
+                            selectedLedgerAccount?.code || '',
+                            selectedLedgerAccount?.name || 'جميع الحسابات',
+                            '',
+                            '',
+                            `عدد السطور: ${ledgerSummary.count}`,
+                            '',
+                            ledgerSummary.totalDebit,
+                            ledgerSummary.totalCredit,
+                            '',
+                            selectedLedgerAccount ? ledgerSummary.netBalance : '',
+                          ],
+                        ];
                     exportCsv(
                       `general-ledger-${selectedLedgerAccount ? selectedLedgerAccount.code : 'all'}-${currentTenant.slug}.csv`,
-                      ['التاريخ', 'الرمز', 'الحساب', 'القسم', 'المرجع', 'البيان', 'المستخدم', 'مدين', 'دائن', 'الحالة', 'الرصيد التراكمي'],
-                      [
-                        ...filteredGeneralLedger.map((l) => [
-                          formatDateTimeEn(l.createdAt),
-                          l.accountCode,
-                          l.accountName,
-                          l.sourceLabel,
-                          l.referenceNo,
-                          l.description,
-                          l.userName,
-                          l.debit,
-                          l.credit,
-                          'مقيد ومعتمد',
-                          l.runningBalance ?? '',
-                        ]),
-                        [
-                          'الإجماليات',
-                          selectedLedgerAccount?.code || '',
-                          selectedLedgerAccount?.name || 'جميع الحسابات',
-                          '',
-                          '',
-                          `عدد السطور: ${ledgerSummary.count}`,
-                          '',
-                          ledgerSummary.totalDebit,
-                          ledgerSummary.totalCredit,
-                          '',
-                          selectedLedgerAccount ? ledgerSummary.netBalance : '',
-                        ],
-                      ]
-                    )
-                  }
+                      headers,
+                      rows
+                    );
+                  }}
                   className="px-3 py-1.5 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 inline-flex items-center gap-1.5"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -3319,18 +3667,46 @@ export const AccountingView: React.FC = () => {
                   >
                     {ACCOUNT_TYPE_META[selectedLedgerAccount.type].label}
                   </span>
-                  <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-semibold">
-                    {selectedLedgerAccount.isGroup
-                      ? 'حساب رئيسي تجميعي (يشمل كل الحسابات الفرعية تحته)'
-                      : selectedLedgerAccount.normalBalance === 'debit'
-                      ? 'طبيعة الحساب: مدين'
-                      : 'طبيعة الحساب: دائن'}
+                  <span
+                    className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
+                      isAggregateLedger
+                        ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {isAggregateLedger
+                      ? `حساب تجميعي موحّد (${aggregateLedgerSections.length} حسابات بالتسلسل)`
+                      : selectedLedgerAccount.isGroup
+                      ? 'حساب رئيسي (يشمل كل الحسابات الفرعية تحته)'
+                      : selectedLedgerAccount.accountSide === 'debit'
+                      ? 'طبيعة الحساب: مدين فقط'
+                      : selectedLedgerAccount.accountSide === 'credit'
+                      ? 'طبيعة الحساب: دائن فقط'
+                      : `طبيعة الحساب: كلاهما (${selectedLedgerAccount.normalBalance === 'debit' ? 'الأصل مدين' : 'الأصل دائن'})`}
                   </span>
                 </div>
                 <span className="text-[11px] text-slate-500 tabular-nums">
                   {ledgerSummary.postedCount} قيد مقيد
                 </span>
               </div>
+
+              {isAggregateLedger && aggregateLedgerSections.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-slate-500 font-semibold">الحسابات المدمجة بالترتيب:</span>
+                  {aggregateLedgerSections.map((sec, i) => (
+                    <button
+                      key={sec.account.id}
+                      type="button"
+                      onClick={() => setLedgerAccountFilter(sec.account.id)}
+                      className="px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 text-indigo-800 dark:text-indigo-200 hover:border-indigo-500 font-semibold inline-flex items-center gap-1"
+                    >
+                      <span className="tabular-nums opacity-70">{i + 1})</span>
+                      <span className="font-mono-tabular">{sec.account.code}</span>
+                      <span>{sec.account.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="rounded-lg bg-slate-50 dark:bg-slate-950/60 p-3">
@@ -3423,7 +3799,122 @@ export const AccountingView: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredGeneralLedger.length === 0 ? (
+                  {isAggregateLedger ? (
+                    aggregateLedgerSections.length === 0 ? (
+                      <tr>
+                        <td colSpan={10} className="py-8 text-center text-slate-400">
+                          لم يتم تحديد حسابات مدمجة داخل هذا الحساب التجميعي بعد. افتح بطاقة الحساب في شجرة الحسابات لاختيار الحسابات.
+                        </td>
+                      </tr>
+                    ) : (
+                      aggregateLedgerSections.map((sec, sIdx) => (
+                        <React.Fragment key={sec.account.id}>
+                          {/* Account Section Header */}
+                          <tr className="bg-indigo-50/80 dark:bg-indigo-950/40 border-y border-indigo-200 dark:border-indigo-900">
+                            <td colSpan={10} className="py-2 px-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="w-5 h-5 rounded bg-indigo-700 text-white text-[11px] font-bold inline-flex items-center justify-center tabular-nums">
+                                    {sIdx + 1}
+                                  </span>
+                                  <span className="font-mono-tabular font-bold text-indigo-900 dark:text-indigo-200">
+                                    {sec.account.code}
+                                  </span>
+                                  <span className="font-bold text-slate-900 dark:text-slate-100">
+                                    {sec.account.name}
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300">
+                                    طبيعة الحساب: {sec.account.normalBalance === 'debit' ? 'مدين' : 'دائن'}
+                                  </span>
+                                </div>
+                                <span className="text-[11px] text-indigo-800 dark:text-indigo-300 font-semibold tabular-nums">
+                                  {sec.lines.length} حركة
+                                </span>
+                              </div>
+                            </td>
+                          </tr>
+
+                          {/* Account Section Lines */}
+                          {sec.lines.length === 0 ? (
+                            <tr>
+                              <td colSpan={10} className="py-4 px-3 text-center text-slate-400 text-[11px]">
+                                لا توجد حركات مطابقة لهذا الحساب ضمن التصفية المحددة.
+                              </td>
+                            </tr>
+                          ) : (
+                            sec.lines.map((line, idx) => (
+                              <tr
+                                key={`${sec.account.id}_${line.id}`}
+                                className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                              >
+                                <td className="py-2 px-3 tabular-nums text-slate-400">{idx + 1}</td>
+                                <td className="py-2 px-3 tabular-nums text-slate-500 whitespace-nowrap">
+                                  {formatDateTimeEn(line.createdAt)}
+                                </td>
+                                <td className="py-2 px-3 whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => setLedgerAccountFilter(line.accountId)}
+                                    className="text-right hover:text-teal-700 dark:hover:text-teal-400 transition-colors"
+                                  >
+                                    <span className="font-mono-tabular text-slate-500 ml-1">{line.accountCode}</span>
+                                    <span className="font-semibold underline decoration-dotted decoration-slate-300 underline-offset-4">
+                                      {line.accountName}
+                                    </span>
+                                  </button>
+                                </td>
+                                <td className="py-2 px-3 whitespace-nowrap">
+                                  <div className="font-semibold">{line.sourceLabel}</div>
+                                  <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 text-[11px] font-semibold">
+                                    مقيد ومعتمد
+                                  </span>
+                                </td>
+                                <td className="py-2 px-3 font-mono-tabular whitespace-nowrap">{line.referenceNo}</td>
+                                <td className="py-2 px-3">{line.description}</td>
+                                <td className="py-2 px-3 whitespace-nowrap text-slate-500">{line.userName}</td>
+                                <td className="py-2 px-3 tabular-nums font-bold text-sky-700 dark:text-sky-400 whitespace-nowrap">
+                                  {line.debit > 0 ? formatMoney(line.debit) : '—'}
+                                </td>
+                                <td className="py-2 px-3 tabular-nums font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                                  {line.credit > 0 ? formatMoney(line.credit) : '—'}
+                                </td>
+                                <td
+                                  className={`py-2 px-3 tabular-nums font-bold whitespace-nowrap ${
+                                    line.runningBalance < 0 ? 'text-rose-600' : 'text-slate-900 dark:text-slate-100'
+                                  }`}
+                                >
+                                  {formatMoney(line.runningBalance)}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+
+                          {/* Account Section Subtotal */}
+                          <tr className="bg-slate-100/80 dark:bg-slate-800/50 border-b-2 border-slate-300 dark:border-slate-700 font-bold">
+                            <td colSpan={7} className="py-2 px-3 text-slate-700 dark:text-slate-200">
+                              إجمالي الحساب ({sIdx + 1}): {sec.account.code} - {sec.account.name}{' '}
+                              <span className="text-[11px] font-normal text-slate-500">
+                                ({sec.lines.length} حركة)
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 tabular-nums text-sky-700 dark:text-sky-400 whitespace-nowrap">
+                              {formatMoney(sec.totalDebit)}
+                            </td>
+                            <td className="py-2 px-3 tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                              {formatMoney(sec.totalCredit)}
+                            </td>
+                            <td
+                              className={`py-2 px-3 tabular-nums whitespace-nowrap ${
+                                sec.netBalance < 0 ? 'text-rose-600' : 'text-teal-700 dark:text-teal-300'
+                              }`}
+                            >
+                              {formatMoney(sec.netBalance)}
+                            </td>
+                          </tr>
+                        </React.Fragment>
+                      ))
+                    )
+                  ) : filteredGeneralLedger.length === 0 ? (
                     <tr>
                       <td colSpan={selectedLedgerAccount ? 10 : 9} className="py-8 text-center text-slate-400">
                         لا توجد قيود في دفتر الأستاذ تطابق التصفية المحددة.
@@ -3480,11 +3971,20 @@ export const AccountingView: React.FC = () => {
                     ))
                   )}
                 </tbody>
-                {filteredGeneralLedger.length > 0 && (
-                  <tfoot className="bg-slate-50 dark:bg-slate-950/80 border-t-2 border-slate-200 dark:border-slate-700 font-bold">
+                {((isAggregateLedger && aggregateLedgerSections.length > 0) ||
+                  (!isAggregateLedger && filteredGeneralLedger.length > 0)) && (
+                  <tfoot
+                    className={`border-t-2 font-bold ${
+                      isAggregateLedger
+                        ? 'bg-indigo-50/80 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700'
+                        : 'bg-slate-50 dark:bg-slate-950/80 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
                     <tr>
-                      <td colSpan={7} className="py-2.5 px-3 text-slate-700 dark:text-slate-200">
-                        الإجماليات المعتمدة ({ledgerSummary.count} سطر)
+                      <td colSpan={7} className="py-2.5 px-3 text-slate-800 dark:text-slate-100">
+                        {isAggregateLedger
+                          ? `الإجمالي الموحد للحساب التجميعي (${aggregateLedgerSections.length} حسابات · ${ledgerSummary.count} حركة)`
+                          : `الإجماليات المعتمدة (${ledgerSummary.count} سطر)`}
                       </td>
                       <td className="py-2.5 px-3 tabular-nums text-sky-700 dark:text-sky-400 whitespace-nowrap">
                         {formatMoney(ledgerSummary.totalDebit)}
@@ -3493,7 +3993,15 @@ export const AccountingView: React.FC = () => {
                         {formatMoney(ledgerSummary.totalCredit)}
                       </td>
                       {selectedLedgerAccount && (
-                        <td className="py-2.5 px-3 tabular-nums text-teal-700 dark:text-teal-300 whitespace-nowrap">
+                        <td
+                          className={`py-2.5 px-3 tabular-nums whitespace-nowrap ${
+                            ledgerSummary.netBalance < 0
+                              ? 'text-rose-600'
+                              : isAggregateLedger
+                              ? 'text-indigo-800 dark:text-indigo-300'
+                              : 'text-teal-700 dark:text-teal-300'
+                          }`}
+                        >
                           {formatMoney(ledgerSummary.netBalance)}
                         </td>
                       )}
@@ -3973,299 +4481,99 @@ export const AccountingView: React.FC = () => {
       )}
 
       {/* =========================================================
-          TAB 8: JOURNAL VOUCHER (قيد بسيط أو مركّب متعدد السطور)
+          TAB 8: COMPOUND JOURNAL VOUCHER (قيد يومية مركّب متعدد السطور)
          ========================================================= */}
       {(viewTab === 'journal' || viewTab === 'journal_compound') && canJournal && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 text-xs max-w-5xl">
-          {viewTab === 'journal_compound' ? (
-            <CompoundJournalForm
-              branchId={targetBranchId}
-              decimals={currentTenant.settings.decimals}
-              existingVoucherNumbers={existingVoucherNumbers}
-              postingAccounts={postingAccounts}
-              groupAccounts={groupAccounts}
-              formatMoney={formatMoney}
-              onSubmit={(payload) => {
-                const totalDebit = payload.lines.reduce((s, l) => s + Number(l.debit || 0), 0);
-                const firstDebit = payload.lines.find((l) => l.debit > 0);
-                const firstCredit = payload.lines.find((l) => l.credit > 0);
-                const created = addAccountingVoucher({
-                  branchId: targetBranchId,
-                  voucherNumber: payload.voucherNumber,
-                  type: 'journal',
-                  channel: 'bank',
-                  fromAccountId: firstCredit?.accountId,
-                  toAccountId: firstDebit?.accountId,
-                  fromAccount: firstCredit ? `${firstCredit.accountCode || ''} · ${firstCredit.accountName}` : 'عدة حسابات دائنة',
-                  toAccount: firstDebit ? `${firstDebit.accountCode || ''} · ${firstDebit.accountName}` : 'عدة حسابات مدينة',
-                  category: payload.category,
-                  partyType: 'other',
-                  amount: Number(totalDebit.toFixed(currentTenant.settings.decimals)),
-                  referenceNo: payload.referenceNo,
-                  notes: payload.notes,
-                  createdAt: buildVoucherIsoTimestamp(payload.dateStr),
-                  status: 'posted',
-                  lines: payload.lines,
-                  attachmentName: payload.attachmentName,
-                  attachmentDataUrl: payload.attachmentDataUrl,
-                });
-                if (created) {
-                  setPreviewVoucher(created);
-                  return true;
-                }
-                return false;
-              }}
-            />
-          ) : (
-        <form
-          onSubmit={handleSubmitJournal}
-          className="space-y-4"
-        >
-          <div className="p-3.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 flex items-center justify-between">
-            <div>
-              <div className="font-bold text-sm text-indigo-800 dark:text-indigo-300">
-                سند يومية وقيد تسوية (ديناميكي من شجرة الحسابات)
-              </div>
-              <div className="text-[11px] text-indigo-700 dark:text-indigo-400 mt-0.5">
-                ابحث عن أي حسابين من شجرة الحسابات أو أضف حساباً جديداً وحدد تاريخ القيد للترحيل الفوري بدفتر الأستاذ
-              </div>
-            </div>
-            <ArrowLeftRight className="w-6 h-6 text-indigo-600 shrink-0" />
+          <CompoundJournalForm
+            branchId={targetBranchId}
+            decimals={currentTenant.settings.decimals}
+            existingVoucherNumbers={existingVoucherNumbers}
+            postingAccounts={postingAccounts}
+            groupAccounts={groupAccounts}
+            formatMoney={formatMoney}
+            onSubmit={(payload) => {
+              const totalDebit = payload.lines.reduce((s, l) => s + Number(l.debit || 0), 0);
+              const firstDebit = payload.lines.find((l) => l.debit > 0);
+              const firstCredit = payload.lines.find((l) => l.credit > 0);
+              const created = addAccountingVoucher({
+                branchId: targetBranchId,
+                voucherNumber: payload.voucherNumber,
+                type: 'journal',
+                channel: 'bank',
+                fromAccountId: firstCredit?.accountId,
+                toAccountId: firstDebit?.accountId,
+                fromAccount: firstCredit ? `${firstCredit.accountCode || ''} · ${firstCredit.accountName}` : 'عدة حسابات دائنة',
+                toAccount: firstDebit ? `${firstDebit.accountCode || ''} · ${firstDebit.accountName}` : 'عدة حسابات مدينة',
+                category: payload.category,
+                partyType: 'other',
+                amount: Number(totalDebit.toFixed(currentTenant.settings.decimals)),
+                referenceNo: payload.referenceNo,
+                notes: payload.notes,
+                createdAt: buildVoucherIsoTimestamp(payload.dateStr),
+                status: 'posted',
+                lines: payload.lines,
+                attachmentName: payload.attachmentName,
+                attachmentDataUrl: payload.attachmentDataUrl,
+              });
+              if (created) {
+                setPreviewVoucher(created);
+                return true;
+              }
+              return false;
+            }}
+          />
+        </div>
+      )}
+
+      {/* =========================================================
+          TAB 8B: OPENING BALANCE VOUCHER (سند قيد افتتاحي)
+         ========================================================= */}
+      {viewTab === 'opening' && canJournal && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 text-xs max-w-5xl">
+          <div className="rounded-lg border border-violet-200 dark:border-violet-800/70 bg-violet-50/70 dark:bg-violet-950/30 px-3.5 py-2.5 text-[11.5px] text-violet-900 dark:text-violet-200">
+            يُستخدم <strong>سند القيد الافتتاحي</strong> لإدخال أرصدة بداية المدة لحسابات الأصول والخصوم وحقوق الملكية (بما فيها ذمم العملاء والموردين). عند اعتماد قيد افتتاحي يشمل حسابات العملاء أو الموردين، يتجنب النظام احتساب الأرصدة الافتتاحية اليدوية مرتين تلقائياً.
           </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">رقم القيد</label>
-              <input
-                type="text"
-                value={jrnNumber}
-                onChange={(e) => setJrnNumber(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
-              />
-            </div>
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="font-semibold text-slate-600 dark:text-slate-400">تاريخ القيد *</label>
-                {jrnDate !== getTodayDateInput() && (
-                  <button
-                    type="button"
-                    onClick={() => setJrnDate(getTodayDateInput())}
-                    className="text-[11px] text-teal-700 dark:text-teal-400 font-semibold hover:underline"
-                  >
-                    اليوم
-                  </button>
-                )}
-              </div>
-              <input
-                type="date"
-                required
-                value={jrnDate}
-                onChange={(e) => setJrnDate(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums font-semibold"
-              />
-            </div>
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">الفرع</label>
-              <select
-                value={targetBranchId}
-                disabled={!isSuperAdmin}
-                onChange={(e) => setTargetBranchId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 disabled:opacity-70"
-              >
-                {branches.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">قالب القيد الجاهز (اختياري)</label>
-            <select
-              value={jrnPresetId}
-              onChange={(e) => handleSelectJournalPreset(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
-            >
-              {JOURNAL_PRESETS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="bg-slate-50 dark:bg-slate-950/60 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <AccountSearchPicker
-                label="من حساب — الدائن (المصدر الذي سيُخصم منه) *"
-                accounts={postingAccounts}
-                groupAccounts={groupAccounts}
-                value={jrnFromAccountId}
-                onChange={(id) => {
-                  setJrnPresetId('custom');
-                  setJrnFromAccountId(id);
-                }}
-                onCreateAccount={canCoaManage ? (payload) => createLeafAccountInCoa(payload) : undefined}
-                defaultNewParentId="coa_1201"
-                placeholder="ابحث بالرمز أو الاسم أو أضف حساباً..."
-                formatMoney={formatMoney}
-              />
-              <AccountSearchPicker
-                label="إلى حساب — المدين (الوجهة التي ستزيد) *"
-                accounts={postingAccounts}
-                groupAccounts={groupAccounts}
-                value={jrnToAccountId}
-                onChange={(id) => {
-                  setJrnPresetId('custom');
-                  setJrnToAccountId(id);
-                }}
-                onCreateAccount={canCoaManage ? (payload) => createLeafAccountInCoa(payload) : undefined}
-                defaultNewParentId="coa_5101"
-                placeholder="ابحث بالرمز أو الاسم أو أضف حساباً..."
-                formatMoney={formatMoney}
-              />
-            </div>
-            <div className="flex justify-center">
-              <button
-                type="button"
-                onClick={() => {
-                  setJrnPresetId('custom');
-                  setJrnFromAccountId(jrnToAccountId);
-                  setJrnToAccountId(jrnFromAccountId);
-                }}
-                className="px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 inline-flex items-center gap-1.5"
-              >
-                <ArrowLeftRight className="w-3.5 h-3.5" />
-                <span>عكس الحسابين (تبديل المدين والدائن)</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Optional Analytical Party Link when Customer or Supplier account is involved */}
-          {(jrnSelectedFromAcc?.systemKey === 'customers_ar' ||
-            jrnSelectedToAcc?.systemKey === 'customers_ar') && (
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
-                ربط العميل (لتحديث كشف تحليلي العملاء)
-              </label>
-              <select
-                value={jrnPartyCustomerId}
-                onChange={(e) => setJrnPartyCustomerId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
-              >
-                <option value="">-- بدون تحديد عميل --</option>
-                {customers.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.phone})
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-          {(jrnSelectedFromAcc?.systemKey === 'suppliers_ap' ||
-            jrnSelectedToAcc?.systemKey === 'suppliers_ap') && (
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
-                ربط المورد (لتحديث كشف تحليلي الموردين)
-              </label>
-              <select
-                value={jrnPartySupplierId}
-                onChange={(e) => setJrnPartySupplierId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
-              >
-                <option value="">-- بدون تحديد مورد --</option>
-                {suppliers.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
-                المبلغ ({currentTenant.settings.currency}) *
-              </label>
-              <input
-                type="text"
-                inputMode="decimal"
-                dir="ltr"
-                required
-                value={jrnAmountInput}
-                onChange={(e) => setJrnAmountInput(sanitizeDecimalText(e.target.value, currentTenant.settings.decimals))}
-                placeholder={`0.${'0'.repeat(currentTenant.settings.decimals)}`}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular tabular-nums text-left font-bold text-indigo-700 dark:text-indigo-400"
-              />
-            </div>
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
-                رقم المرجع / الإيداع (اختياري)
-              </label>
-              <input
-                type="text"
-                value={jrnRef}
-                onChange={(e) => setJrnRef(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
-              />
-            </div>
-            <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
-                جهة / ملاحظة طرف (اختياري)
-              </label>
-              <input
-                type="text"
-                value={jrnPartyCustom}
-                onChange={(e) => setJrnPartyCustom(e.target.value)}
-                placeholder="اسم الجهة أو الموظف..."
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">شرح القيد / الملاحظات</label>
-            <input
-              type="text"
-              value={jrnNotes}
-              onChange={(e) => setJrnNotes(e.target.value)}
-              placeholder="مثال: إيداع حصيلة مبيعات نهاية اليوم بالبنك..."
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-            />
-          </div>
-
-          {(parseFloat(jrnAmountInput) || 0) > 0 && (
-            <div className="p-3 rounded-lg bg-indigo-50/50 dark:bg-indigo-950/20 border border-indigo-200 dark:border-indigo-800 text-slate-700 dark:text-slate-200">
-              ملخص القيد المزدوج ({jrnDate}): مدين{' '}
-              <strong>
-                {jrnSelectedToAcc ? `${jrnSelectedToAcc.code} · ${jrnSelectedToAcc.name}` : '—'}
-              </strong>{' '}
-              / دائن{' '}
-              <strong>
-                {jrnSelectedFromAcc ? `${jrnSelectedFromAcc.code} · ${jrnSelectedFromAcc.name}` : '—'}
-              </strong>{' '}
-              بمبلغ{' '}
-              <strong className="text-indigo-700 dark:text-indigo-400 tabular-nums">
-                {formatMoney(parseFloat(jrnAmountInput) || 0)}
-              </strong>
-              .
-            </div>
-          )}
-
-          <div className="pt-2 flex justify-end">
-            <button
-              type="submit"
-              className="px-5 py-2.5 rounded-lg bg-indigo-700 text-white font-semibold hover:bg-indigo-800 inline-flex items-center gap-1.5"
-            >
-              <Check className="w-4 h-4" />
-              <span>اعتماد قيد اليومية</span>
-            </button>
-          </div>
-        </form>
-          )}
+          <CompoundJournalForm
+            branchId={targetBranchId}
+            decimals={currentTenant.settings.decimals}
+            existingVoucherNumbers={existingVoucherNumbers}
+            postingAccounts={postingAccounts}
+            groupAccounts={groupAccounts}
+            formatMoney={formatMoney}
+            voucherType="opening"
+            defaultCategory="سند قيد افتتاحي"
+            onSubmit={(payload) => {
+              const totalDebit = payload.lines.reduce((s, l) => s + Number(l.debit || 0), 0);
+              const firstDebit = payload.lines.find((l) => l.debit > 0);
+              const firstCredit = payload.lines.find((l) => l.credit > 0);
+              const created = addAccountingVoucher({
+                branchId: targetBranchId,
+                voucherNumber: payload.voucherNumber,
+                type: 'opening',
+                channel: 'bank',
+                fromAccountId: firstCredit?.accountId,
+                toAccountId: firstDebit?.accountId,
+                fromAccount: firstCredit ? `${firstCredit.accountCode || ''} · ${firstCredit.accountName}` : 'عدة حسابات دائنة',
+                toAccount: firstDebit ? `${firstDebit.accountCode || ''} · ${firstDebit.accountName}` : 'عدة حسابات مدينة',
+                category: payload.category,
+                partyType: 'other',
+                amount: Number(totalDebit.toFixed(currentTenant.settings.decimals)),
+                referenceNo: payload.referenceNo,
+                notes: payload.notes,
+                createdAt: buildVoucherIsoTimestamp(payload.dateStr),
+                status: 'posted',
+                lines: payload.lines,
+                attachmentName: payload.attachmentName,
+                attachmentDataUrl: payload.attachmentDataUrl,
+              });
+              if (created) {
+                setPreviewVoucher(created);
+                return true;
+              }
+              return false;
+            }}
+          />
         </div>
       )}
 
@@ -4297,233 +4605,669 @@ export const AccountingView: React.FC = () => {
       )}
 
       {/* =========================================================
+          FISCAL YEAR-END ROLLOVER & TWO-PERIOD COMPARISON
+         ========================================================= */}
+      {(viewTab === 'fiscal_rollover' || viewTab === 'period_compare') && (
+        <FiscalRolloverComparisonPanel
+          mode={viewTab}
+          tenant={currentTenant}
+          snapshot={snapshot}
+          branches={branches}
+          warehouses={warehouses}
+          products={products}
+          customers={customers}
+          suppliers={suppliers}
+          salesReps={salesReps}
+          paymentMethods={paymentMethods}
+          invoices={scopedInvoices}
+          purchases={scopedPurchases}
+          warehouseInvoices={scopedWarehouse}
+          expenses={scopedExpenses}
+          shifts={scopedShifts}
+          vouchers={scopedVouchers}
+          storeDeliveryZones={storeDeliveryZones}
+          branchFilter={effectiveBranchFilter}
+          isSuperAdmin={isSuperAdmin}
+          activeFiscalArchiveId={activeFiscalArchiveId}
+          onOpenArchive={(archiveId) => {
+            void switchFiscalArchive(archiveId);
+          }}
+          formatMoney={formatMoney}
+          getAuthHeaders={getAuthHeaders}
+          notifyToast={notifyToast}
+          onRolloverCompleted={() => {
+            window.setTimeout(() => {
+              window.location.reload();
+            }, 600);
+          }}
+        />
+      )}
+
+      {/* =========================================================
           TAB 9: VOUCHERS ARCHIVE (سجل السندات المحاسبية)
          ========================================================= */}
       {viewTab === 'vouchers' && (
         <div className="space-y-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 text-xs no-print">
-            <div className="relative lg:col-span-2">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={vSearch}
-                onChange={(e) => setVSearch(e.target.value)}
-                placeholder="بحث برقم السند أو الجهة أو البيان..."
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
-              />
+          {/* Quick Summary KPI Strip (flat hairline) */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 divide-x divide-x-reverse divide-slate-200 dark:divide-slate-800 overflow-hidden">
+            <div className="p-4">
+              <div className="text-[11px] font-semibold text-slate-500">عدد السندات المعروضة</div>
+              <div className="mt-1 text-xl font-black tabular-nums text-slate-900 dark:text-slate-100">
+                {voucherSummary.totalCount}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                معتمد: {voucherSummary.postedCount}
+                {voucherSummary.voidedCount > 0 ? ` · ملغى: ${voucherSummary.voidedCount}` : ''}
+              </div>
             </div>
-            <select
-              value={vTypeFilter}
-              onChange={(e) => setVTypeFilter(e.target.value as typeof vTypeFilter)}
-              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
-            >
-              <option value="all">كل أنواع السندات</option>
-              <option value="receipt">سندات القبض</option>
-              <option value="payment">سندات الصرف</option>
-              <option value="journal">سندات اليومية</option>
-            </select>
-            <select
-              value={vChannelFilter}
-              onChange={(e) => setVChannelFilter(e.target.value as typeof vChannelFilter)}
-              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
-            >
-              <option value="all">كل القنوات</option>
-              <option value="cash">نقدي (الصندوق)</option>
-              <option value="bank">بنكي / تحويل</option>
-            </select>
-            <input
-              type="date"
-              value={vDateFrom}
-              onChange={(e) => setVDateFrom(e.target.value)}
-              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 tabular-nums"
-            />
-            <div className="flex items-center gap-1.5">
-              <input
-                type="date"
-                value={vDateTo}
-                onChange={(e) => setVDateTo(e.target.value)}
-                className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1.5 tabular-nums"
-              />
-              <button
-                type="button"
-                onClick={() =>
-                  exportCsv(
-                    `accounting-vouchers-${currentTenant.slug}.csv`,
-                    ['رقم السند', 'النوع', 'القناة', 'التاريخ', 'الفرع', 'البند', 'من حساب', 'إلى حساب', 'المبلغ', 'الموظف', 'ملاحظات'],
-                    filteredVouchers.map((v) => [
-                      v.voucherNumber,
-                      v.type === 'receipt' ? 'سند قبض' : v.type === 'payment' ? 'سند صرف' : 'سند يومية',
-                      v.channel === 'cash' ? 'نقدي' : 'بنكي',
-                      formatDateTimeEn(v.createdAt),
-                      branches.find((b) => b.id === v.branchId)?.name || '',
-                      v.category,
-                      v.fromAccount,
-                      v.toAccount,
-                      v.amount,
-                      v.userName,
-                      v.notes,
-                    ])
-                  )
-                }
-                className="px-2.5 py-1.5 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 inline-flex items-center gap-1 shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>CSV</span>
-              </button>
+            <div className="p-4">
+              <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                إجمالي سندات القبض
+              </div>
+              <div className="mt-1 text-xl font-black tabular-nums text-emerald-700 dark:text-emerald-400">
+                {formatMoney(voucherSummary.totalReceipts)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500">مقبوضات نشطة</div>
+            </div>
+            <div className="p-4">
+              <div className="text-[11px] font-semibold text-rose-700 dark:text-rose-400">
+                إجمالي سندات الصرف
+              </div>
+              <div className="mt-1 text-xl font-black tabular-nums text-rose-700 dark:text-rose-400">
+                {formatMoney(voucherSummary.totalPayments)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500">مدفوعات نشطة</div>
+            </div>
+            <div className="p-4">
+              <div className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-400">
+                إجمالي قيود اليومية
+              </div>
+              <div className="mt-1 text-xl font-black tabular-nums text-indigo-700 dark:text-indigo-400">
+                {formatMoney(voucherSummary.totalJournals)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500">قيود مركّبة ويومية نشطة</div>
             </div>
           </div>
 
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          {/* Action Toolbar & Filters */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 text-xs no-print">
+            {/* Top Bar: Quick Actions + Date Presets */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {canReceipt && (
+                  <button
+                    type="button"
+                    onClick={() => switchViewTab('receipt')}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <ArrowDownLeft className="w-3.5 h-3.5" />
+                    <span>سند قبض جديد</span>
+                  </button>
+                )}
+                {canPayment && (
+                  <button
+                    type="button"
+                    onClick={() => switchViewTab('payment')}
+                    className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                    <span>سند صرف جديد</span>
+                  </button>
+                )}
+                {canJournal && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => switchViewTab('journal_compound')}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>قيد يومية مركّب</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchViewTab('opening')}
+                      className="px-3 py-1.5 rounded-lg bg-violet-700 hover:bg-violet-800 text-white font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>قيد افتتاحي</span>
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-0.5">
+                  {(
+                    [
+                      { key: 'all', label: 'الكل' },
+                      { key: 'today', label: 'اليوم' },
+                      { key: '7d', label: '7 أيام' },
+                      { key: '30d', label: '30 يوماً' },
+                    ] as const
+                  ).map((p) => (
+                    <button
+                      key={p.key}
+                      type="button"
+                      onClick={() => applyVoucherDatePreset(p.key)}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                        vDatePreset === p.key
+                          ? 'bg-slate-900 dark:bg-teal-700 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    exportCsv(
+                      `accounting-vouchers-${currentTenant.slug}.csv`,
+                      ['رقم السند', 'النوع', 'الحالة', 'القناة', 'التاريخ', 'الفرع', 'البند', 'الطرف', 'المرجع', 'من حساب', 'إلى حساب', 'المبلغ', 'الموظف', 'ملاحظات'],
+                      filteredVouchers.map((v) => [
+                        v.voucherNumber,
+                        v.type === 'receipt' ? 'سند قبض' : v.type === 'payment' ? 'سند صرف' : v.type === 'opening' ? 'سند قيد افتتاحي' : v.lines && v.lines.length >= 2 ? 'قيد يومية مركّب' : 'سند يومية',
+                        v.status === 'voided' ? 'ملغى بقيد عكسي' : v.status === 'draft' ? 'مسودة' : v.reversedVoucherId ? 'قيد عكسي' : 'معتمد',
+                        v.channel === 'cash' ? 'نقدي' : 'بنكي',
+                        formatDateTimeEn(v.createdAt),
+                        branches.find((b) => b.id === v.branchId)?.name || '',
+                        v.category,
+                        v.partyName || '',
+                        v.referenceNo || '',
+                        v.fromAccount,
+                        v.toAccount,
+                        v.amount,
+                        v.userName,
+                        v.notes,
+                      ])
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                  <span>تصدير CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => printDocument('سجل السندات المحاسبية')}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-700 text-white font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>طباعة</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Filter Controls Row */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-center">
+              <div className="relative lg:col-span-4">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={vSearch}
+                  onChange={(e) => setVSearch(e.target.value)}
+                  placeholder="بحث برقم السند، المرجع، الجهة، الحساب أو البيان..."
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-2"
+                />
+              </div>
+              <select
+                value={vTypeFilter}
+                onChange={(e) => setVTypeFilter(e.target.value as typeof vTypeFilter)}
+                className="lg:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+              >
+                <option value="all">كل أنواع السندات</option>
+                <option value="receipt">سندات القبض</option>
+                <option value="payment">سندات الصرف</option>
+                <option value="journal">قيود اليومية</option>
+                <option value="opening">سندات القيد الافتتاحي</option>
+              </select>
+              <select
+                value={vChannelFilter}
+                onChange={(e) => setVChannelFilter(e.target.value as typeof vChannelFilter)}
+                className="lg:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+              >
+                <option value="all">كل القنوات</option>
+                <option value="cash">نقدي (الصندوق)</option>
+                <option value="bank">بنكي / تحويل</option>
+              </select>
+              <select
+                value={vStatusFilter}
+                onChange={(e) => setVStatusFilter(e.target.value as typeof vStatusFilter)}
+                className="lg:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+              >
+                <option value="all">كل الحالات</option>
+                <option value="posted">معتمد فقط</option>
+                <option value="draft">مسودة</option>
+                <option value="voided">ملغى بقيد عكسي</option>
+                <option value="reversal">قيود عكسية</option>
+              </select>
+              <select
+                value={vUserFilter}
+                onChange={(e) => setVUserFilter(e.target.value)}
+                className="lg:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+              >
+                <option value="all">كل المستخدمين</option>
+                {voucherUsers.map((u) => (
+                  <option key={u} value={u}>{u}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Custom Date Range + Reset */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-slate-500 font-semibold">
+                  <Calendar className="w-3.5 h-3.5" />
+                  <span>فترة مخصصة:</span>
+                </span>
+                <input
+                  type="date"
+                  value={vDateFrom}
+                  onChange={(e) => {
+                    setVDateFrom(e.target.value);
+                    setVDatePreset('custom');
+                  }}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 tabular-nums"
+                />
+                <span className="text-slate-400">إلى</span>
+                <input
+                  type="date"
+                  value={vDateTo}
+                  onChange={(e) => {
+                    setVDateTo(e.target.value);
+                    setVDatePreset('custom');
+                  }}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 tabular-nums"
+                />
+              </div>
+
+              {(vSearch || vTypeFilter !== 'all' || vChannelFilter !== 'all' || vStatusFilter !== 'all' || vUserFilter !== 'all' || vDateFrom || vDateTo) && (
+                <button
+                  type="button"
+                  onClick={resetVoucherFilters}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold inline-flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>إعادة ضبط الفلاتر</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Desktop Table View */}
+          <div className="hidden md:block bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-right">
                 <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
                   <tr>
-                    <th className="py-2.5 px-3">رقم السند</th>
-                    <th className="py-2.5 px-3">النوع</th>
-                    <th className="py-2.5 px-3">التاريخ</th>
-                    <th className="py-2.5 px-3">الفرع</th>
-                    <th className="py-2.5 px-3">البند / الجهة</th>
-                    <th className="py-2.5 px-3">من حساب ← إلى حساب</th>
-                    <th className="py-2.5 px-3">المبلغ</th>
-                    <th className="py-2.5 px-3">المستخدم</th>
-                    <th className="py-2.5 px-3 text-left no-print">إجراءات</th>
+                    <th className="py-3 px-3.5 font-semibold">رقم السند / الحالة</th>
+                    <th className="py-3 px-3 font-semibold">النوع والقناة</th>
+                    <th className="py-3 px-3 font-semibold">التاريخ</th>
+                    <th className="py-3 px-3 font-semibold">البند / الجهة / البيان</th>
+                    <th className="py-3 px-3 font-semibold">أطراف القيد</th>
+                    <th className="py-3 px-3 font-semibold">المبلغ</th>
+                    <th className="py-3 px-3 font-semibold">المستخدم / الفرع</th>
+                    <th className="py-3 px-3.5 text-left font-semibold no-print">إجراءات</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {filteredVouchers.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-8 text-center text-slate-400">
-                        لا توجد سندات محاسبية مطابقة.
+                      <td colSpan={8} className="py-12 text-center text-slate-400">
+                        لا توجد سندات محاسبية مطابقة للفلاتر الحالية.
                       </td>
                     </tr>
                   ) : (
-                    filteredVouchers.map((v) => (
-                      <tr key={v.id} className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/30 ${v.status === 'voided' ? 'opacity-60' : ''}`}>
-                        <td className="py-2.5 px-3 font-mono-tabular font-bold whitespace-nowrap">
-                          <div>{v.voucherNumber}</div>
-                          {v.status === 'voided' && (
-                            <span className="inline-block mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300 font-bold">
-                              ملغى بقيد عكسي
-                            </span>
-                          )}
-                          {v.status === 'draft' && (
-                            <span className="inline-block mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 font-bold">
-                              مسودة
-                            </span>
-                          )}
-                          {v.reversedVoucherId && (
-                            <span className="inline-block mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 font-semibold">
-                              قيد عكسي
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 whitespace-nowrap">
-                          <span
-                            className={`px-2 py-0.5 rounded font-semibold ${
-                              v.type === 'receipt'
-                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                : v.type === 'payment'
-                                ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                                : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                    filteredVouchers.map((v) => {
+                      const isCompound = Boolean(v.lines && v.lines.length >= 2);
+                      const isExpanded = expandedVoucherId === v.id;
+                      const branchName = branches.find((b) => b.id === v.branchId)?.name || v.branchId;
+                      return (
+                        <React.Fragment key={v.id}>
+                          <tr
+                            onClick={() => setPreviewVoucher(v)}
+                            className={`cursor-pointer hover:bg-slate-50/90 dark:hover:bg-slate-800/35 transition-colors ${
+                              v.status === 'voided' ? 'opacity-65' : ''
                             }`}
                           >
-                            {v.type === 'receipt' ? 'سند قبض' : v.type === 'payment' ? 'سند صرف' : v.lines && v.lines.length >= 2 ? 'قيد مركّب' : 'سند يومية'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 tabular-nums text-slate-500 whitespace-nowrap">
-                          {formatDateTimeEn(v.createdAt)}
-                        </td>
-                        <td className="py-2.5 px-3 whitespace-nowrap">
-                          {branches.find((b) => b.id === v.branchId)?.name || v.branchId}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <div className="font-semibold">{v.category}</div>
-                          {v.partyName && <div className="text-[11px] text-teal-700 dark:text-teal-400">{v.partyName}</div>}
-                          {v.salesRepName && <div className="text-[11px] text-indigo-700 dark:text-indigo-400">المندوب: {v.salesRepName}</div>}
-                          {v.voidReason && <div className="text-[11px] text-rose-600">سبب الإلغاء: {v.voidReason}</div>}
-                          {v.notes && <div className="text-[11px] text-slate-400">{v.notes}</div>}
-                          {v.attachmentDataUrl && (
-                            <a
-                              href={v.attachmentDataUrl}
-                              download={v.attachmentName || `voucher-${v.voucherNumber}`}
-                              className="inline-flex items-center gap-1 text-[11px] text-teal-700 dark:text-teal-400 hover:underline mt-0.5"
-                            >
-                              <Paperclip className="w-3 h-3" />
-                              <span>{v.attachmentName || 'مرفق'}</span>
-                            </a>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-[11px] text-slate-600 dark:text-slate-300">
-                          {v.lines && v.lines.length >= 2 ? (
-                            <span className="font-semibold text-teal-700 dark:text-teal-400">
-                              {v.lines.length} سطور محاسبية
-                            </span>
-                          ) : (
-                            <>
-                              <div>من: {v.fromAccount}</div>
-                              <div>إلى: {v.toAccount}</div>
-                            </>
-                          )}
-                        </td>
-                        <td className={`py-2.5 px-3 tabular-nums font-bold whitespace-nowrap ${v.status === 'voided' ? 'line-through text-slate-400' : ''}`}>
-                          {formatMoney(v.amount)}
-                        </td>
-                        <td className="py-2.5 px-3 whitespace-nowrap">{v.userName}</td>
-                        <td className="py-2.5 px-3 text-left no-print whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewVoucher(v)}
-                              className="text-teal-700 dark:text-teal-400 hover:underline inline-flex items-center gap-1 font-semibold"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>معاينة</span>
-                            </button>
-                            {(canJournal || canDelete) && v.status !== 'voided' && !v.reversedVoucherId && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setReversingVoucher(v);
-                                  setReverseReason('');
-                                }}
-                                className="text-amber-700 dark:text-amber-400 hover:underline inline-flex items-center gap-1 font-semibold"
-                                title="إلغاء بقيد عكسي مع حفظ سجل التدقيق"
+                            <td className="py-3 px-3.5 whitespace-nowrap align-top">
+                              <div className="font-mono-tabular font-bold text-slate-900 dark:text-slate-100">
+                                {v.voucherNumber}
+                              </div>
+                              {v.referenceNo && (
+                                <div className="text-[10.5px] text-slate-400 font-mono-tabular mt-0.5">
+                                  مرجع: {v.referenceNo}
+                                </div>
+                              )}
+                              {v.status === 'voided' && (
+                                <span className="inline-block mt-1 text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300 font-bold">
+                                  ملغى بقيد عكسي
+                                </span>
+                              )}
+                              {v.status === 'draft' && (
+                                <span className="inline-block mt-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 font-bold">
+                                  مسودة
+                                </span>
+                              )}
+                              {v.reversedVoucherId && (
+                                <span className="inline-block mt-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 font-semibold">
+                                  قيد عكسي
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 whitespace-nowrap align-top">
+                              <span
+                                className={`inline-block px-2 py-0.5 rounded-md font-bold text-[11px] ${
+                                  v.type === 'receipt'
+                                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                    : v.type === 'payment'
+                                    ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                                    : v.type === 'opening'
+                                    ? 'bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300'
+                                    : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                                }`}
                               >
-                                <RotateCcw className="w-3.5 h-3.5" />
-                                <span>عكس</span>
-                              </button>
-                            )}
-                            {canDelete && (
-                              confirmDeleteId === v.id ? (
+                                {v.type === 'receipt'
+                                  ? 'سند قبض'
+                                  : v.type === 'payment'
+                                  ? 'سند صرف'
+                                  : v.type === 'opening'
+                                  ? 'سند قيد افتتاحي'
+                                  : isCompound
+                                  ? 'قيد يومية مركّب'
+                                  : 'سند يومية'}
+                              </span>
+                              <div className="text-[10.5px] text-slate-500 mt-1">
+                                {(v.type === 'journal' || v.type === 'opening') && isCompound
+                                  ? `${v.lines?.length || 0} سطور`
+                                  : v.channel === 'cash'
+                                  ? 'نقدي (الصندوق)'
+                                  : 'بنكي / تحويل'}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap align-top">
+                              <div>{formatDateEn(v.createdAt)}</div>
+                              <div className="text-[10.5px] text-slate-400 mt-0.5">
+                                {formatDateTimeEn(v.createdAt).split(' ')[1] || ''}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 align-top max-w-[260px]">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100">{v.category}</div>
+                              {v.partyName && (
+                                <div className="text-[11px] font-medium text-teal-700 dark:text-teal-400 mt-0.5">
+                                  {v.partyName}
+                                </div>
+                              )}
+                              {v.salesRepName && (
+                                <div className="text-[11px] text-indigo-700 dark:text-indigo-400">
+                                  المندوب: {v.salesRepName}
+                                </div>
+                              )}
+                              {v.voidReason && (
+                                <div className="text-[11px] text-rose-600 mt-0.5">
+                                  سبب الإلغاء: {v.voidReason}
+                                </div>
+                              )}
+                              {v.notes && (
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">
+                                  {v.notes}
+                                </div>
+                              )}
+                              {v.attachmentDataUrl && (
+                                <a
+                                  href={v.attachmentDataUrl}
+                                  download={v.attachmentName || `voucher-${v.voucherNumber}`}
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex items-center gap-1 text-[11px] text-teal-700 dark:text-teal-400 hover:underline mt-1"
+                                >
+                                  <Paperclip className="w-3 h-3" />
+                                  <span>{v.attachmentName || 'مرفق'}</span>
+                                </a>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-[11px] text-slate-600 dark:text-slate-300 align-top">
+                              {isCompound ? (
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    deleteAccountingVoucher(v.id);
-                                    setConfirmDeleteId(null);
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setExpandedVoucherId(isExpanded ? null : v.id);
                                   }}
-                                  className="text-rose-600 font-bold hover:underline"
+                                  className="inline-flex items-center gap-1 font-semibold text-indigo-700 dark:text-indigo-400 hover:underline"
                                 >
-                                  تأكيد الحذف
+                                  <ChevronDown
+                                    className={`w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
+                                  />
+                                  <span>{isExpanded ? 'إخفاء السطور' : `عرض ${v.lines!.length} سطور`}</span>
                                 </button>
                               ) : (
+                                <div className="space-y-0.5">
+                                  <div>
+                                    <span className="text-slate-400">من:</span> {v.fromAccount}
+                                  </div>
+                                  <div>
+                                    <span className="text-slate-400">إلى:</span> {v.toAccount}
+                                  </div>
+                                </div>
+                              )}
+                            </td>
+                            <td
+                              className={`py-3 px-3 tabular-nums font-bold text-sm whitespace-nowrap align-top ${
+                                v.status === 'voided'
+                                  ? 'line-through text-slate-400'
+                                  : v.type === 'receipt'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : v.type === 'payment'
+                                  ? 'text-rose-700 dark:text-rose-400'
+                                  : 'text-slate-900 dark:text-slate-100'
+                              }`}
+                            >
+                              {formatMoney(v.amount)}
+                            </td>
+                            <td className="py-3 px-3 whitespace-nowrap align-top">
+                              <div className="font-medium text-slate-800 dark:text-slate-200">{v.userName}</div>
+                              <div className="text-[10.5px] text-slate-500 mt-0.5">{branchName}</div>
+                            </td>
+                            <td
+                              className="py-3 px-3.5 text-left no-print whitespace-nowrap align-top"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => setConfirmDeleteId(v.id)}
-                                  className="text-slate-400 hover:text-rose-600 p-1"
-                                  title="حذف السند"
+                                  onClick={() => setPreviewVoucher(v)}
+                                  className="px-2 py-1 rounded-md border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/30 text-teal-700 dark:text-teal-300 hover:bg-teal-100 inline-flex items-center gap-1 font-semibold text-[11px]"
+                                  title="معاينة وطباعة ومشاركة PDF"
                                 >
-                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>معاينة</span>
                                 </button>
-                              )
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))
+                                {(canJournal || canDelete) && v.status !== 'voided' && !v.reversedVoucherId && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setReversingVoucher(v);
+                                      setReverseReason('');
+                                    }}
+                                    className="px-2 py-1 rounded-md border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100 inline-flex items-center gap-1 font-semibold text-[11px]"
+                                    title="إلغاء بقيد عكسي مع حفظ سجل التدقيق"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>عكس</span>
+                                  </button>
+                                )}
+                                {canDelete &&
+                                  (confirmDeleteId === v.id ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        deleteAccountingVoucher(v.id);
+                                        setConfirmDeleteId(null);
+                                      }}
+                                      className="px-2 py-1 rounded-md bg-rose-600 text-white font-bold text-[11px] hover:bg-rose-700"
+                                    >
+                                      تأكيد
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteId(v.id)}
+                                      className="p-1.5 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                                      title="حذف السند"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  ))}
+                              </div>
+                            </td>
+                          </tr>
+                          {isCompound && isExpanded && v.lines && (
+                            <tr className="bg-slate-50/80 dark:bg-slate-950/50">
+                              <td colSpan={8} className="px-6 py-3">
+                                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                                  <table className="w-full text-[11px] text-right">
+                                    <thead className="bg-slate-100/70 dark:bg-slate-800/60 text-slate-500">
+                                      <tr>
+                                        <th className="py-1.5 px-3 font-semibold w-28">مدين</th>
+                                        <th className="py-1.5 px-3 font-semibold w-28">دائن</th>
+                                        <th className="py-1.5 px-3 font-semibold">الحساب</th>
+                                        <th className="py-1.5 px-3 font-semibold">البيان</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                      {v.lines.map((l, idx) => (
+                                        <tr key={`${v.id}_l_${idx}`}>
+                                          <td className="py-1.5 px-3 tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
+                                            {l.debit > 0 ? formatMoney(l.debit) : '—'}
+                                          </td>
+                                          <td className="py-1.5 px-3 tabular-nums font-semibold text-rose-700 dark:text-rose-400">
+                                            {l.credit > 0 ? formatMoney(l.credit) : '—'}
+                                          </td>
+                                          <td className="py-1.5 px-3 font-medium">
+                                            {l.accountCode ? `${l.accountCode} · ` : ''}
+                                            {l.accountName}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-slate-500">{l.memo || '—'}</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
             </div>
+          </div>
+
+          {/* Mobile Card List View */}
+          <div className="md:hidden space-y-2.5">
+            {filteredVouchers.length === 0 ? (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-400">
+                لا توجد سندات محاسبية مطابقة للفلاتر الحالية.
+              </div>
+            ) : (
+              filteredVouchers.map((v) => {
+                const isCompound = Boolean(v.lines && v.lines.length >= 2);
+                return (
+                  <div
+                    key={v.id}
+                    onClick={() => setPreviewVoucher(v)}
+                    className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-2 text-xs ${
+                      v.status === 'voided' ? 'opacity-65' : ''
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="font-mono-tabular font-bold text-slate-900 dark:text-slate-100">
+                          {v.voucherNumber}
+                        </div>
+                        <div className="text-[11px] text-slate-500 tabular-nums">
+                          {formatDateTimeEn(v.createdAt)} · {v.userName}
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-md font-bold text-[10.5px] shrink-0 ${
+                          v.type === 'receipt'
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                            : v.type === 'payment'
+                            ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                            : v.type === 'opening'
+                            ? 'bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300'
+                            : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                        }`}
+                      >
+                        {v.type === 'receipt'
+                          ? 'سند قبض'
+                          : v.type === 'payment'
+                          ? 'سند صرف'
+                          : v.type === 'opening'
+                          ? 'سند قيد افتتاحي'
+                          : isCompound
+                          ? 'قيد يومية مركّب'
+                          : 'سند يومية'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                      <div className="min-w-0">
+                        <div className="font-semibold truncate">{v.category}</div>
+                        {v.partyName && (
+                          <div className="text-[11px] text-teal-700 dark:text-teal-400 truncate">
+                            {v.partyName}
+                          </div>
+                        )}
+                      </div>
+                      <div
+                        className={`font-black tabular-nums text-sm shrink-0 ${
+                          v.status === 'voided'
+                            ? 'line-through text-slate-400'
+                            : v.type === 'receipt'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : v.type === 'payment'
+                            ? 'text-rose-700 dark:text-rose-400'
+                            : 'text-slate-900 dark:text-slate-100'
+                        }`}
+                      >
+                        {formatMoney(v.amount)}
+                      </div>
+                    </div>
+                    <div
+                      className="flex items-center justify-end gap-2 pt-1 no-print"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setPreviewVoucher(v)}
+                        className="px-2.5 py-1 rounded-md border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/30 text-teal-700 dark:text-teal-300 font-semibold text-[11px] inline-flex items-center gap-1"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>معاينة</span>
+                      </button>
+                      {(canJournal || canDelete) && v.status !== 'voided' && !v.reversedVoucherId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReversingVoucher(v);
+                            setReverseReason('');
+                          }}
+                          className="px-2.5 py-1 rounded-md border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 font-semibold text-[11px] inline-flex items-center gap-1"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>عكس</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       )}
@@ -4541,7 +5285,11 @@ export const AccountingView: React.FC = () => {
           }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3"
         >
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl">
+          <div
+            className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full overflow-hidden shadow-2xl ${
+              previewVoucher.lines && previewVoucher.lines.length >= 2 ? 'max-w-2xl' : 'max-w-md'
+            }`}
+          >
             <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between no-print">
               <span className="font-bold text-sm">معاينة وطباعة السند المحاسبي</span>
               <button
@@ -4554,7 +5302,7 @@ export const AccountingView: React.FC = () => {
               </button>
             </div>
 
-            <div className="p-5 space-y-3 text-xs">
+            <div ref={voucherPrintRef} className="p-5 space-y-3 text-xs bg-white text-slate-900">
               <div className="bg-white text-slate-900 rounded-lg p-3">
                 <CompanyDocumentHeader
                   tenant={currentTenant}
@@ -4565,6 +5313,8 @@ export const AccountingView: React.FC = () => {
                       ? 'سند قبض مالي'
                       : previewVoucher.type === 'payment'
                       ? 'سند صرف مالي'
+                      : previewVoucher.type === 'opening'
+                      ? 'سند قيد افتتاحي'
                       : 'سند قيد يومية'
                   }
                 />
@@ -4627,25 +5377,29 @@ export const AccountingView: React.FC = () => {
               </div>
 
               {previewVoucher.lines && previewVoucher.lines.length >= 2 && (
-                <div className="rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden">
-                  <table className="w-full text-[11px]">
-                    <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500">
+                <div className="rounded-lg border border-slate-200 overflow-hidden">
+                  <table className="w-full text-[11px] text-right">
+                    <thead className="bg-slate-50 text-slate-600">
                       <tr>
-                        <th className="py-1.5 px-2 text-right">الحساب</th>
-                        <th className="py-1.5 px-2 text-left tabular-nums">مدين</th>
-                        <th className="py-1.5 px-2 text-left tabular-nums">دائن</th>
+                        <th className="py-1.5 px-2 tabular-nums">مدين</th>
+                        <th className="py-1.5 px-2 tabular-nums">دائن</th>
+                        <th className="py-1.5 px-2">الحساب</th>
+                        <th className="py-1.5 px-2">البيان</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    <tbody className="divide-y divide-slate-100">
                       {previewVoucher.lines.map((l, idx) => (
                         <tr key={`${l.accountId}_${idx}`}>
-                          <td className="py-1.5 px-2">{l.accountCode ? `${l.accountCode} · ` : ''}{l.accountName}</td>
-                          <td className="py-1.5 px-2 text-left tabular-nums text-emerald-700 dark:text-emerald-400">
+                          <td className="py-1.5 px-2 tabular-nums font-semibold text-emerald-700">
                             {l.debit > 0 ? formatMoney(l.debit) : '—'}
                           </td>
-                          <td className="py-1.5 px-2 text-left tabular-nums text-rose-600">
+                          <td className="py-1.5 px-2 tabular-nums font-semibold text-rose-600">
                             {l.credit > 0 ? formatMoney(l.credit) : '—'}
                           </td>
+                          <td className="py-1.5 px-2 font-medium">
+                            {l.accountCode ? `${l.accountCode} · ` : ''}{l.accountName}
+                          </td>
+                          <td className="py-1.5 px-2 text-slate-500">{l.memo || '—'}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -4682,7 +5436,34 @@ export const AccountingView: React.FC = () => {
               </div>
             </div>
 
-            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2 no-print">
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap justify-end gap-2 no-print">
+              <PdfShareMenu
+                targetRef={voucherPrintRef}
+                filename={`voucher-${previewVoucher.voucherNumber}`}
+                title={`سند محاسبي ${previewVoucher.voucherNumber}`}
+                shareText={[
+                  `${currentTenant.name}`,
+                  `${
+                    previewVoucher.type === 'receipt'
+                      ? 'سند قبض مالي'
+                      : previewVoucher.type === 'payment'
+                      ? 'سند صرف مالي'
+                      : previewVoucher.type === 'opening'
+                      ? 'سند قيد افتتاحي'
+                      : 'سند قيد يومية'
+                  }: ${previewVoucher.voucherNumber}`,
+                  `التاريخ: ${formatDateEn(previewVoucher.createdAt)}`,
+                  previewVoucher.partyName ? `الطرف: ${previewVoucher.partyName}` : '',
+                  `البند: ${previewVoucher.category}`,
+                  `المبلغ: ${formatMoney(previewVoucher.amount)}`,
+                  previewVoucher.notes ? `البيان: ${previewVoucher.notes}` : '',
+                ]
+                  .filter(Boolean)
+                  .join('\n')}
+                format="a4"
+                compact
+                notify={notifyToast}
+              />
               <button
                 type="button"
                 onClick={() => printDocument()}

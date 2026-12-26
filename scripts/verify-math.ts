@@ -20,6 +20,11 @@ import {
   readStorageString,
 } from '../src/utils/storage';
 import {
+  findMatchingOfflineUsers,
+  resolveEffectiveUserAuthMode,
+  syncOfflineUserCredentialConfig,
+} from '../src/services/offlineAuth';
+import {
   classifyPaymentMethodType,
   computeAccountingSnapshot,
   mergeChartOfAccounts,
@@ -47,7 +52,7 @@ import {
   isInstallmentFullyPaid,
   rebuildRemainingSchedule,
 } from '../src/utils/installmentsEngine';
-import type { InstallmentPlan, PaymentMethod, Shift } from '../src/types/pos';
+import type { InstallmentPlan, PaymentMethod, Shift, User } from '../src/types/pos';
 import {
   computeTrendPercent,
   evaluateSafeArithmetic,
@@ -81,6 +86,15 @@ import {
   inspectBackupPayload,
   shouldRunAutoBackup,
 } from '../src/utils/backupHelpers';
+import {
+  DEFAULT_ROLE_TEMPLATES,
+  ROLE_PERMISSIONS,
+  hasPermission,
+} from '../src/services/permissions';
+import {
+  buildStyledExcelBuffer,
+  readExcelFileRows,
+} from '../src/utils/excelExport';
 import { INITIAL_SEED } from '../src/data/seedData';
 import type {
   AccountingVoucher,
@@ -2135,6 +2149,345 @@ test('partial installment payment reuses same voucher number and bulk sequential
   assert.equal(plan.remainingBalance, 100);
 });
 
-console.log(`\nALL ${passed} TESTS PASSED`);
+test('E2E audit: vat_input (120402) Balance Sheet inclusion + compound cost journal P&L & journalCount', () => {
+  const tId = INITIAL_SEED.tenants[0].id;
+  const branch = INITIAL_SEED.branches.filter((b) => b.tenantId === tId)[0];
+  const vouchers: AccountingVoucher[] = [
+    {
+      id: 'v_vat_in_1',
+      tenantId: tId,
+      branchId: branch.id,
+      voucherNumber: 'JRN-VAT-1',
+      type: 'journal',
+      channel: 'bank',
+      fromAccount: 'متعدد دائن',
+      toAccount: 'متعدد مدين',
+      category: 'تسوية ضريبة مدخلات وتكلفة مركبة',
+      partyType: 'other',
+      amount: 115,
+      notes: 'قيد مركب يختبر vat_input و cost',
+      createdAt: '2026-06-15T10:00:00Z',
+      userId: 'u1',
+      userName: 'admin',
+      status: 'posted',
+      lines: [
+        { accountId: 'coa_110402', accountCode: '120402', accountName: 'ضريبة المدخلات', debit: 15, credit: 0 },
+        { accountId: 'coa_410101', accountCode: '410101', accountName: 'تكلفة المبيعات', debit: 100, credit: 0 },
+        { accountId: 'coa_110201', accountCode: '120201', accountName: 'البنك', debit: 0, credit: 115 },
+      ],
+    },
+  ];
+  const snap = computeAccountingSnapshot({
+    branchFilter: 'all',
+    branches: [branch],
+    warehouses: [],
+    customers: [],
+    invoices: [],
+    purchases: [],
+    expenses: [],
+    warehouseInvoices: [],
+    accountingVouchers: vouchers,
+    paymentMethods: [],
+    suppliers: [],
+    products: [],
+    shifts: [],
+    shiftClosingMode: 'closed_only',
+    decimals: 3,
+  });
+
+  assert.equal(snap.journalCount, 1);
+  assert.equal(snap.journalTotal, 115);
+  assert.equal(snap.closingStatements.balanceSheet.assets.currentAssets.vatInput, 15);
+  assert.equal(snap.trialBalance.isBalanced, true);
+  assert.equal(snap.closingStatements.balanceSheet.isBalanced, true);
+  assert.ok(Math.abs(snap.closingStatements.balanceSheet.difference) < 0.001);
+  const compEntry = snap.ledger.find((l) => l.referenceNo === 'JRN-VAT-1');
+  assert.ok(compEntry);
+  assert.equal(compEntry.pnlImpact, -100);
+});
+
+test('E2E audit: businessAnalytics excludes unpaid online orders and respects branch scope', () => {
+  const prods = [
+    {
+      id: 'p_b1',
+      name: 'صنف فرع 1',
+      active: true,
+      branchIds: ['b1'],
+      variants: [{ id: 'v1', name: 'أساسي', sku: 'S1', price: 10, cost: 9, stockByBranch: { b1: 5 } }],
+    },
+    {
+      id: 'p_b2',
+      name: 'صنف فرع 2 فقط',
+      active: true,
+      branchIds: ['b2'],
+      variants: [{ id: 'v2', name: 'أساسي', sku: 'S2', price: 10, cost: 9, stockByBranch: { b2: 20 } }],
+    },
+  ] as unknown as Product[];
+
+  const invs = [
+    {
+      status: 'completed',
+      type: 'sale',
+      branchId: 'b1',
+      isOnlineOrder: true,
+      onlinePaymentStatus: 'pending',
+      createdAt: new Date(NOW - 86_400_000).toISOString(),
+      items: [{ productId: 'p_b1', variantId: 'v1', qty: 50, lineTotal: 500, cost: 450 }],
+    },
+  ] as unknown as Invoice[];
+
+  const abcB1 = computeAbcAnalysis({ products: prods, invoices: invs, branchId: 'b1' });
+  assert.equal(abcB1.summary.totalRevenue, 0);
+  assert.equal(abcB1.rows.some((r) => r.productId === 'p_b2'), false);
+
+  const fcB1 = computeStockoutForecast({ products: prods, invoices: invs, branchId: 'b1', nowMs: NOW });
+  assert.equal(fcB1.some((r) => r.productId === 'p_b2'), false);
+  assert.equal(fcB1.find((r) => r.productId === 'p_b1')?.soldInPeriod, 0);
+
+  const lowMarginsB1 = findLowMarginVariants(prods, 20, 'b1');
+  assert.equal(lowMarginsB1.length, 1);
+  assert.equal(lowMarginsB1[0].productId, 'p_b1');
+});
+
+test('E2E audit: multi-warehouse stock transfers, adjustment, waste, and GL balance reconciliation', () => {
+  const tId = INITIAL_SEED.tenants[0].id;
+  const b1 = INITIAL_SEED.branches.filter((b) => b.tenantId === tId)[0];
+  const whs: Warehouse[] = [
+    { id: 'wh_m1', tenantId: tId, branchId: b1.id, code: 'W1', name: 'المخزن الرئيسي', type: 'main', isDefault: true, active: true, createdAt: '' },
+    { id: 'wh_s1', tenantId: tId, branchId: b1.id, code: 'W2', name: 'مخزن فرعي', type: 'sub', isDefault: false, active: true, createdAt: '' },
+  ];
+  let variant: ProductVariant = {
+    id: 'v_wh', sku: 'WH-1', barcode: '111', name: 'قطعة', unitId: 'u1', cost: 10, price: 20,
+    stockByBranch: { [b1.id]: 0 }, stockByWarehouse: { wh_m1: 0, wh_s1: 0 }, lowStockThreshold: 1,
+  };
+  // Opening 10 -> Transfer 4 to wh_s1 -> Waste 1 -> Purchase 5 -> Sale 3 => Closing expected: 10 - 1 + 5 - 3 = 11 (wh_m1: 7, wh_s1: 4)
+  variant = applyWarehouseStockChange(variant, whs, b1.id, 'wh_m1', 10, { allowNegative: false }).variant;
+  variant = applyWarehouseStockChange(variant, whs, b1.id, 'wh_m1', -4, { allowNegative: false }).variant;
+  variant = applyWarehouseStockChange(variant, whs, b1.id, 'wh_s1', 4, { allowNegative: false }).variant;
+  variant = applyWarehouseStockChange(variant, whs, b1.id, 'wh_m1', -1, { allowNegative: false }).variant;
+  variant = applyWarehouseStockChange(variant, whs, b1.id, 'wh_m1', 5, { allowNegative: false }).variant;
+  variant = applyWarehouseStockChange(variant, whs, b1.id, 'wh_m1', -3, { allowNegative: false }).variant;
+
+  assert.equal(getVariantWarehouseStock(variant, 'wh_m1', b1.id, whs), 7);
+  assert.equal(getVariantWarehouseStock(variant, 'wh_s1', b1.id, whs), 4);
+  assert.equal(variant.stockByBranch[b1.id], 11);
+
+  const whInvoices: any[] = [
+    {
+      id: 'wi_open', tenantId: tId, branchId: b1.id, warehouseId: 'wh_m1', warehouseName: 'المخزن الرئيسي', referenceNo: 'OP-1',
+      type: 'opening_balance', totalCostImpact: 100, userId: 'u1', userName: 'admin', createdAt: '2026-06-01T08:00:00Z',
+      items: [{ productId: 'p_wh', variantId: 'v_wh', productName: 'صنف', variantName: 'قطعة', qty: 10, unitCost: 10, lineTotal: 100 }],
+    },
+    {
+      id: 'wi_xfer', tenantId: tId, branchId: b1.id, warehouseId: 'wh_m1', warehouseName: 'المخزن الرئيسي',
+      targetBranchId: b1.id, targetWarehouseId: 'wh_s1', targetWarehouseName: 'مخزن فرعي', referenceNo: 'TR-1',
+      type: 'transfer', totalCostImpact: 40, userId: 'u1', userName: 'admin', createdAt: '2026-06-01T12:00:00Z',
+      items: [{ productId: 'p_wh', variantId: 'v_wh', productName: 'صنف', variantName: 'قطعة', qty: 4, unitCost: 10, lineTotal: 40 }],
+    },
+    {
+      id: 'wi_waste', tenantId: tId, branchId: b1.id, warehouseId: 'wh_m1', warehouseName: 'المخزن الرئيسي', referenceNo: 'WS-1',
+      type: 'waste', totalCostImpact: -10, userId: 'u1', userName: 'admin', createdAt: '2026-06-02T08:00:00Z',
+      items: [{ productId: 'p_wh', variantId: 'v_wh', productName: 'صنف', variantName: 'قطعة', qty: 1, unitCost: 10, lineTotal: 10 }],
+    },
+  ];
+  const pur: PurchaseInvoice = {
+    id: 'pur_wh', tenantId: tId, branchId: b1.id, supplierId: 'sup1', supplierName: 'مورد',
+    referenceNo: 'PUR-WH', type: 'purchase', invoiceDate: '2026-06-03', totalAmount: 50, paidAmount: 50,
+    items: [{ productId: 'p_wh', variantId: 'v_wh', productName: 'صنف', variantName: 'قطعة', qty: 5, unitCost: 10, lineTotal: 50 }],
+    createdAt: '2026-06-03T08:00:00Z', userName: 'admin',
+  };
+  const snap = computeAccountingSnapshot({
+    branchFilter: 'all',
+    branches: [b1],
+    warehouses: whs,
+    customers: [],
+    invoices: [],
+    purchases: [pur],
+    expenses: [],
+    warehouseInvoices: whInvoices,
+    accountingVouchers: [],
+    paymentMethods: [],
+    suppliers: [],
+    products: [{ id: 'p_wh', tenantId: tId, categoryId: 'c1', name: 'صنف', branchIds: [b1.id], active: true, variants: [variant] } as unknown as Product],
+    shifts: [],
+    shiftClosingMode: 'closed_only',
+    decimals: 3,
+  });
+
+  assert.equal(snap.openingInventoryCost, 100);
+  assert.equal(snap.warehouseWasteLoss, 10);
+  assert.equal(snap.trialBalance.isBalanced, true);
+  assert.equal(snap.closingStatements.balanceSheet.isBalanced, true);
+});
+
+test('RBAC permissions: enforces role isolation across all 7 system roles', () => {
+  assert.equal(hasPermission('super_admin', 'tenant.super_admin'), true);
+  assert.equal(hasPermission('tenant_admin', 'tenant.super_admin'), false);
+  assert.equal(hasPermission('cashier', 'pos.sell'), true);
+  assert.equal(hasPermission('cashier', 'accounting.coa_manage'), false);
+  assert.equal(hasPermission('warehouse', 'warehouse.transfer'), true);
+  assert.equal(hasPermission('warehouse', 'pos.sell'), false);
+  assert.equal(hasPermission('sales_rep', 'sales_reps.view_own'), true);
+  assert.equal(hasPermission('sales_rep', 'installments.collect'), false);
+  assert.equal(hasPermission('driver', 'driver.portal'), true);
+  assert.equal(hasPermission('driver', 'store.manage'), false);
+  assert.ok(DEFAULT_ROLE_TEMPLATES.some((t) => t.id === 'tpl_accountant'));
+  assert.equal(ROLE_PERMISSIONS.cashier.includes('users.manage'), false);
+});
+
+async function runAsyncAuditTests() {
+  // ExcelJS styled export -> re-import round-trip (products & delivery zones)
+  const buf = await buildStyledExcelBuffer({
+    filename: 'products-roundtrip.xlsx',
+    sheets: [
+      {
+        name: 'الكتالوج',
+        title: 'نموذج الكتالوج',
+        headers: ['اسم المنتج', 'الباركود', 'التكلفة', 'سعر البيع', 'الكمية'],
+        rows: [
+          ['قهوة عربية', '6291001001', 2.5, 5.0, 24],
+          ['شاي أخضر', '006291001002', 1.25, 3.0, 10],
+        ],
+      },
+    ],
+  });
+  const parsedRows = await readExcelFileRows(buf, 'products-roundtrip.xlsx');
+  assert.equal(parsedRows.length, 2);
+  assert.equal(parsedRows[0]['اسم المنتج'], 'قهوة عربية');
+  assert.equal(parsedRows[0]['سعر البيع'], 5);
+  assert.equal(String(parsedRows[1]['الباركود']), '006291001002');
+  passed += 1;
+  console.log('PASS: excelExport: ExcelJS buildStyledExcelBuffer -> readExcelFileRows round-trip preserves Arabic text, numbers, and leading-zero barcodes');
+
+  const csvSample = '\uFEFFاسم المنتج,الباركود,سعر البيع\nماء معدني,12345,0.250\n';
+  const csvRows = await readExcelFileRows(new TextEncoder().encode(csvSample).buffer, 'catalog.csv');
+  assert.equal(csvRows.length, 1);
+  assert.equal(csvRows[0]['اسم المنتج'], 'ماء معدني');
+  passed += 1;
+  console.log('PASS: excelExport: UTF-8 BOM CSV import parser works cleanly');
+
+  // Offline auth modes: PIN, arbitrary Password (1-char, Arabic, symbols, spaces, long), and Both
+  const prevStorage = (globalThis as Record<string, unknown>).localStorage;
+  const memMap = new Map<string, string>();
+  (globalThis as Record<string, unknown>).localStorage = {
+    getItem: (k: string) => (memMap.has(k) ? memMap.get(k)! : null),
+    setItem: (k: string, v: string) => { memMap.set(k, String(v)); },
+    removeItem: (k: string) => { memMap.delete(k); },
+    clear: () => { memMap.clear(); },
+  };
+  try {
+    const pwdArabicComplex = 'مفتاح_المتجر!@# 2026 🚀 日本語';
+    const pwdSingleChar = 'x';
+    const pwdLong = 'A!#9'.repeat(16);
+
+    const uPin: User = {
+      id: 'u_off_pin',
+      tenantId: 't1',
+      branchId: 'b1',
+      name: 'Pin User',
+      email: 'p@t.com',
+      role: 'cashier',
+      authMode: 'pin',
+      pinCode: '4321',
+      hasPin: true,
+      active: true,
+    };
+    const uPass: User = {
+      id: 'u_off_pass',
+      tenantId: 't1',
+      branchId: 'b1',
+      name: 'Pass User',
+      email: 'w@t.com',
+      role: 'branch_manager',
+      authMode: 'password',
+      pinCode: '',
+      password: pwdArabicComplex,
+      hasPassword: true,
+      active: true,
+    };
+    const uBoth: User = {
+      id: 'u_off_both',
+      tenantId: 't1',
+      branchId: 'b1',
+      name: 'Both User',
+      email: 'b@t.com',
+      role: 'super_admin',
+      authMode: 'both',
+      pinCode: '7788',
+      hasPin: true,
+      password: pwdSingleChar,
+      hasPassword: true,
+      active: true,
+    };
+    const uLong: User = {
+      id: 'u_off_long',
+      tenantId: 't1',
+      branchId: 'b1',
+      name: 'Long Pass User',
+      email: 'l@t.com',
+      role: 'cashier',
+      authMode: 'password',
+      pinCode: '',
+      password: pwdLong,
+      hasPassword: true,
+      active: true,
+    };
+
+    await syncOfflineUserCredentialConfig(uPin);
+    await syncOfflineUserCredentialConfig(uPass);
+    await syncOfflineUserCredentialConfig(uBoth);
+    await syncOfflineUserCredentialConfig(uLong);
+
+    // Simulate sanitized runtime users (no plaintext pinCode/password stored in React/IndexedDB)
+    const sanitizedRoster: User[] = [uPin, uPass, uBoth, uLong].map((u) => ({
+      ...u,
+      pinCode: '',
+      password: undefined,
+    }));
+
+    assert.equal(resolveEffectiveUserAuthMode(uPass), 'password');
+    assert.equal(resolveEffectiveUserAuthMode(uBoth), 'both');
+
+    assert.deepEqual((await findMatchingOfflineUsers(sanitizedRoster, '4321')).map((u) => u.id), ['u_off_pin']);
+    assert.deepEqual((await findMatchingOfflineUsers(sanitizedRoster, pwdArabicComplex)).map((u) => u.id), ['u_off_pass']);
+    assert.deepEqual((await findMatchingOfflineUsers(sanitizedRoster, '7788')).map((u) => u.id), ['u_off_both']);
+    assert.deepEqual((await findMatchingOfflineUsers(sanitizedRoster, pwdSingleChar)).map((u) => u.id), ['u_off_both']);
+    assert.deepEqual((await findMatchingOfflineUsers(sanitizedRoster, pwdLong)).map((u) => u.id), ['u_off_long']);
+
+    // Mode switch from 'both' -> 'password' must immediately revoke offline PIN '7788'
+    await syncOfflineUserCredentialConfig({
+      ...uBoth,
+      authMode: 'password',
+      pinCode: '',
+      hasPin: false,
+      password: pwdArabicComplex + '_v2',
+      hasPassword: true,
+    });
+    const switchedRoster = sanitizedRoster.map((u) =>
+      u.id === 'u_off_both' ? { ...u, authMode: 'password' as const, hasPin: false, hasPassword: true } : u
+    );
+    assert.equal((await findMatchingOfflineUsers(switchedRoster, '7788')).length, 0);
+    assert.deepEqual((await findMatchingOfflineUsers(switchedRoster, pwdArabicComplex + '_v2')).map((u) => u.id), ['u_off_both']);
+
+    passed += 1;
+    console.log('PASS: offlineAuth: supports PIN, arbitrary-length/Unicode/symbol password, both mode, and revokes old verifier on mode change');
+  } finally {
+    if (prevStorage === undefined) {
+      delete (globalThis as Record<string, unknown>).localStorage;
+    } else {
+      (globalThis as Record<string, unknown>).localStorage = prevStorage;
+    }
+  }
+}
+
+runAsyncAuditTests()
+  .then(() => {
+    console.log(`\nALL ${passed} TESTS PASSED`);
+  })
+  .catch((err) => {
+    console.error('TEST FAILURE:', err);
+    process.exit(1);
+  });
+
 
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Download,
   ExternalLink,
@@ -28,6 +28,7 @@ import {
 import { BarcodeSvg } from './BarcodeSvg';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { InvoicePrintDocument } from './InvoicePrintDocument';
+import { PdfShareMenu } from './ui/PdfShareMenu';
 
 export type PreviewableStatementDoc =
   | { kind: 'invoice'; doc: Invoice }
@@ -55,6 +56,7 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
   } = usePos();
 
   const [printFormatOverride, setPrintFormatOverride] = useState<InvoicePrintFormat | undefined>(undefined);
+  const docPrintRef = useRef<HTMLDivElement>(null);
 
   if (!target) return null;
 
@@ -213,6 +215,26 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
               <ExternalLink className="w-3.5 h-3.5" />
               <span>واتساب</span>
             </a>
+            <PdfShareMenu
+              targetRef={docPrintRef}
+              filename={
+                target.kind === 'invoice'
+                  ? `invoice-${target.doc.invoiceNumber}`
+                  : target.kind === 'purchase'
+                  ? `purchase-${target.doc.referenceNo}`
+                  : `voucher-${target.doc.voucherNumber}`
+              }
+              title={modalTitle}
+              shareText={shareText}
+              phone={sharePhone}
+              format={
+                target.kind === 'invoice' && printFormatOverride === 'thermal'
+                  ? 'thermal'
+                  : 'a4'
+              }
+              compact
+              notify={notifyToast}
+            />
             <button
               type="button"
               onClick={handlePrint}
@@ -234,6 +256,7 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
 
         {/* Printable Document Body */}
         <div className="p-4 sm:p-6 overflow-y-auto bg-slate-100/70 dark:bg-slate-950/60 print:bg-white print:p-0">
+          <div ref={docPrintRef}>
           {target.kind === 'invoice' && (
             <InvoicePrintDocument
               invoice={target.doc}
@@ -463,6 +486,7 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
               </div>
             );
           })()}
+          </div>
         </div>
       </div>
     </div>

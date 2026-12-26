@@ -15,6 +15,7 @@ import {
   findLowMarginVariants,
 } from '../utils/businessAnalytics';
 import { printDocument } from '../utils/print';
+import { formatDateEn } from '../utils/formatters';
 
 type AnalyticsTab = 'abc' | 'forecast' | 'margins';
 
@@ -31,6 +32,7 @@ export const SmartAnalyticsView: React.FC = () => {
     notifyToast,
     activeSubTab,
     can,
+    canAccessRecord,
   } = usePos();
 
   const canViewAnalytics = can('analytics.view') || can('reports.view');
@@ -56,32 +58,37 @@ export const SmartAnalyticsView: React.FC = () => {
   const effectiveBranch = isSuperAdmin ? branchFilter : currentBranch.id;
   const minMarginPercent = Number(currentTenant.settings.minMarginPercent ?? 15);
 
+  const scopedInvoices = useMemo(
+    () => invoices.filter((inv) => canAccessRecord({ userId: inv.userId, branchId: inv.branchId })),
+    [canAccessRecord, invoices]
+  );
+
   const abc = useMemo(
     () =>
       computeAbcAnalysis({
         products,
-        invoices,
+        invoices: scopedInvoices,
         branchId: effectiveBranch,
         decimals: currentTenant.settings.decimals,
       }),
-    [currentTenant.settings.decimals, effectiveBranch, invoices, products]
+    [currentTenant.settings.decimals, effectiveBranch, products, scopedInvoices]
   );
 
   const forecast = useMemo(
     () =>
       computeStockoutForecast({
         products,
-        invoices,
+        invoices: scopedInvoices,
         branchId: effectiveBranch,
         lookbackDays,
         targetCoverDays,
       }),
-    [effectiveBranch, invoices, lookbackDays, products, targetCoverDays]
+    [effectiveBranch, lookbackDays, products, scopedInvoices, targetCoverDays]
   );
 
   const marginAlerts = useMemo(
-    () => findLowMarginVariants(products, minMarginPercent),
-    [minMarginPercent, products]
+    () => findLowMarginVariants(products, minMarginPercent, effectiveBranch),
+    [effectiveBranch, minMarginPercent, products]
   );
 
   const abcBadge: Record<string, string> = {
@@ -275,8 +282,19 @@ export const SmartAnalyticsView: React.FC = () => {
               onClick={() =>
                 exportCsv(
                   'stockout-forecast.csv',
-                  ['المنتج', 'المتغير', 'المخزون الحالي', 'المباع بالفترة', 'معدل يومي', 'أيام التغطية', 'كمية الطلب المقترحة', 'الحالة'],
-                  forecast.map((r) => [r.productName, r.variantName, r.currentStock, r.soldInPeriod, r.dailyVelocity, r.daysOfCover ?? '—', r.suggestedReorderQty, riskMeta[r.risk].label])
+                  ['المنتج', 'المتغير', 'المخزون الحالي', 'المباع بالفترة', 'معدل يومي', 'أيام التغطية', 'كمية الطلب المقترحة', 'الحالة', 'تاريخ آخر فاتورة بيع', 'رقم آخر فاتورة'],
+                  forecast.map((r) => [
+                    r.productName,
+                    r.variantName,
+                    r.currentStock,
+                    r.soldInPeriod,
+                    r.dailyVelocity,
+                    r.daysOfCover ?? '—',
+                    r.suggestedReorderQty,
+                    riskMeta[r.risk].label,
+                    r.lastSaleDate ? formatDateEn(r.lastSaleDate) : 'لم يُبع مطلقاً',
+                    r.lastSaleInvoiceNumber || '—',
+                  ])
                 )
               }
               className="no-print inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold"
@@ -291,6 +309,7 @@ export const SmartAnalyticsView: React.FC = () => {
                 <tr>
                   <th className="py-2.5 px-3 text-right">المنتج</th>
                   <th className="py-2.5 px-3 text-center">الحالة</th>
+                  <th className="py-2.5 px-3 text-center">آخر فاتورة بيع</th>
                   <th className="py-2.5 px-3 text-left tabular-nums">المخزون</th>
                   <th className="py-2.5 px-3 text-left tabular-nums">المباع ({lookbackDays}ي)</th>
                   <th className="py-2.5 px-3 text-left tabular-nums">معدل يومي</th>
@@ -309,6 +328,22 @@ export const SmartAnalyticsView: React.FC = () => {
                       <span className={`px-2 py-0.5 rounded font-bold ${riskMeta[r.risk].cls}`}>
                         {riskMeta[r.risk].label}
                       </span>
+                    </td>
+                    <td className="py-2 px-3 text-center tabular-nums whitespace-nowrap">
+                      {r.lastSaleDate ? (
+                        <div className={r.risk === 'slow' ? 'font-bold text-amber-800 dark:text-amber-300' : 'text-slate-600 dark:text-slate-300'}>
+                          <div>{formatDateEn(r.lastSaleDate)}</div>
+                          {r.lastSaleInvoiceNumber && (
+                            <div className="text-[10px] font-mono-tabular text-slate-400">
+                              {r.lastSaleInvoiceNumber}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                          لم يُبع مطلقاً
+                        </span>
+                      )}
                     </td>
                     <td className="py-2 px-3 text-left tabular-nums font-bold">{r.currentStock}</td>
                     <td className="py-2 px-3 text-left tabular-nums">{r.soldInPeriod}</td>

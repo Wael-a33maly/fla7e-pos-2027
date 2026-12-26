@@ -4,16 +4,21 @@ import {
   ClipboardList,
   PackageCheck,
   Plus,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
 import { PurchaseOrder, PurchaseOrderItem, PurchaseOrderStatus } from '../../types/pos';
 import { getNextSequentialDocNumber } from '../../utils/businessAnalytics';
-import {
-  buildScopedStorageKey,
-  readStorageJson,
-  writeStorageJson,
-} from '../../utils/storage';
+import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../../utils/warehouseHelpers';
+import { CameraBarcodeModal } from '../CameraBarcodeModal';
+import { ProductScanInput, ProductScanOption } from '../ui/ProductScanInput';
+import { SearchableOption, SearchablePicker } from '../ui/SearchablePicker';
+
+const getTodayIso = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 const PO_STATUS_META: Record<PurchaseOrderStatus, { label: string; cls: string }> = {
   ordered: { label: 'مُرسل للمورد', cls: 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300' },
@@ -30,44 +35,166 @@ export const PurchaseOrdersPanel: React.FC = () => {
     warehouses,
     suppliers,
     products,
+    purchaseOrders: orders,
+    savePurchaseOrders: saveOrders,
     addPurchase,
     formatMoney,
     notifyToast,
   } = usePos();
 
-  const storageKey = useMemo(
-    () => buildScopedStorageKey('purchase_orders_v1', currentTenant.id),
-    [currentTenant.id]
-  );
-  const [orders, setOrders] = useState<PurchaseOrder[]>(() =>
-    readStorageJson<PurchaseOrder[]>(storageKey, [])
-  );
   const [creating, setCreating] = useState(false);
   const [receivingPoId, setReceivingPoId] = useState<string | null>(null);
   const [receiveDraft, setReceiveDraft] = useState<Record<string, number>>({});
+  const [cameraOpen, setCameraOpen] = useState(false);
 
+  const branchWhs = warehouses.filter((w) => w.branchId === currentBranch.id && w.active);
+  const defaultWh = resolveDefaultWarehouseForBranch(warehouses, currentBranch.id) || branchWhs[0];
+
+  const [poNumberInput, setPoNumberInput] = useState('');
+  const [orderDate, setOrderDate] = useState(() => getTodayIso());
+  const [warehouseId, setWarehouseId] = useState(defaultWh?.id || '');
   const [supplierId, setSupplierId] = useState(suppliers[0]?.id || '');
   const [expectedDate, setExpectedDate] = useState('');
   const [notes, setNotes] = useState('');
   const [rows, setRows] = useState<Array<{ key: string; productId: string; variantId: string; qty: number; unitCost: number }>>([]);
 
   const decimals = currentTenant.settings.decimals ?? 3;
-  const branchWhs = warehouses.filter((w) => w.branchId === currentBranch.id && w.active);
-  const defaultWh = branchWhs.find((w) => w.isDefault) || branchWhs[0];
+  const effectiveWhId = branchWhs.some((w) => w.id === warehouseId) ? warehouseId : defaultWh?.id || '';
 
-  const saveOrders = (next: PurchaseOrder[]) => {
-    setOrders(next);
-    writeStorageJson(storageKey, next);
+  const supplierOptions = useMemo<SearchableOption[]>(
+    () =>
+      suppliers.map((s) => ({
+        value: s.id,
+        label: s.name,
+        sublabel: [s.phone ? `هاتف: ${s.phone}` : '', s.taxNumber ? `ضريبي: ${s.taxNumber}` : '']
+          .filter(Boolean)
+          .join(' · ') || undefined,
+        keywords: `${s.name} ${s.phone || ''} ${s.taxNumber || ''}`,
+      })),
+    [suppliers]
+  );
+
+  const branchCatalog = useMemo(() => {
+    const out: Array<{
+      productId: string;
+      variantId: string;
+      productName: string;
+      variantName: string;
+      barcode: string;
+      sku: string;
+      pluCode: string;
+      unitCost: number;
+      stock: number;
+    }> = [];
+    for (const p of products) {
+      if (!p.active) continue;
+      if (p.branchIds?.length && !p.branchIds.includes(currentBranch.id)) continue;
+      for (const v of p.variants) {
+        out.push({
+          productId: p.id,
+          variantId: v.id,
+          productName: p.name,
+          variantName: v.name,
+          barcode: v.barcode || '',
+          sku: v.sku || '',
+          pluCode: v.pluCode || '',
+          unitCost: Number(v.cost || 0),
+          stock: getVariantWarehouseStock(v, effectiveWhId, currentBranch.id, warehouses),
+        });
+      }
+    }
+    return out;
+  }, [currentBranch.id, effectiveWhId, products, warehouses]);
+
+  const scanOptions = useMemo<ProductScanOption[]>(
+    () =>
+      branchCatalog.map((it) => ({
+        productId: it.productId,
+        variantId: it.variantId,
+        productName: it.productName,
+        variantName: it.variantName,
+        barcode: it.barcode,
+        sku: it.sku,
+        pluCode: it.pluCode,
+        priceLabel: formatMoney(it.unitCost),
+        stockLabel: `رصيد: ${it.stock}`,
+      })),
+    [branchCatalog, formatMoney]
+  );
+
+  const addOrIncrementVariant = (productId: string, variantId: string, unitCost: number) => {
+    setRows((prev) => {
+      const idx = prev.findIndex((r) => r.productId === productId && r.variantId === variantId);
+      if (idx >= 0) {
+        return prev.map((r, i) => (i === idx ? { ...r, qty: r.qty + 1 } : r));
+      }
+      return [
+        ...prev,
+        {
+          key: `po_${Date.now()}_${prev.length}`,
+          productId,
+          variantId,
+          qty: 1,
+          unitCost,
+        },
+      ];
+    });
   };
 
-  const addRow = () => {
-    const firstP = products.find((p) => p.active && p.variants.length > 0);
-    if (!firstP) return;
-    const v = firstP.variants[0];
-    setRows((prev) => [
-      ...prev,
-      { key: `po_${Date.now()}_${prev.length}`, productId: firstP.id, variantId: v.id, qty: 10, unitCost: Number(v.cost || 0) },
-    ]);
+  const handleCameraScan = (code: string): boolean => {
+    const clean = code.trim().toLowerCase();
+    const matched = branchCatalog.find(
+      (it) =>
+        it.barcode.toLowerCase() === clean ||
+        it.sku.toLowerCase() === clean ||
+        it.pluCode.toLowerCase() === clean
+    );
+    if (!matched) {
+      notifyToast('warning', `لم يتم العثور على صنف بالباركود "${code}".`);
+      return false;
+    }
+    addOrIncrementVariant(matched.productId, matched.variantId, matched.unitCost);
+    notifyToast('success', `تمت إضافة: ${matched.productName}`);
+    return true;
+  };
+
+  const poDraftTotal = useMemo(
+    () => Number(rows.reduce((s, r) => s + r.qty * r.unitCost, 0).toFixed(decimals)),
+    [decimals, rows]
+  );
+
+  const handleGenerateLowStockDraft = () => {
+    const lowRows: Array<{ key: string; productId: string; variantId: string; qty: number; unitCost: number }> = [];
+    for (const p of products) {
+      if (!p.active) continue;
+      if (p.branchIds && p.branchIds.length > 0 && !p.branchIds.includes(currentBranch.id)) continue;
+      for (const v of p.variants) {
+        const stock = getVariantWarehouseStock(v, effectiveWhId, currentBranch.id, warehouses);
+        const threshold = Math.max(1, Number(v.lowStockThreshold || currentTenant.settings.lowStockDefaultThreshold || 5));
+        if (stock <= threshold) {
+          const targetStock = Math.max(threshold * 2, threshold + 5);
+          const suggestedQty = Math.max(1, Math.ceil(targetStock - Math.max(0, stock)));
+          lowRows.push({
+            key: `po_low_${p.id}_${v.id}_${Date.now()}`,
+            productId: p.id,
+            variantId: v.id,
+            qty: suggestedQty,
+            unitCost: Number(v.cost || 0),
+          });
+        }
+      }
+    }
+    if (lowRows.length === 0) {
+      notifyToast('info', 'جميع أصناف الفرع فوق حد التنبيه حالياً — لا توجد نواقص لطلبها.');
+      return;
+    }
+    setRows(lowRows.slice(0, 40));
+    setNotes(`طلب تعويض نواقص المخزون تلقائياً — ${currentBranch.name}`);
+    if (!poNumberInput) {
+      setPoNumberInput(getNextSequentialDocNumber('PO', orders.map((o) => o.poNumber)));
+    }
+    setCreating(true);
+    notifyToast('success', `تم توليد مسودة طلب شراء تضم ${Math.min(40, lowRows.length)} صنفاً من النواقص.`);
   };
 
   const handleCreatePo = (e: React.FormEvent) => {
@@ -97,15 +224,17 @@ export const PurchaseOrdersPanel: React.FC = () => {
     const totalAmount = Number(
       items.reduce((s, i) => s + i.orderedQty * i.unitCost, 0).toFixed(decimals)
     );
-    const poNumber = getNextSequentialDocNumber('PO', orders.map((o) => o.poNumber));
+    const resolvedWh = warehouses.find((w) => w.id === effectiveWhId) || defaultWh;
+    const poNumber = poNumberInput.trim() || getNextSequentialDocNumber('PO', orders.map((o) => o.poNumber));
     const nowIso = new Date().toISOString();
     const po: PurchaseOrder = {
       id: `po_${Date.now().toString(36)}`,
       tenantId: currentTenant.id,
       branchId: currentBranch.id,
-      warehouseId: defaultWh?.id,
-      warehouseName: defaultWh?.name,
+      warehouseId: resolvedWh?.id,
+      warehouseName: resolvedWh?.name,
       poNumber,
+      orderDate: orderDate || getTodayIso(),
       supplierId: sup.id,
       supplierName: sup.name,
       expectedDate: expectedDate || undefined,
@@ -120,6 +249,7 @@ export const PurchaseOrdersPanel: React.FC = () => {
     saveOrders([po, ...orders]);
     setCreating(false);
     setRows([]);
+    setPoNumberInput('');
     setNotes('');
     notifyToast('success', `تم إنشاء أمر الشراء ${poNumber}.`);
   };
@@ -215,138 +345,243 @@ export const PurchaseOrdersPanel: React.FC = () => {
             أصدر أمر شراء للمورد، ثم استلم الكميات جزئياً أو بالكامل مع توليد فاتورة المشتريات وتحديث المخزون تلقائياً.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            setCreating((v) => !v);
-            if (!creating && rows.length === 0) addRow();
-          }}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-bold"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>{creating ? 'إغلاق' : 'أمر شراء جديد'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleGenerateLowStockDraft}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 hover:bg-amber-100 font-bold"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>توليد مسودة للنواقص</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !creating;
+              setCreating(next);
+              if (next && !poNumberInput) {
+                setPoNumberInput(getNextSequentialDocNumber('PO', orders.map((o) => o.poNumber)));
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-bold"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>{creating ? 'إغلاق' : 'أمر شراء جديد'}</span>
+          </button>
+        </div>
       </div>
 
       {creating && (
         <form
           onSubmit={handleCreatePo}
-          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3"
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-4"
         >
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div>
-              <label className="block mb-1 text-slate-500">المورد *</label>
-              <select
-                value={supplierId}
-                onChange={(e) => setSupplierId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2"
-              >
-                {suppliers.map((s) => (
-                  <option key={s.id} value={s.id}>{s.name}</option>
-                ))}
-              </select>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
+            <div className="lg:col-span-2">
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">رقم الأمر *</label>
+              <input
+                type="text"
+                value={poNumberInput}
+                onChange={(e) => setPoNumberInput(e.target.value)}
+                placeholder="تلقائي"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular font-semibold"
+              />
             </div>
-            <div>
-              <label className="block mb-1 text-slate-500">تاريخ الوصول المتوقع</label>
+            <div className="lg:col-span-2">
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">تاريخ الأمر *</label>
+              <input
+                type="date"
+                value={orderDate}
+                onChange={(e) => setOrderDate(e.target.value)}
+                required
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+              />
+            </div>
+            <div className="lg:col-span-2">
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">الوصول المتوقع</label>
               <input
                 type="date"
                 value={expectedDate}
                 onChange={(e) => setExpectedDate(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
               />
             </div>
-            <div>
-              <label className="block mb-1 text-slate-500">ملاحظات</label>
+            <div className="lg:col-span-3">
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">المخزن المستهدف للاستلام *</label>
+              <select
+                value={effectiveWhId}
+                onChange={(e) => setWarehouseId(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+              >
+                {branchWhs.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {currentBranch.name} — {w.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="lg:col-span-3">
+              <SearchablePicker
+                label="المورد *"
+                options={supplierOptions}
+                value={supplierId}
+                onChange={setSupplierId}
+                placeholder="اختر المورد..."
+                searchPlaceholder="الاسم / الهاتف / الضريبي..."
+                clearable={false}
+              />
+            </div>
+            <div className="lg:col-span-12">
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">ملاحظات أمر الشراء</label>
               <input
                 type="text"
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                placeholder="شروط الشحن أو التوريد (اختياري)..."
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               />
             </div>
           </div>
 
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-bold">الأصناف المطلوبة</span>
-              <button
-                type="button"
-                onClick={addRow}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>إضافة صنف</span>
-              </button>
-            </div>
-            {rows.map((r) => {
-              const p = products.find((x) => x.id === r.productId);
-              return (
-                <div key={r.key} className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
-                  <select
-                    value={r.productId}
-                    onChange={(e) => {
-                      const nextP = products.find((x) => x.id === e.target.value);
-                      const nextV = nextP?.variants[0];
-                      setRows((prev) =>
-                        prev.map((x) =>
-                          x.key === r.key
-                            ? { ...x, productId: e.target.value, variantId: nextV?.id || '', unitCost: Number(nextV?.cost || 0) }
-                            : x
-                        )
-                      );
-                    }}
-                    className="md:col-span-5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2"
-                  >
-                    {products.filter((x) => x.active).map((x) => (
-                      <option key={x.id} value={x.id}>{x.name}</option>
-                    ))}
-                  </select>
-                  <select
-                    value={r.variantId}
-                    onChange={(e) => {
-                      const nextV = p?.variants.find((x) => x.id === e.target.value);
-                      setRows((prev) =>
-                        prev.map((x) =>
-                          x.key === r.key ? { ...x, variantId: e.target.value, unitCost: Number(nextV?.cost || 0) } : x
-                        )
-                      );
-                    }}
-                    className="md:col-span-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-2"
-                  >
-                    {(p?.variants || []).map((v) => (
-                      <option key={v.id} value={v.id}>{v.name || 'أساسي'}</option>
-                    ))}
-                  </select>
-                  <input
-                    type="number"
-                    min="1"
-                    value={r.qty}
-                    onChange={(e) => setRows((prev) => prev.map((x) => (x.key === r.key ? { ...x, qty: Math.max(1, Number(e.target.value) || 1) } : x)))}
-                    className="md:col-span-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-2 tabular-nums"
-                    placeholder="الكمية"
-                  />
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
-                    value={r.unitCost}
-                    onChange={(e) => setRows((prev) => prev.map((x) => (x.key === r.key ? { ...x, unitCost: Math.max(0, Number(e.target.value) || 0) } : x)))}
-                    className="md:col-span-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-2 tabular-nums"
-                    placeholder="التكلفة"
-                  />
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-950/40">
+              <div className="flex items-center gap-2">
+                <span className="font-bold text-sm">الأصناف المطلوبة ({rows.length})</span>
+                {rows.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setRows((prev) => prev.filter((x) => x.key !== r.key))}
-                    className="md:col-span-1 p-2 text-slate-400 hover:text-rose-600 flex justify-center"
+                    onClick={() => setRows([])}
+                    className="text-xs text-rose-600 hover:underline"
                   >
-                    <Trash2 className="w-4 h-4" />
+                    تفريغ
                   </button>
-                </div>
-              );
-            })}
+                )}
+              </div>
+              <div className="flex-1 min-w-[260px] max-w-xl">
+                <ProductScanInput
+                  options={scanOptions}
+                  onSelect={(opt) => {
+                    const found = branchCatalog.find(
+                      (x) => x.productId === opt.productId && x.variantId === opt.variantId
+                    );
+                    if (found) addOrIncrementVariant(found.productId, found.variantId, found.unitCost);
+                  }}
+                  onNotFound={(q) =>
+                    notifyToast('warning', `لم يتم العثور على صنف مطابق لـ "${q}".`)
+                  }
+                  onOpenCamera={() => setCameraOpen(true)}
+                />
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-2.5 px-3">الصنف والتباين</th>
+                    <th className="py-2.5 px-3 text-center">الرصيد الحالي</th>
+                    <th className="py-2.5 px-3 w-28">الكمية المطلوبة</th>
+                    <th className="py-2.5 px-3 w-32">تكلفة الوحدة</th>
+                    <th className="py-2.5 px-3">الإجمالي</th>
+                    <th className="py-2.5 px-3 text-left">حذف</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {rows.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-400">
+                        امسح الباركود أو ابحث من الحقل أعلاه لإضافة الأصناف إلى أمر الشراء.
+                      </td>
+                    </tr>
+                  ) : (
+                    rows.map((r) => {
+                      const cat = branchCatalog.find(
+                        (x) => x.productId === r.productId && x.variantId === r.variantId
+                      );
+                      const lineTotal = Number((r.qty * r.unitCost).toFixed(decimals));
+                      return (
+                        <tr key={r.key}>
+                          <td className="py-2.5 px-3">
+                            <div className="font-bold text-slate-900 dark:text-slate-100">
+                              {cat?.productName || 'صنف'}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono-tabular">
+                              {cat?.variantName}
+                              {cat?.barcode ? ` · ${cat.barcode}` : ''}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-center tabular-nums font-semibold text-slate-600 dark:text-slate-300">
+                            {cat ? cat.stock : '—'}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <input
+                              type="number"
+                              min="1"
+                              step="any"
+                              value={r.qty}
+                              onChange={(e) =>
+                                setRows((prev) =>
+                                  prev.map((x) =>
+                                    x.key === r.key
+                                      ? { ...x, qty: Math.max(1, Number(e.target.value) || 1) }
+                                      : x
+                                  )
+                                )
+                              }
+                              className="w-24 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums font-bold"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <input
+                              type="number"
+                              min="0"
+                              step="any"
+                              value={r.unitCost}
+                              onChange={(e) =>
+                                setRows((prev) =>
+                                  prev.map((x) =>
+                                    x.key === r.key
+                                      ? { ...x, unitCost: Math.max(0, Number(e.target.value) || 0) }
+                                      : x
+                                  )
+                                )
+                              }
+                              className="w-28 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3 tabular-nums font-bold text-teal-700 dark:text-teal-400">
+                            {formatMoney(lineTotal)}
+                          </td>
+                          <td className="py-2.5 px-3 text-left">
+                            <button
+                              type="button"
+                              onClick={() => setRows((prev) => prev.filter((x) => x.key !== r.key))}
+                              className="text-slate-400 hover:text-rose-600 p-1"
+                              title="حذف"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
-          <div className="flex justify-end">
-            <button type="submit" className="px-5 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-bold">
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="text-slate-600 dark:text-slate-300">
+              إجمالي قيمة أمر الشراء:{' '}
+              <strong className="text-base font-extrabold tabular-nums text-teal-700 dark:text-teal-400">
+                {formatMoney(poDraftTotal)}
+              </strong>
+            </div>
+            <button
+              type="submit"
+              className="px-6 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold"
+            >
               اعتماد أمر الشراء
             </button>
           </div>
@@ -481,6 +716,12 @@ export const PurchaseOrdersPanel: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+      {cameraOpen && (
+        <CameraBarcodeModal
+          onClose={() => setCameraOpen(false)}
+          onScan={handleCameraScan}
+        />
       )}
     </div>
   );

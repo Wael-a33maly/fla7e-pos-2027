@@ -116,6 +116,62 @@ export function resolveDefaultWarehouseForBranch(
   );
 }
 
+/**
+ * Counts how many active products belonging to a branch are visible in a specific warehouse
+ * (either assigned to it, unassigned to any specific warehouse, or carrying non-zero stock there).
+ */
+export function countProductsInWarehouse(
+  products: Product[],
+  branchId: string,
+  warehouseId: string
+): number {
+  let count = 0;
+  for (const p of products) {
+    if (!p.active || !p.branchIds.includes(branchId)) continue;
+    if (!Array.isArray(p.warehouseIds) || p.warehouseIds.length === 0) {
+      count += 1;
+      continue;
+    }
+    if (p.warehouseIds.includes(warehouseId)) {
+      count += 1;
+      continue;
+    }
+    if (p.variants.some((v) => Math.abs(Number(v.stockByWarehouse?.[warehouseId] ?? 0)) > 0.0005)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Picks the best active selling warehouse for POS in a branch:
+ * prefers a 'pos' warehouse ONLY if it actually has products/stock assigned;
+ * otherwise falls back to the branch's default/main warehouse or any warehouse with products.
+ */
+export function resolveBestPosWarehouseForBranch(
+  warehouses: Warehouse[],
+  branchId: string,
+  products: Product[]
+): Warehouse | undefined {
+  const activeWhs = warehouses.filter((w) => w.branchId === branchId && w.active);
+  if (!activeWhs.length) return resolveDefaultWarehouseForBranch(warehouses, branchId, 'pos');
+
+  const posWh = activeWhs.find((w) => w.type === 'pos');
+  if (posWh && countProductsInWarehouse(products, branchId, posWh.id) > 0) {
+    return posWh;
+  }
+
+  const defaultWh = activeWhs.find((w) => w.isDefault);
+  if (defaultWh && countProductsInWarehouse(products, branchId, defaultWh.id) > 0) {
+    return defaultWh;
+  }
+
+  const withProducts = activeWhs.find((w) => countProductsInWarehouse(products, branchId, w.id) > 0);
+  if (withProducts) return withProducts;
+
+  return resolveDefaultWarehouseForBranch(warehouses, branchId, 'pos') || activeWhs[0];
+}
+
 export function getVariantWarehouseStock(
   variant: ProductVariant,
   warehouseId: string | undefined,

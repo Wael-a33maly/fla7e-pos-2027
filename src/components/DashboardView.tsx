@@ -9,6 +9,7 @@ import {
 } from 'chart.js';
 import { Bar } from 'react-chartjs-2';
 import {
+  AlertTriangle,
   ArrowLeft,
   BarChart3,
   Bell,
@@ -43,6 +44,7 @@ import { formatDateEn, formatTimeEn } from '../utils/formatters';
 import { printDocument } from '../utils/print';
 import { computeTrendPercent } from '../utils/safeMath';
 import { buildScopedStorageKey, readStorageString, writeStorageString } from '../utils/storage';
+import { FONT_FAMILY_STACKS } from '../utils/themeEngine';
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, Tooltip, Legend);
 
@@ -51,24 +53,12 @@ type ProductChartTimeframe = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'all';
 type ProductChartMetric = 'revenue' | 'qty';
 
 const BRANCH_BAR_PALETTE = [
-  { bg: 'rgba(13, 148, 136, 0.78)', border: 'rgb(13, 148, 136)', chip: 'bg-teal-50/90 text-teal-800 border-teal-200 dark:bg-teal-950/40 dark:text-teal-300 dark:border-teal-800/60' },
-  { bg: 'rgba(79, 70, 229, 0.78)', border: 'rgb(79, 70, 229)', chip: 'bg-indigo-50/90 text-indigo-800 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-800/60' },
-  { bg: 'rgba(16, 185, 129, 0.78)', border: 'rgb(16, 185, 129)', chip: 'bg-emerald-50/90 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/60' },
-  { bg: 'rgba(245, 158, 11, 0.78)', border: 'rgb(245, 158, 11)', chip: 'bg-amber-50/90 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60' },
-  { bg: 'rgba(244, 63, 94, 0.78)', border: 'rgb(244, 63, 94)', chip: 'bg-rose-50/90 text-rose-800 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/60' },
-  { bg: 'rgba(14, 165, 233, 0.78)', border: 'rgb(14, 165, 233)', chip: 'bg-sky-50/90 text-sky-800 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800/60' },
-];
-
-const SHIFT_CARD_GLOWS = [
-  'bg-gradient-to-br from-teal-50/90 via-white to-emerald-50/50 dark:from-teal-950/35 dark:via-slate-900 dark:to-emerald-950/20 border-teal-200/80 dark:border-teal-800/60 shadow-sm shadow-teal-500/10 hover:shadow-lg hover:shadow-teal-500/20 hover:border-teal-400',
-  'bg-gradient-to-br from-indigo-50/90 via-white to-sky-50/50 dark:from-indigo-950/35 dark:via-slate-900 dark:to-sky-950/20 border-indigo-200/80 dark:border-indigo-800/60 shadow-sm shadow-indigo-500/10 hover:shadow-lg hover:shadow-indigo-500/20 hover:border-indigo-400',
-  'bg-gradient-to-br from-amber-50/85 via-white to-orange-50/45 dark:from-amber-950/30 dark:via-slate-900 dark:to-orange-950/20 border-amber-200/80 dark:border-amber-800/60 shadow-sm shadow-amber-500/10 hover:shadow-lg hover:shadow-amber-500/20 hover:border-amber-400',
-];
-
-const BRANCH_CARD_GLOWS = [
-  'bg-gradient-to-br from-emerald-50/85 via-white to-teal-50/45 dark:from-emerald-950/35 dark:via-slate-900 dark:to-teal-950/20 border-emerald-200/80 dark:border-emerald-800/60 shadow-sm shadow-emerald-500/10 hover:shadow-lg hover:shadow-emerald-500/20 hover:border-emerald-400',
-  'bg-gradient-to-br from-sky-50/85 via-white to-indigo-50/45 dark:from-sky-950/35 dark:via-slate-900 dark:to-indigo-950/20 border-sky-200/80 dark:border-sky-800/60 shadow-sm shadow-sky-500/10 hover:shadow-lg hover:shadow-sky-500/20 hover:border-sky-400',
-  'bg-gradient-to-br from-violet-50/85 via-white to-purple-50/45 dark:from-violet-950/35 dark:via-slate-900 dark:to-purple-950/20 border-violet-200/80 dark:border-violet-800/60 shadow-sm shadow-violet-500/10 hover:shadow-lg hover:shadow-violet-500/20 hover:border-violet-400',
+  { bg: 'rgba(11, 79, 74, 0.84)', border: 'rgb(11, 79, 74)', chip: 'bg-slate-100/80 text-slate-800 border-slate-200/90 dark:bg-slate-800/70 dark:text-slate-200 dark:border-slate-700' },
+  { bg: 'rgba(30, 58, 95, 0.84)', border: 'rgb(30, 58, 95)', chip: 'bg-slate-100/80 text-slate-800 border-slate-200/90 dark:bg-slate-800/70 dark:text-slate-200 dark:border-slate-700' },
+  { bg: 'rgba(51, 102, 133, 0.82)', border: 'rgb(51, 102, 133)', chip: 'bg-slate-100/80 text-slate-800 border-slate-200/90 dark:bg-slate-800/70 dark:text-slate-200 dark:border-slate-700' },
+  { bg: 'rgba(146, 64, 14, 0.76)', border: 'rgb(146, 64, 14)', chip: 'bg-slate-100/80 text-slate-800 border-slate-200/90 dark:bg-slate-800/70 dark:text-slate-200 dark:border-slate-700' },
+  { bg: 'rgba(100, 116, 139, 0.82)', border: 'rgb(100, 116, 139)', chip: 'bg-slate-100/80 text-slate-800 border-slate-200/90 dark:bg-slate-800/70 dark:text-slate-200 dark:border-slate-700' },
+  { bg: 'rgba(71, 85, 105, 0.84)', border: 'rgb(71, 85, 105)', chip: 'bg-slate-100/80 text-slate-800 border-slate-200/90 dark:bg-slate-800/70 dark:text-slate-200 dark:border-slate-700' },
 ];
 
 export const DashboardView: React.FC = () => {
@@ -101,6 +91,7 @@ export const DashboardView: React.FC = () => {
     pushPermission,
     requestPushPermission,
     conflicts,
+    resolveConflict,
     unacceptedNewStoreOrdersCount,
   } = usePos();
 
@@ -110,6 +101,10 @@ export const DashboardView: React.FC = () => {
   const [topSalesBranchId, setTopSalesBranchId] = useState<string>('all');
   const [selectedShiftForModal, setSelectedShiftForModal] = useState<Shift | null>(null);
   const [selectedBranchForModal, setSelectedBranchForModal] = useState<Branch | null>(null);
+  const [showConflictsModal, setShowConflictsModal] = useState(false);
+  const activeChartFont =
+    FONT_FAMILY_STACKS[currentTenant.settings.uiTheme?.fontFamily || 'ibm_plex'] ||
+    FONT_FAMILY_STACKS.ibm_plex;
 
   // Collapsible sections to reduce dashboard clutter (persisted per user/tenant)
   const openShiftsCollapseKey = buildScopedStorageKey('dash_open_shifts_open', currentTenant.id, currentUser.id);
@@ -148,16 +143,17 @@ export const DashboardView: React.FC = () => {
 
   // Close dashboard modals with Escape key
   useEffect(() => {
-    if (!selectedShiftForModal && !selectedBranchForModal) return;
+    if (!selectedShiftForModal && !selectedBranchForModal && !showConflictsModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSelectedShiftForModal(null);
         setSelectedBranchForModal(null);
+        setShowConflictsModal(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedBranchForModal, selectedShiftForModal]);
+  }, [selectedBranchForModal, selectedShiftForModal, showConflictsModal]);
 
   // Strictly restrict branch access: ONLY Super Admin sees all branches
   const scopedBranches = useMemo(() => {
@@ -609,28 +605,30 @@ export const DashboardView: React.FC = () => {
         </div>
       </div>
 
-      {/* Primary Executive KPI Cards (4 clear cards + Trend vs Yesterday + Clickable Drill-down) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      {/* Primary Executive KPI Cards (unified theme-aware tiles) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
         {/* Net Sales + Trend */}
         <button
           type="button"
           onClick={() => setActiveTab('invoices')}
-          className="text-right rounded-xl p-3.5 border bg-white dark:bg-slate-900 border-emerald-200/80 dark:border-emerald-800/60 hover:border-emerald-400 shadow-sm transition-all"
+          className="ui-stat-tile text-right p-4 flex flex-col justify-between gap-2 min-h-[118px]"
         >
-          <div className="flex items-center justify-between text-xs font-semibold text-emerald-800 dark:text-emerald-300">
-            <span>صافي مبيعات اليوم</span>
-            <TrendingUp className="w-4 h-4 text-emerald-600 shrink-0" />
+          <div className="flex items-center justify-between gap-2 w-full">
+            <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">صافي مبيعات اليوم</span>
+            <span className="w-8 h-8 rounded-xl bg-teal-500/12 text-teal-700 dark:text-teal-300 flex items-center justify-center shrink-0">
+              <TrendingUp className="w-4 h-4" />
+            </span>
           </div>
-          <div className="mt-1.5 flex items-baseline justify-between gap-2">
-            <span className="text-lg font-extrabold text-slate-900 dark:text-slate-100 tabular-nums">
+          <div className="flex items-baseline justify-between gap-2 w-full">
+            <span className="text-2xl font-bold text-slate-900 dark:text-slate-50 tabular-nums tracking-tight">
               {formatMoney(todayNetSales)}
             </span>
             {salesTrendPct !== null && (
               <span
-                className={`inline-flex items-center gap-0.5 text-[11px] font-bold tabular-nums px-1.5 py-0.5 rounded ${
+                className={`inline-flex items-center gap-0.5 text-[11px] font-bold tabular-nums px-2 py-0.5 rounded-lg border ${
                   salesTrendPct >= 0
-                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                    : 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                    ? 'bg-emerald-500/12 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-rose-500/12 border-rose-500/25 text-rose-700 dark:text-rose-300'
                 }`}
               >
                 {salesTrendPct >= 0 ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
@@ -638,8 +636,9 @@ export const DashboardView: React.FC = () => {
               </span>
             )}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-            متوسط السلة: {formatMoney(averageOrderValue)} · {todaySaleCount} فاتورة بيع
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-slate-800/80 w-full">
+            <span>متوسط السلة: {formatMoney(averageOrderValue)}</span>
+            <span>{todaySaleCount} فاتورة</span>
           </div>
         </button>
 
@@ -647,23 +646,32 @@ export const DashboardView: React.FC = () => {
         <button
           type="button"
           onClick={() => setActiveTab('expenses')}
-          className="text-right rounded-xl p-3.5 border bg-white dark:bg-slate-900 border-teal-200/80 dark:border-teal-800/60 hover:border-teal-400 shadow-sm transition-all"
+          className="ui-stat-tile text-right p-4 flex flex-col justify-between gap-2 min-h-[118px]"
         >
-          <div className="flex items-center justify-between text-xs font-semibold text-teal-800 dark:text-teal-300">
-            <span>الربح التقديري لليوم</span>
-            <DollarSign className="w-4 h-4 text-teal-600 shrink-0" />
+          <div className="flex items-center justify-between gap-2 w-full">
+            <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">الربح التقديري لليوم</span>
+            <span
+              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                estimatedProfitToday >= 0
+                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
+                  : 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              <DollarSign className="w-4 h-4" />
+            </span>
           </div>
           <div
-            className={`mt-1.5 text-lg font-extrabold tabular-nums ${
+            className={`text-2xl font-bold tabular-nums tracking-tight ${
               estimatedProfitToday >= 0
-                ? 'text-teal-700 dark:text-teal-300'
+                ? 'text-slate-900 dark:text-slate-50'
                 : 'text-rose-600 dark:text-rose-400'
             }`}
           >
             {formatMoney(estimatedProfitToday)}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-            المصروفات: {formatMoney(todayExpenses)} · خصم: {formatMoney(todayDiscounts)}
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums pt-1.5 border-t border-slate-200/70 dark:border-slate-800/80 w-full flex items-center justify-between gap-2">
+            <span>مصروف: {formatMoney(todayExpenses)}</span>
+            <span>خصم: {formatMoney(todayDiscounts)}</span>
           </div>
         </button>
 
@@ -671,17 +679,20 @@ export const DashboardView: React.FC = () => {
         <button
           type="button"
           onClick={toggleOpenShiftsExpanded}
-          className="text-right rounded-xl p-3.5 border bg-white dark:bg-slate-900 border-indigo-200/80 dark:border-indigo-800/60 hover:border-indigo-400 shadow-sm transition-all"
+          className="ui-stat-tile text-right p-4 flex flex-col justify-between gap-2 min-h-[118px]"
         >
-          <div className="flex items-center justify-between text-xs font-semibold text-indigo-800 dark:text-indigo-300">
-            <span>الورديات ونقدية الصناديق</span>
-            <Clock className="w-4 h-4 text-indigo-600 shrink-0" />
+          <div className="flex items-center justify-between gap-2 w-full">
+            <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">الورديات ونقدية الصناديق</span>
+            <span className="w-8 h-8 rounded-xl bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 flex items-center justify-center shrink-0">
+              <Clock className="w-4 h-4" />
+            </span>
           </div>
-          <div className="mt-1.5 text-lg font-extrabold text-slate-900 dark:text-slate-100 tabular-nums">
+          <div className="text-2xl font-bold text-slate-900 dark:text-slate-50 tabular-nums tracking-tight">
             {formatMoney(totalDrawerExpected)}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-            {openShifts.length} وردية نشطة · {isSuperAdmin ? 'كل الفروع' : isBranchManager ? 'فرعك' : 'وردياتك فقط'}
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums pt-1.5 border-t border-slate-200/70 dark:border-slate-800/80 w-full flex items-center justify-between gap-2">
+            <span>{openShifts.length} وردية نشطة</span>
+            <span>{isSuperAdmin ? 'كل الفروع' : isBranchManager ? 'فرعك' : 'وردياتك'}</span>
           </div>
         </button>
 
@@ -693,66 +704,74 @@ export const DashboardView: React.FC = () => {
               ? navigateTo('store_admin', 'orders')
               : setActiveTab('warehouse_report')
           }
-          className="text-right rounded-xl p-3.5 border bg-white dark:bg-slate-900 border-amber-200/80 dark:border-amber-800/60 hover:border-amber-400 shadow-sm transition-all"
+          className="ui-stat-tile text-right p-4 flex flex-col justify-between gap-2 min-h-[118px]"
         >
-          <div className="flex items-center justify-between text-xs font-semibold text-amber-800 dark:text-amber-300">
-            <span>{unacceptedNewStoreOrdersCount > 0 ? 'طلبات المتجر الجديدة' : 'قيمة المخزون النشط'}</span>
-            {unacceptedNewStoreOrdersCount > 0 ? (
-              <ShoppingBag className="w-4 h-4 text-amber-600 shrink-0" />
-            ) : (
-              <Warehouse className="w-4 h-4 text-amber-600 shrink-0" />
-            )}
+          <div className="flex items-center justify-between gap-2 w-full">
+            <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              {unacceptedNewStoreOrdersCount > 0 ? 'طلبات المتجر الجديدة' : 'قيمة المخزون النشط'}
+            </span>
+            <span
+              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                unacceptedNewStoreOrdersCount > 0 || warehouseMetrics.lowStockCount > 0
+                  ? 'bg-amber-500/14 text-amber-700 dark:text-amber-400'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {unacceptedNewStoreOrdersCount > 0 ? (
+                <ShoppingBag className="w-4 h-4" />
+              ) : (
+                <Warehouse className="w-4 h-4" />
+              )}
+            </span>
           </div>
-          <div className="mt-1.5 text-lg font-extrabold text-slate-900 dark:text-slate-100 tabular-nums">
+          <div className="text-2xl font-bold text-slate-900 dark:text-slate-50 tabular-nums tracking-tight">
             {unacceptedNewStoreOrdersCount > 0
-              ? `${unacceptedNewStoreOrdersCount} طلب جديد`
+              ? `${unacceptedNewStoreOrdersCount} طلب`
               : formatMoney(warehouseMetrics.stockCostValue)}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums flex items-center justify-between gap-2">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums pt-1.5 border-t border-slate-200/70 dark:border-slate-800/80 w-full flex items-center justify-between gap-2">
             <span>{warehouseMetrics.totalUnits} وحدة نشطة</span>
-            <span className={warehouseMetrics.lowStockCount > 0 ? 'text-rose-600 font-bold' : ''}>
+            <span className={warehouseMetrics.lowStockCount > 0 ? 'text-rose-600 dark:text-rose-400 font-bold' : ''}>
               نواقص: {warehouseMetrics.lowStockCount}
             </span>
           </div>
         </button>
       </div>
 
-      {/* Ultra-Compact Secondary Metrics Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-emerald-50/70 via-white to-teal-50/30 dark:from-emerald-950/30 dark:via-slate-900 dark:to-teal-950/15 border-emerald-200/70 dark:border-emerald-800/50">
-          <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+      {/* Unified Secondary Metrics Strip (clean architectural cards, zero rainbow noise) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+        <div className="ui-stat-tile p-3">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
             <span className="truncate">إجمالي المبيعات</span>
-            <TrendingUp className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            <TrendingUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
           </div>
-          <div className="mt-1 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
+          <div className="mt-1.5 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
             {formatMoney(todayGrossSales)}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
-            مرتجع -{formatMoney(todayReturns)}
+            مرتجع <span className={todayReturns > 0 ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''}>-{formatMoney(todayReturns)}</span>
           </div>
         </div>
 
-        {/* Active Open Shifts */}
-        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-indigo-50/90 via-white to-blue-50/40 dark:from-indigo-950/35 dark:via-slate-900 dark:to-blue-950/20 border-indigo-200/80 dark:border-indigo-800/60 shadow-sm shadow-indigo-500/10 hover:shadow-md hover:shadow-indigo-500/20 transition-all duration-200">
-          <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-800 dark:text-indigo-300">
+        <div className="ui-stat-tile p-3">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
             <span className="truncate">الورديات النشطة</span>
-            <Clock className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <Clock className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
           </div>
-          <div className="mt-1 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+          <div className="mt-1.5 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
             {openShifts.length} وردية
           </div>
-          <div className="mt-0.5 text-[11px] text-indigo-700/80 dark:text-indigo-300 truncate">
+          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
             {isSuperAdmin ? 'كل الفروع' : isBranchManager ? 'فرعك' : 'وردياتك فقط'}
           </div>
         </div>
 
-        {/* Today Expenses */}
-        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-rose-50/90 via-white to-pink-50/40 dark:from-rose-950/35 dark:via-slate-900 dark:to-pink-950/20 border-rose-200/80 dark:border-rose-800/60 shadow-sm shadow-rose-500/10 hover:shadow-md hover:shadow-rose-500/20 transition-all duration-200">
-          <div className="flex items-center justify-between text-[11px] font-semibold text-rose-800 dark:text-rose-300">
+        <div className="ui-stat-tile p-3">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
             <span className="truncate">مصروفات اليوم</span>
-            <Wallet className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+            <Wallet className="w-3.5 h-3.5 text-rose-500 shrink-0" />
           </div>
-          <div className="mt-1 text-sm font-bold text-rose-700 dark:text-rose-400 tabular-nums truncate">
+          <div className="mt-1.5 text-sm font-bold text-rose-700 dark:text-rose-400 tabular-nums truncate">
             {formatMoney(todayExpenses)}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
@@ -760,13 +779,12 @@ export const DashboardView: React.FC = () => {
           </div>
         </div>
 
-        {/* Drawer Cash */}
-        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-teal-50/90 via-white to-cyan-50/40 dark:from-teal-950/35 dark:via-slate-900 dark:to-cyan-950/20 border-teal-200/80 dark:border-teal-800/60 shadow-sm shadow-teal-500/10 hover:shadow-md hover:shadow-teal-500/20 transition-all duration-200">
-          <div className="flex items-center justify-between text-[11px] font-semibold text-teal-800 dark:text-teal-300">
+        <div className="ui-stat-tile p-3">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
             <span className="truncate">نقدية الصناديق</span>
-            <DollarSign className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+            <DollarSign className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
           </div>
-          <div className="mt-1 text-sm font-bold text-teal-700 dark:text-teal-300 tabular-nums truncate">
+          <div className="mt-1.5 text-sm font-bold text-teal-700 dark:text-teal-300 tabular-nums truncate">
             {formatMoney(totalDrawerExpected)}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
@@ -774,28 +792,32 @@ export const DashboardView: React.FC = () => {
           </div>
         </div>
 
-        {/* Warehouse Stock Value */}
-        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-amber-50/85 via-white to-yellow-50/40 dark:from-amber-950/30 dark:via-slate-900 dark:to-yellow-950/20 border-amber-200/80 dark:border-amber-800/60 shadow-sm shadow-amber-500/10 hover:shadow-md hover:shadow-amber-500/20 transition-all duration-200">
-          <div className="flex items-center justify-between text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+        <div className="ui-stat-tile p-3">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
             <span className="truncate">قيمة المخزون</span>
-            <Warehouse className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            <Warehouse className="w-3.5 h-3.5 text-slate-400 shrink-0" />
           </div>
-          <div className="mt-1 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
+          <div className="mt-1.5 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
             {formatMoney(warehouseMetrics.stockCostValue)}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums flex items-center justify-between gap-1">
             <span>{warehouseMetrics.totalUnits} وحدة</span>
-            <span className="text-amber-700 dark:text-amber-400 font-semibold">نواقص: {warehouseMetrics.lowStockCount}</span>
+            <span className={warehouseMetrics.lowStockCount > 0 ? 'text-amber-700 dark:text-amber-400 font-semibold' : ''}>
+              نواقص: {warehouseMetrics.lowStockCount}
+            </span>
           </div>
         </div>
 
-        {/* Sync & Connection Status */}
-        <div className="rounded-lg p-2.5 border bg-gradient-to-br from-sky-50/85 via-white to-cyan-50/40 dark:from-sky-950/35 dark:via-slate-900 dark:to-cyan-950/20 border-sky-200/80 dark:border-sky-800/60 shadow-sm shadow-sky-500/10 hover:shadow-md hover:shadow-sky-500/20 transition-all duration-200">
-          <div className="flex items-center justify-between text-[11px] font-semibold text-sky-800 dark:text-sky-300">
-            <span className="truncate">{isOnline ? 'متصل' : 'أوفلاين'}</span>
-            {isOnline ? <Wifi className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />}
+        <div className="ui-stat-tile p-3">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            <span className="truncate">{isOnline ? 'حالة الاتصال: متصل' : 'وضع أوفلاين'}</span>
+            {isOnline ? (
+              <Wifi className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            ) : (
+              <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            )}
           </div>
-          <div className="mt-1 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums flex items-center justify-between">
+          <div className="mt-1.5 text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums flex items-center justify-between">
             <span>معلّق: {syncQueueItems.length}</span>
             {syncQueueItems.length > 0 && (
               <button
@@ -808,37 +830,47 @@ export const DashboardView: React.FC = () => {
               </button>
             )}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between truncate">
+          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between truncate tabular-nums">
             <span>تنبيهات: {unreadNotifs}</span>
-            <span>تعارض: {conflicts.filter((c) => !c.resolved).length}</span>
+            <button
+              type="button"
+              onClick={() => setShowConflictsModal(true)}
+              className={`font-semibold hover:underline ${
+                conflicts.some((c) => !c.resolved)
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              تعارض: {conflicts.filter((c) => !c.resolved).length}
+            </button>
           </div>
         </div>
       </div>
 
-      {/* Second Ultra-Compact Operational Strip: Warehouse Impacts & Push/Notifications */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
-        <div className="rounded-lg px-2.5 py-2 border bg-gradient-to-r from-teal-50/75 to-white dark:from-teal-950/30 dark:to-slate-900 border-teal-200/70 dark:border-teal-800/50 shadow-sm shadow-teal-500/5 hover:shadow-md hover:shadow-teal-500/15 transition-all flex items-center justify-between gap-2">
-          <span className="text-[11px] text-slate-600 dark:text-slate-300 truncate">أول المدة</span>
-          <strong className="text-xs font-bold text-teal-700 dark:text-teal-300 tabular-nums shrink-0">
+      {/* Unified Operational Summary Bar (replaces 5 rainbow strips with 1 calm panel) */}
+      <div className="ui-stat-tile grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 lg:divide-x lg:divide-x-reverse divide-slate-200/70 dark:divide-slate-800/80 overflow-hidden">
+        <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">أول المدة</span>
+          <strong className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums shrink-0">
             {formatMoney(warehouseMetrics.openingValue)}
           </strong>
         </div>
 
-        <div className="rounded-lg px-2.5 py-2 border bg-gradient-to-r from-sky-50/75 to-white dark:from-sky-950/30 dark:to-slate-900 border-sky-200/70 dark:border-sky-800/50 shadow-sm shadow-sky-500/5 hover:shadow-md hover:shadow-sky-500/15 transition-all flex items-center justify-between gap-2">
-          <span className="text-[11px] text-slate-600 dark:text-slate-300 truncate">تسويات الجرد</span>
+        <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">تسويات الجرد</span>
           <strong
             className={`text-xs font-bold tabular-nums shrink-0 ${
-              warehouseMetrics.adjustmentNet < 0 ? 'text-rose-600' : 'text-sky-700 dark:text-sky-300'
+              warehouseMetrics.adjustmentNet < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-slate-100'
             }`}
           >
             {formatMoney(warehouseMetrics.adjustmentNet)}
           </strong>
         </div>
 
-        <div className="rounded-lg px-2.5 py-2 border bg-gradient-to-r from-rose-50/75 to-white dark:from-rose-950/30 dark:to-slate-900 border-rose-200/70 dark:border-rose-800/50 shadow-sm shadow-rose-500/5 hover:shadow-md hover:shadow-rose-500/15 transition-all flex items-center justify-between gap-2">
-          <span className="text-[11px] text-slate-600 dark:text-slate-300 truncate">خسائر التوالف</span>
+        <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">خسائر التوالف</span>
           <div className="flex items-center gap-1.5 shrink-0">
-            <strong className="text-xs font-bold text-rose-600 tabular-nums">
+            <strong className="text-xs font-bold text-rose-600 dark:text-rose-400 tabular-nums">
               {formatMoney(warehouseMetrics.wasteLoss)}
             </strong>
             {can('warehouse.view') && (
@@ -856,20 +888,20 @@ export const DashboardView: React.FC = () => {
         <button
           type="button"
           onClick={() => setActiveTab('notifications')}
-          className="rounded-lg px-2.5 py-2 border bg-gradient-to-r from-purple-50/75 to-white dark:from-purple-950/30 dark:to-slate-900 border-purple-200/70 dark:border-purple-800/50 shadow-sm shadow-purple-500/5 hover:shadow-md hover:shadow-purple-500/15 transition-all flex items-center justify-between gap-2 text-right"
+          className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-right hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
         >
-          <span className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1 truncate">
-            <Bell className="w-3 h-3 text-purple-600 shrink-0" />
+          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate">
+            <Bell className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 shrink-0" />
             <span>الإشعارات</span>
           </span>
-          <strong className="text-xs font-bold text-purple-700 dark:text-purple-300 tabular-nums shrink-0">
+          <strong className="text-xs font-bold text-teal-700 dark:text-teal-300 tabular-nums shrink-0">
             {unreadNotifs} نشط
           </strong>
         </button>
 
-        <div className="col-span-2 sm:col-span-1 rounded-lg px-2.5 py-2 border bg-gradient-to-r from-emerald-50/75 to-white dark:from-emerald-950/30 dark:to-slate-900 border-emerald-200/70 dark:border-emerald-800/50 shadow-sm shadow-emerald-500/5 hover:shadow-md hover:shadow-emerald-500/15 transition-all flex items-center justify-between gap-2">
-          <span className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1 truncate">
-            <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+        <div className="col-span-2 sm:col-span-1 px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
             <span>Push ({activeScopeSubscriptions.length})</span>
           </span>
           {pushPermission !== 'granted' ? (
@@ -886,7 +918,7 @@ export const DashboardView: React.FC = () => {
       </div>
 
       {/* Live Open Shift Cards (Collapsible to reduce dashboard clutter) */}
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+      <section className="ui-surface-card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <button
           type="button"
           onClick={toggleOpenShiftsExpanded}
@@ -927,15 +959,14 @@ export const DashboardView: React.FC = () => {
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {openShifts.map((shift, idx) => {
+            {openShifts.map((shift) => {
               const branch = branches.find((b) => b.id === shift.branchId);
               const pmBreakdown = getShiftPaymentBreakdown(shift);
-              const cardTheme = SHIFT_CARD_GLOWS[idx % SHIFT_CARD_GLOWS.length];
               return (
                 <div
                   key={shift.id}
                   onClick={() => setSelectedShiftForModal(shift)}
-                  className={`border rounded-xl p-3.5 flex flex-col justify-between gap-2.5 cursor-pointer transition-all duration-300 hover:-translate-y-0.5 group ${cardTheme}`}
+                  className="ui-entity-card p-3.5 flex flex-col justify-between gap-2.5 cursor-pointer group"
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
@@ -1043,7 +1074,7 @@ export const DashboardView: React.FC = () => {
       </section>
 
       {/* Branch Detail Cards (Collapsible to reduce dashboard clutter) */}
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+      <section className="ui-surface-card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <button
           type="button"
           onClick={toggleBranchesExpanded}
@@ -1076,7 +1107,7 @@ export const DashboardView: React.FC = () => {
 
         {branchesExpanded && (
         <div className="p-4 pt-3 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {scopedBranches.map((branch, idx) => {
+          {scopedBranches.map((branch) => {
             const branchInvoices = todayInvoices.filter((i) => i.branchId === branch.id);
             const branchSales = branchInvoices.reduce(
               (acc, i) => acc + (i.type === 'return' ? -i.netTotal : i.netTotal),
@@ -1095,14 +1126,14 @@ export const DashboardView: React.FC = () => {
               0
             );
             const hasOpen = branchOpenShifts.length > 0;
-            const branchTheme = BRANCH_CARD_GLOWS[idx % BRANCH_CARD_GLOWS.length];
             const branchPmBreakdown = getBranchPaymentBreakdown(branchInvoices);
 
             return (
               <div
                 key={branch.id}
+                data-inactive={!hasOpen ? 'true' : 'false'}
                 onClick={() => setSelectedBranchForModal(branch)}
-                className={`border rounded-xl p-5 cursor-pointer transition-all duration-300 hover:-translate-y-0.5 group ${branchTheme}`}
+                className="ui-entity-card p-5 cursor-pointer group"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2.5">
@@ -1206,10 +1237,10 @@ export const DashboardView: React.FC = () => {
       </section>
 
       {/* Branch Sales Comparison Bar Chart (Daily / Weekly / Monthly / Yearly) */}
-      <section className="bg-gradient-to-br from-slate-50/70 via-white to-teal-50/30 dark:from-slate-900 dark:via-slate-900 dark:to-teal-950/15 border border-slate-200/90 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-sm shadow-teal-500/5 hover:shadow-md hover:shadow-teal-500/15 transition-all">
+      <section className="ui-surface-card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <div className="flex items-center gap-2">
-            <div className="p-2 rounded-lg bg-teal-100/80 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300">
               <BarChart3 className="w-4 h-4" />
             </div>
             <div>
@@ -1273,7 +1304,7 @@ export const DashboardView: React.FC = () => {
                 legend: {
                   position: 'top',
                   labels: {
-                    font: { family: 'Cairo, sans-serif', size: 12 },
+                    font: { family: activeChartFont, size: 12 },
                     boxWidth: 14,
                   },
                 },
@@ -1304,10 +1335,10 @@ export const DashboardView: React.FC = () => {
       </section>
 
       {/* Top Sold Products & Categories Comparison Charts with Time Filters */}
-      <section className="bg-gradient-to-br from-slate-50/70 via-white to-indigo-50/30 dark:from-slate-900 dark:via-slate-900 dark:to-indigo-950/15 border border-slate-200/90 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-sm shadow-indigo-500/5 hover:shadow-md hover:shadow-indigo-500/15 transition-all space-y-4">
+      <section className="ui-surface-card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <div className="p-2 rounded-lg bg-indigo-100/80 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300">
               <TrendingUp className="w-4 h-4" />
             </div>
             <div>
@@ -1325,7 +1356,7 @@ export const DashboardView: React.FC = () => {
               <select
                 value={topSalesBranchId}
                 onChange={(e) => setTopSalesBranchId(e.target.value)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-teal-600/50"
               >
                 <option value="all">كل الفروع</option>
                 {scopedBranches.map((b) => (
@@ -1349,7 +1380,7 @@ export const DashboardView: React.FC = () => {
                   onClick={() => setTopSalesMetric(m.id)}
                   className={`px-2.5 py-1 rounded-md font-semibold transition-all ${
                     topSalesMetric === m.id
-                      ? 'bg-indigo-600 text-white shadow-sm'
+                      ? 'bg-teal-700 text-white shadow-sm'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
                 >
@@ -1453,7 +1484,7 @@ export const DashboardView: React.FC = () => {
                         y: {
                           grid: { display: false },
                           ticks: {
-                            font: { family: 'Cairo, sans-serif', size: 11 },
+                            font: { family: activeChartFont, size: 11 },
                           },
                         },
                       },
@@ -1486,7 +1517,7 @@ export const DashboardView: React.FC = () => {
           <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-950/40 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
-                <Layers className="w-4 h-4 text-indigo-600" />
+                <Layers className="w-4 h-4 text-teal-700 dark:text-teal-400" />
                 <span>أفضل الفئات المباعة (Top {topProductsAndCategories.topCategories.length})</span>
               </div>
               <span className="text-[11px] text-slate-400">
@@ -1549,7 +1580,7 @@ export const DashboardView: React.FC = () => {
                         y: {
                           grid: { display: false },
                           ticks: {
-                            font: { family: 'Cairo, sans-serif', size: 11 },
+                            font: { family: activeChartFont, size: 11 },
                           },
                         },
                       },
@@ -1591,7 +1622,7 @@ export const DashboardView: React.FC = () => {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-2xl max-h-[92dvh] flex flex-col shadow-2xl overflow-hidden"
+            className="ui-glass-modal bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-2xl max-h-[92dvh] flex flex-col shadow-2xl overflow-hidden"
           >
             {/* Modal Header */}
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/40">
@@ -1814,7 +1845,7 @@ export const DashboardView: React.FC = () => {
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-3xl max-h-[92dvh] flex flex-col shadow-2xl overflow-hidden"
+              className="ui-glass-modal bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-3xl max-h-[92dvh] flex flex-col shadow-2xl overflow-hidden"
             >
               {/* Header */}
               <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/40">
@@ -1998,6 +2029,126 @@ export const DashboardView: React.FC = () => {
           </div>
         );
       })()}
+      {/* Modal: Sync Conflicts Review & Resolution */}
+      {showConflictsModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowConflictsModal(false)}
+        >
+          <div
+            className="w-full max-w-2xl bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden max-h-[85vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/50">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 flex items-center justify-center">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    سجل تعارضات المزامنة والأوفلاين
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    المفتوحة: {conflicts.filter((c) => !c.resolved).length} · الإجمالي: {conflicts.length}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowConflictsModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 overflow-y-auto space-y-3 text-xs">
+              {conflicts.length === 0 ? (
+                <div className="py-10 text-center text-slate-500 dark:text-slate-400">
+                  <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2" />
+                  <p className="font-semibold text-slate-700 dark:text-slate-200">لا توجد تعارضات مزامنة مسجلة</p>
+                  <p className="text-[11px] mt-1">جميع البيانات المحلية متطابقة مع قاعدة بيانات الخادم.</p>
+                </div>
+              ) : (
+                [...conflicts]
+                  .sort((a, b) => Number(a.resolved) - Number(b.resolved) || b.createdAt.localeCompare(a.createdAt))
+                  .map((c) => (
+                    <div
+                      key={c.id}
+                      className={`p-3.5 rounded-xl border ${
+                        c.resolved
+                          ? 'bg-slate-50/70 dark:bg-slate-950/40 border-slate-200 dark:border-slate-800 opacity-80'
+                          : 'bg-rose-50/50 dark:bg-rose-950/20 border-rose-200 dark:border-rose-800/60'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                c.resolved
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'
+                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-300'
+                              }`}
+                            >
+                              {c.resolved ? 'تمت المعالجة' : 'يحتاج مراجعة'}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-semibold">
+                              {c.entityType === 'invoice'
+                                ? 'فاتورة'
+                                : c.entityType === 'shift'
+                                ? 'وردية'
+                                : c.entityType === 'stock'
+                                ? 'مخزون / سيريال'
+                                : 'تزامن تعديلات'}
+                            </span>
+                            <span className="text-[11px] text-slate-500 tabular-nums">
+                              {formatDateEn(c.createdAt)} · {formatTimeEn(c.createdAt)}
+                            </span>
+                          </div>
+                          <p className="font-bold text-slate-900 dark:text-slate-100">{c.reason}</p>
+                          <div className="grid sm:grid-cols-2 gap-2 pt-1 text-[11px]">
+                            <div className="p-2 rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800">
+                              <span className="text-slate-400 block mb-0.5">السجل المحلي:</span>
+                              <span className="font-medium text-slate-700 dark:text-slate-200">{c.localSummary}</span>
+                            </div>
+                            <div className="p-2 rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800">
+                              <span className="text-slate-400 block mb-0.5">معالجة الخادم:</span>
+                              <span className="font-medium text-slate-700 dark:text-slate-200">{c.serverResolution}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {!c.resolved && (
+                          <button
+                            type="button"
+                            onClick={() => resolveConflict(c.id)}
+                            className="shrink-0 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-bold hover:opacity-90"
+                          >
+                            اعتماد وإغلاق
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+              )}
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-950/40">
+              <span className="text-[11px] text-slate-500">
+                يتم حفظ قرارات التعارض على الخادم وفي القاعدة المحلية فوراً.
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowConflictsModal(false)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+              >
+                إغلاق
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

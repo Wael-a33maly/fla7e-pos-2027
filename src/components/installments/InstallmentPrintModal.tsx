@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -22,6 +22,7 @@ import {
 } from '../../utils/installmentsEngine';
 import { buildWhatsAppShareUrl, shareOrCopyText } from '../../utils/shareDocument';
 import { formatCustomerReceiptLocation } from '../../utils/deliveryHelpers';
+import { PdfShareMenu } from '../ui/PdfShareMenu';
 import { InstallmentPayModal } from './InstallmentPayModal';
 import { InstallmentEditModal } from './InstallmentEditModal';
 
@@ -93,6 +94,7 @@ export const InstallmentPrintModal: React.FC<InstallmentPrintModalProps> = ({
   const [payingInstallmentNumber, setPayingInstallmentNumber] = useState<number | null>(null);
   const [showEditModal, setShowEditModal] = useState(false);
   const [mode, setMode] = useState<InstallmentPrintMode>(initialMode);
+  const instPrintRef = useRef<HTMLDivElement>(null);
   const [selectedNumber, setSelectedNumber] = useState<number>(
     initialInstallmentNumber ||
       getNextUnpaidInstallment(plan)?.number ||
@@ -196,9 +198,9 @@ export const InstallmentPrintModal: React.FC<InstallmentPrintModalProps> = ({
     notifyToast('success', 'تم تصدير جدول الأقساط إلى ملف CSV.');
   };
 
-  const handleShare = async () => {
+  const installmentShareText = useMemo(() => {
     const nextItem = getNextUnpaidInstallment(plan);
-    const lines = [
+    return [
       `${currentTenant.name}`,
       `خطة تقسيط: ${plan.planNumber} | فاتورة: ${plan.invoiceNumber}`,
       `العميل: ${plan.customerName}`,
@@ -213,10 +215,15 @@ export const InstallmentPrintModal: React.FC<InstallmentPrintModalProps> = ({
             nextItem.amount - nextItem.paidAmount
           )} بتاريخ ${nextItem.dueDate}`
         : 'تم سداد جميع الأقساط بالكامل.',
-    ].filter(Boolean);
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }, [currentTenant.name, formatMoney, plan, repInfo.name, repInfo.phone]);
+
+  const handleShare = async () => {
     await shareOrCopyText({
       title: `جدول أقساط ${plan.planNumber}`,
-      text: lines.join('\n'),
+      text: installmentShareText,
       notify: notifyToast,
     });
   };
@@ -539,12 +546,22 @@ export const InstallmentPrintModal: React.FC<InstallmentPrintModalProps> = ({
               <Share2 className="w-3.5 h-3.5" />
               <span>واتساب</span>
             </a>
+            <PdfShareMenu
+              targetRef={instPrintRef}
+              filename={`installment-${mode}-${plan.planNumber}${mode === 'single_receipt' ? `-${selectedNumber}` : ''}`}
+              title={`خطة وإيصالات الأقساط ${plan.planNumber}`}
+              shareText={installmentShareText}
+              phone={plan.customerPhone}
+              format="a4"
+              compact
+              notify={notifyToast}
+            />
             <button
               type="button"
               onClick={handleShare}
               className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800"
             >
-              مشاركة
+              مشاركة نص
             </button>
             <button
               type="button"
@@ -648,7 +665,7 @@ export const InstallmentPrintModal: React.FC<InstallmentPrintModalProps> = ({
           }`}
         >
           {mode === 'schedule' ? (
-            <div className="bg-white text-slate-900 border border-slate-200 rounded-xl p-5 space-y-4 print:border-0 print:rounded-none print:p-0">
+            <div ref={instPrintRef} className="bg-white text-slate-900 border border-slate-200 rounded-xl p-5 space-y-4 print:border-0 print:rounded-none print:p-0">
               {/* Header with Logo */}
               <div className="flex items-start justify-between gap-4 border-b-2 border-slate-900 pb-3">
                 <div className="flex items-center gap-3">
@@ -862,7 +879,7 @@ export const InstallmentPrintModal: React.FC<InstallmentPrintModalProps> = ({
               </div>
             </div>
           ) : (
-            <div className="space-y-4 print:space-y-0">
+            <div ref={instPrintRef} className="space-y-4 print:space-y-0">
               {receiptItems.map((item, idx) => renderReceiptCard(item, idx))}
             </div>
           )}

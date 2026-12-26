@@ -1,16 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  ChevronDown,
+  ChevronUp,
   Download,
   Edit3,
   Eye,
   FileSpreadsheet,
   FolderTree,
+  Layers,
   Lock,
   MapPin,
   Package,
   Plus,
   Printer,
+  RefreshCw,
   Scale,
   Search,
   Store,
@@ -192,7 +196,17 @@ export const CatalogAdminView: React.FC = () => {
   // Product modal & preview state
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [showProductModal, setShowProductModal] = useState(false);
+  const [productModalTab, setProductModalTab] = useState<'basic' | 'variants' | 'store'>('basic');
+  const [expandedVariantId, setExpandedVariantId] = useState<string | null>(null);
   const [previewProductId, setPreviewProductId] = useState<string | null>(null);
+  const [previewVarSearch, setPreviewVarSearch] = useState('');
+  const [previewShowBarcodes, setPreviewShowBarcodes] = useState(false);
+
+  const openProductPreview = (product: Product) => {
+    setPreviewProductId(product.id);
+    setPreviewVarSearch('');
+    setPreviewShowBarcodes(product.variants.length <= 8);
+  };
 
   // Excel import modal state
   interface ParsedExcelRow {
@@ -225,6 +239,47 @@ export const CatalogAdminView: React.FC = () => {
     () => (previewProductId ? products.find((p) => p.id === previewProductId) || null : null),
     [previewProductId, products]
   );
+
+  const getWarehouseStockInProduct = (product: Product, warehouseId: string): number => {
+    const wh = warehouses.find((w) => w.id === warehouseId);
+    return product.variants.reduce((sum, v) => {
+      const val =
+        v.stockByWarehouse?.[warehouseId] !== undefined
+          ? Number(v.stockByWarehouse[warehouseId] || 0)
+          : wh?.isDefault && (!v.stockByWarehouse || Object.keys(v.stockByWarehouse).length === 0)
+          ? Number(v.stockByBranch?.[wh.branchId] || 0)
+          : 0;
+      return sum + Math.abs(val);
+    }, 0);
+  };
+
+  const getProductBranchWarehouses = (product: Product, branchId: string) => {
+    const brWhs = warehouses.filter((w) => w.branchId === branchId);
+    const selectedIds = Array.isArray(product.warehouseIds) ? product.warehouseIds : [];
+    if (selectedIds.length > 0) {
+      const selected = brWhs.filter((w) => selectedIds.includes(w.id));
+      const historicalExtra = brWhs.filter(
+        (w) =>
+          !selectedIds.includes(w.id) &&
+          product.variants.some((v) => Math.abs(Number(v.stockByWarehouse?.[w.id] ?? 0)) > 0.0005)
+      );
+      return {
+        selected,
+        historicalExtra,
+        visible: [...selected, ...historicalExtra],
+      };
+    }
+    if (!product.branchIds.includes(branchId)) {
+      return { selected: [] as typeof brWhs, historicalExtra: [] as typeof brWhs, visible: [] as typeof brWhs };
+    }
+    const def = resolveDefaultWarehouseForBranch(warehouses, branchId);
+    const fallback = def ? [def] : brWhs.slice(0, 1);
+    return {
+      selected: fallback,
+      historicalExtra: [] as typeof brWhs,
+      visible: fallback,
+    };
+  };
 
   // Category form (create or edit)
   const [editingCatId, setEditingCatId] = useState<string | null>(null);
@@ -294,6 +349,7 @@ export const CatalogAdminView: React.FC = () => {
   };
 
   const [editingZoneId, setEditingZoneId] = useState<string | null>(null);
+  const [zonePanelView, setZonePanelView] = useState<'zones' | 'form' | 'hierarchy'>('zones');
   const [zoneBranchId, setZoneBranchId] = useState(currentBranch.id);
   const [zoneGov, setZoneGov] = useState('');
   const [zoneDist, setZoneDist] = useState('');
@@ -625,16 +681,14 @@ export const CatalogAdminView: React.FC = () => {
     const initStockByWh: Record<string, number> = {};
     warehouses.forEach((w) => {
       if (defaultBranchIds.includes(w.branchId)) {
-        initStockByWh[w.id] = defaultWhIds.includes(w.id) ? 20 : 0;
+        initStockByWh[w.id] = 0;
       }
     });
     const initStockByBranch = defaultBranchIds.reduce((acc, bId) => {
-      const sum = warehouses
-        .filter((w) => w.branchId === bId)
-        .reduce((s, w) => s + (initStockByWh[w.id] || 0), 0);
-      return { ...acc, [bId]: sum || 20 };
+      return { ...acc, [bId]: 0 };
     }, {} as Record<string, number>);
 
+    const initialVarId = `var_${Date.now().toString(36)}`;
     setEditingProduct({
       id: `prd_${Date.now().toString(36)}`,
       tenantId: currentTenant.id,
@@ -646,13 +700,13 @@ export const CatalogAdminView: React.FC = () => {
       active: true,
       variants: [
         {
-          id: `var_${Date.now().toString(36)}`,
+          id: initialVarId,
           sku: `SKU-${Math.floor(1000 + Math.random() * 9000)}`,
           barcode: uniqueBarcode,
           name: 'حبة قياسية',
           unitId: units[0]?.id || '',
-          cost: 1.0,
-          price: 1.5,
+          cost: 0,
+          price: 0,
           stockByBranch: initStockByBranch,
           stockByWarehouse: initStockByWh,
           lowStockThreshold: currentTenant.settings.lowStockDefaultThreshold,
@@ -662,29 +716,22 @@ export const CatalogAdminView: React.FC = () => {
         },
       ],
     });
+    setProductModalTab('basic');
+    setExpandedVariantId(initialVarId);
     setShowProductModal(true);
   };
 
   const addVariantToEditing = () => {
     if (!editingProduct) return;
     const uniqueBarcode = `629${Math.floor(1000000000 + Math.random() * 8999999999)}`;
-    const activeWhIds =
-      editingProduct.warehouseIds && editingProduct.warehouseIds.length > 0
-        ? editingProduct.warehouseIds
-        : editingProduct.branchIds
-            .map((bId) => resolveDefaultWarehouseForBranch(warehouses, bId)?.id)
-            .filter((id): id is string => Boolean(id));
     const initStockByWh: Record<string, number> = {};
     warehouses.forEach((w) => {
       if (editingProduct.branchIds.includes(w.branchId)) {
-        initStockByWh[w.id] = activeWhIds.includes(w.id) ? 10 : 0;
+        initStockByWh[w.id] = 0;
       }
     });
     const initStockByBranch = editingProduct.branchIds.reduce((acc, bId) => {
-      const sum = warehouses
-        .filter((w) => w.branchId === bId)
-        .reduce((s, w) => s + (initStockByWh[w.id] || 0), 0);
-      return { ...acc, [bId]: sum };
+      return { ...acc, [bId]: 0 };
     }, {} as Record<string, number>);
     const newVar: ProductVariant = {
       id: `var_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
@@ -692,8 +739,8 @@ export const CatalogAdminView: React.FC = () => {
       barcode: uniqueBarcode,
       name: 'تباين جديد',
       unitId: units[0]?.id || '',
-      cost: 1.0,
-      price: 1.5,
+      cost: 0,
+      price: 0,
       stockByBranch: initStockByBranch,
       stockByWarehouse: initStockByWh,
       lowStockThreshold: currentTenant.settings.lowStockDefaultThreshold,
@@ -702,6 +749,8 @@ export const CatalogAdminView: React.FC = () => {
       isFeatured: false,
     };
     setEditingProduct({ ...editingProduct, variants: [...editingProduct.variants, newVar] });
+    setExpandedVariantId(newVar.id);
+    setProductModalTab('variants');
   };
 
   const renderDeleteButton = (key: string, onConfirm: () => void, label = 'حذف') => {
@@ -1281,6 +1330,7 @@ export const CatalogAdminView: React.FC = () => {
     setZoneMinOrder('0');
     setZoneFreeThreshold('0');
     setZoneActive(true);
+    setZonePanelView('zones');
   };
 
   const handleSaveZone = (e: React.FormEvent) => {
@@ -1850,7 +1900,13 @@ export const CatalogAdminView: React.FC = () => {
                       return (
                         <tr key={product.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors">
                           <td className="py-3 px-4 font-bold text-slate-900 dark:text-slate-100">
-                            <div>{product.name}</div>
+                            <button
+                              type="button"
+                              onClick={() => openProductPreview(product)}
+                              className="text-right hover:text-teal-700 dark:hover:text-teal-400 transition-colors"
+                            >
+                              {product.name}
+                            </button>
                             {product.nameEn && (
                               <div dir="ltr" className="text-[11px] font-normal text-slate-400">
                                 {product.nameEn}
@@ -1881,10 +1937,11 @@ export const CatalogAdminView: React.FC = () => {
                             </span>
                           </td>
                           <td className="py-3 px-4 text-left whitespace-nowrap no-print">
-                            <div className="inline-flex items-center gap-2">
+                            <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => setPreviewProductId(product.id)}
+                                onClick={() => openProductPreview(product)}
+                                title="معاينة التباينات والمخزون"
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-300 font-semibold hover:bg-teal-100 dark:hover:bg-teal-900/50"
                               >
                                 <Eye className="w-3.5 h-3.5" />
@@ -1893,9 +1950,13 @@ export const CatalogAdminView: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setEditingProduct(structuredClone(product));
+                                  const clone = structuredClone(product);
+                                  setEditingProduct(clone);
+                                  setProductModalTab('basic');
+                                  setExpandedVariantId(clone.variants[0]?.id || null);
                                   setShowProductModal(true);
                                 }}
+                                title="تعديل المنتج والتباينات"
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
@@ -2514,244 +2575,371 @@ export const CatalogAdminView: React.FC = () => {
           TAB 4B: مناطق ورسوم التوصيل (على مستوى الفرع + الربط المحاسبي)
          ========================================================= */}
       {subTab === 'delivery_zones' && (
-        <div className={showZoneImportModal ? 'space-y-4 no-print' : 'space-y-4'}>
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-              <div className="text-xs text-slate-500">المحافظات والمراكز</div>
-              <div className="text-xl font-bold tabular-nums mt-1">
+        <div className={showZoneImportModal ? 'space-y-5 no-print' : 'space-y-5'}>
+          {/* Clean Top Summary Strip */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x lg:divide-x-reverse divide-slate-100 dark:divide-slate-800">
+            <div className="px-5 py-3.5">
+              <div className="text-[11px] font-medium text-slate-500">المحافظات / المراكز</div>
+              <div className="text-xl font-bold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
                 {effectiveHierarchy.governorates.length} / {effectiveHierarchy.districts.length}
               </div>
             </div>
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-              <div className="text-xs text-slate-500">القرى والمناطق النشطة</div>
-              <div className="text-xl font-bold tabular-nums mt-1 text-emerald-700 dark:text-emerald-400">
-                {zoneKpis.activeCount} / {zoneKpis.total}
+            <div className="px-5 py-3.5">
+              <div className="text-[11px] font-medium text-slate-500">المناطق النشطة</div>
+              <div className="text-xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5">
+                {zoneKpis.activeCount}{' '}
+                <span className="text-xs font-normal text-slate-400">/ {zoneKpis.total}</span>
               </div>
             </div>
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-              <div className="text-xs text-slate-500">متوسط رسوم التوصيل</div>
-              <div className="text-xl font-bold tabular-nums mt-1 text-teal-700 dark:text-teal-400">
+            <div className="px-5 py-3.5">
+              <div className="text-[11px] font-medium text-slate-500">متوسط رسوم التوصيل</div>
+              <div className="text-xl font-bold tabular-nums text-teal-700 dark:text-teal-400 mt-0.5">
                 {formatMoney(zoneKpis.avgFee)}
               </div>
             </div>
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-              <div className="text-xs text-slate-500">إيرادات التوصيل المحققة</div>
-              <div className="text-xl font-bold tabular-nums mt-1 text-indigo-700 dark:text-indigo-400">
+            <div className="px-5 py-3.5">
+              <div className="text-[11px] font-medium text-slate-500">إيرادات التوصيل المحققة</div>
+              <div className="text-xl font-bold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
                 {formatMoney(zoneKpis.totalDeliveryRevenue)}
               </div>
             </div>
           </div>
 
-          {/* 3-Level Parent Hierarchy Builder (Level 1 Governorates & Level 2 Districts/Cities) */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 text-xs no-print">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-bold text-sm flex items-center gap-2">
-                  <FolderTree className="w-4 h-4 text-teal-700" />
-                  <span>التقسيم الجغرافي الهرمي (المستوى 1: المحافظات ← المستوى 2: المراكز / المدن)</span>
-                </h2>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  أضف المحافظات ثم المراكز والمدن التابعة لكل محافظة، وبعدها حدّد القرى والمناطق ورسوم التوصيل في المستوى الثالث.
-                </p>
-              </div>
-              {editingParentItem && (
-                <div className="flex items-center gap-1.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1">
-                  <input
-                    type="text"
-                    value={editingParentItem.name}
-                    onChange={(e) => setEditingParentItem({ ...editingParentItem, name: e.target.value })}
-                    className="rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-bold"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleSaveParentRename}
-                    className="px-2.5 py-1 rounded bg-teal-700 text-white font-bold"
-                  >
-                    حفظ الاسم
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditingParentItem(null)}
-                    className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700"
-                  >
-                    إلغاء
-                  </button>
-                </div>
-              )}
+          {/* Segmented View Bar & Primary Action */}
+          <div className="flex flex-wrap items-center justify-between gap-3 no-print">
+            <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => setZonePanelView('zones')}
+                className={`px-3.5 py-2 rounded-lg font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                  zonePanelView === 'zones'
+                    ? 'bg-teal-700 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                <span>جدول المناطق ({filteredDeliveryZones.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setZonePanelView('hierarchy')}
+                className={`px-3.5 py-2 rounded-lg font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                  zonePanelView === 'hierarchy'
+                    ? 'bg-teal-700 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <FolderTree className="w-3.5 h-3.5" />
+                <span>المحافظات والمراكز</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setZonePanelView('form')}
+                className={`px-3.5 py-2 rounded-lg font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                  zonePanelView === 'form'
+                    ? 'bg-teal-700 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{editingZoneId ? 'تعديل المنطقة المحددة' : 'إضافة منطقة توصيل'}</span>
+              </button>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Level 1: Governorates */}
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 space-y-2.5">
-                <div className="font-bold text-slate-700 dark:text-slate-200">
-                  1. المحافظات ({effectiveHierarchy.governorates.length})
-                </div>
-                <form onSubmit={handleAddGovernorate} className="flex gap-2">
-                  <input
-                    type="text"
-                    value={newGovName}
-                    onChange={(e) => setNewGovName(e.target.value)}
-                    placeholder="اسم المحافظة الجديدة (مثال: الجيزة، حولي...)"
-                    className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5"
-                  />
-                  <button
-                    type="submit"
-                    className="px-3 py-1.5 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 shrink-0"
-                  >
-                    + محافظة
-                  </button>
-                </form>
-                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
-                  {effectiveHierarchy.governorates.map((g) => {
-                    const isSelected = g.id === selectedMgmtGovId;
-                    const distCount = effectiveHierarchy.districts.filter((d) => d.governorateId === g.id).length;
-                    return (
-                      <div
-                        key={g.id}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border cursor-pointer transition ${
-                          isSelected
-                            ? 'bg-teal-700 text-white border-teal-700'
-                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-teal-500'
-                        }`}
-                        onClick={() => {
-                          setSelectedMgmtGovId(g.id);
-                          setZoneGov(g.name);
-                          const firstDist = effectiveHierarchy.districts.find((d) => d.governorateId === g.id);
-                          if (firstDist) setZoneDist(firstDist.name);
-                        }}
-                      >
-                        <span className="font-bold">{g.name}</span>
-                        <span className={`text-[10px] ${isSelected ? 'text-teal-100' : 'text-slate-400'}`}>
-                          ({distCount})
-                        </span>
-                        <button
-                          type="button"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            setEditingParentItem({ kind: 'gov', id: g.id, name: g.name });
-                          }}
-                          className={`p-0.5 rounded ${isSelected ? 'hover:bg-teal-800' : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}
-                          title="تعديل اسم المحافظة"
-                        >
-                          <Edit3 className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            handleDeleteGovernorate(g.id);
-                          }}
-                          className={`p-0.5 rounded ${isSelected ? 'hover:bg-rose-700 text-rose-100' : 'hover:bg-rose-50 text-rose-600'}`}
-                          title="حذف المحافظة"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Level 2: Districts / Cities under Selected Governorate */}
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 space-y-2.5">
-                <div className="font-bold text-slate-700 dark:text-slate-200">
-                  2. المراكز / المدن التابعة لـ{' '}
-                  <span className="text-teal-700 dark:text-teal-400">
-                    {effectiveHierarchy.governorates.find((g) => g.id === selectedMgmtGovId)?.name || '—'}
-                  </span>
-                </div>
-                <form onSubmit={handleAddDistrict} className="flex gap-2">
-                  <input
-                    type="text"
-                    value={newDistName}
-                    onChange={(e) => setNewDistName(e.target.value)}
-                    disabled={!selectedMgmtGovId}
-                    placeholder="اسم المركز أو المدينة (مثال: السالمية، 6 أكتوبر...)"
-                    className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 disabled:opacity-50"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!selectedMgmtGovId}
-                    className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700 shrink-0 disabled:opacity-40"
-                  >
-                    + مركز / مدينة
-                  </button>
-                </form>
-                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
-                  {effectiveHierarchy.districts
-                    .filter((d) => d.governorateId === selectedMgmtGovId)
-                    .map((d) => {
-                      const parentGovName = effectiveHierarchy.governorates.find((g) => g.id === selectedMgmtGovId)?.name || '';
-                      const isSelDist = normalizeGeoLabel(zoneDist).toLowerCase() === d.name.toLowerCase();
-                      return (
-                        <div
-                          key={d.id}
-                          onClick={() => {
-                            if (parentGovName) setZoneGov(parentGovName);
-                            setZoneDist(d.name);
-                          }}
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border cursor-pointer transition ${
-                            isSelDist
-                              ? 'bg-indigo-600 text-white border-indigo-600'
-                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-500'
-                          }`}
-                        >
-                          <span className="font-bold">{d.name}</span>
-                          <button
-                            type="button"
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              setEditingParentItem({ kind: 'dist', id: d.id, name: d.name });
-                            }}
-                            className={`p-0.5 rounded ${isSelDist ? 'hover:bg-indigo-700' : 'hover:bg-slate-100 dark:hover:bg-slate-800'}`}
-                            title="تعديل"
-                          >
-                            <Edit3 className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              handleDeleteDistrict(d.id);
-                            }}
-                            className={`p-0.5 rounded ${isSelDist ? 'hover:bg-rose-700 text-rose-100' : 'hover:bg-rose-50 text-rose-600'}`}
-                            title="حذف"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </div>
-                      );
-                    })}
-                  {selectedMgmtGovId &&
-                    effectiveHierarchy.districts.filter((d) => d.governorateId === selectedMgmtGovId).length === 0 && (
-                      <span className="text-slate-400 py-1">لا توجد مراكز/مدن مضافة تحت هذه المحافظة بعد.</span>
-                    )}
-                </div>
-              </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={handleDownloadZonesTemplate}
+                className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-teal-700" />
+                <span>نموذج إكسيل</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setZoneImportError('');
+                  setZoneImportRows([]);
+                  setZoneImportFileName('');
+                  setShowZoneImportModal(true);
+                }}
+                className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Upload className="w-3.5 h-3.5 text-indigo-600" />
+                <span>استيراد</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportZonesExcel}
+                className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-700" />
+                <span>تصدير</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => printDocument()}
+                className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>طباعة</span>
+              </button>
+              {zonePanelView !== 'form' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetZoneForm();
+                    setZonePanelView('form');
+                  }}
+                  className="px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>منطقة جديدة</span>
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-            {/* Add / Edit Level-3 Village/Zone Form */}
-            <form
-              onSubmit={handleSaveZone}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 text-xs h-fit no-print"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="font-bold text-sm flex items-center gap-2">
-                  <MapPin className="w-4 h-4 text-teal-700" />
-                  <span>{editingZoneId ? 'تعديل قرية / منطقة توصيل' : '3. إضافة قرية / منطقة وتسعيرها'}</span>
-                </h2>
-                {!isSuperAdmin && (
-                  <span className="text-[11px] font-bold text-teal-700 dark:text-teal-400">
-                    {currentBranch.name}
-                  </span>
+          {/* VIEW 1: SPACIOUS HIERARCHY MANAGER */}
+          {zonePanelView === 'hierarchy' && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 text-xs no-print">
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+                <div>
+                  <h2 className="font-bold text-base text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <FolderTree className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                    <span>إدارة المحافظات والمراكز</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    اختر محافظة من العمود الأول لعرض وإدارة المراكز والمدن التابعة لها، ثم أضف القرى ورسوم التوصيل من تبويب إضافة منطقة.
+                  </p>
+                </div>
+                {editingParentItem && (
+                  <div className="flex items-center gap-2 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-1.5">
+                    <input
+                      type="text"
+                      value={editingParentItem.name}
+                      onChange={(e) => setEditingParentItem({ ...editingParentItem, name: e.target.value })}
+                      className="rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-bold"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSaveParentRename}
+                      className="px-3 py-1 rounded bg-teal-700 text-white font-bold"
+                    >
+                      حفظ
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingParentItem(null)}
+                      className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700"
+                    >
+                      إلغاء
+                    </button>
+                  </div>
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
-                <div className="col-span-2">
-                  <label className="block text-slate-500 mb-1">الفرع المختص بالتوصيل *</label>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                {/* Level 1: Governorates */}
+                <div className="space-y-3">
+                  <div className="font-bold text-sm text-slate-800 dark:text-slate-200">
+                    1. المحافظات ({effectiveHierarchy.governorates.length})
+                  </div>
+                  <form onSubmit={handleAddGovernorate} className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newGovName}
+                      onChange={(e) => setNewGovName(e.target.value)}
+                      placeholder="اسم المحافظة الجديدة..."
+                      className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2"
+                    />
+                    <button
+                      type="submit"
+                      className="px-4 py-2 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 shrink-0"
+                    >
+                      + إضافة
+                    </button>
+                  </form>
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 border-t border-b border-slate-100 dark:border-slate-800 max-h-72 overflow-y-auto">
+                    {effectiveHierarchy.governorates.map((g) => {
+                      const isSelected = g.id === selectedMgmtGovId;
+                      const distCount = effectiveHierarchy.districts.filter((d) => d.governorateId === g.id).length;
+                      return (
+                        <div
+                          key={g.id}
+                          onClick={() => {
+                            setSelectedMgmtGovId(g.id);
+                            setZoneGov(g.name);
+                            const firstDist = effectiveHierarchy.districts.find((d) => d.governorateId === g.id);
+                            if (firstDist) setZoneDist(firstDist.name);
+                          }}
+                          className={`flex items-center justify-between gap-2 px-3 py-2.5 cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-teal-50 dark:bg-teal-950/40 text-teal-900 dark:text-teal-200'
+                              : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold">{g.name}</span>
+                            <span className="text-[11px] text-slate-400 mr-2 tabular-nums">
+                              {distCount} مركز
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setEditingParentItem({ kind: 'gov', id: g.id, name: g.name });
+                              }}
+                              className="p-1.5 rounded text-slate-500 hover:bg-white dark:hover:bg-slate-800"
+                              title="تعديل"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                handleDeleteGovernorate(g.id);
+                              }}
+                              className="p-1.5 rounded text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                              title="حذف"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {effectiveHierarchy.governorates.length === 0 && (
+                      <div className="py-8 text-center text-slate-400">لا توجد محافظات مضافة بعد.</div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Level 2: Districts / Cities */}
+                <div className="space-y-3">
+                  <div className="font-bold text-sm text-slate-800 dark:text-slate-200">
+                    2. مراكز ومدن:{' '}
+                    <span className="text-teal-700 dark:text-teal-400">
+                      {effectiveHierarchy.governorates.find((g) => g.id === selectedMgmtGovId)?.name || 'اختر محافظة'}
+                    </span>
+                  </div>
+                  <form onSubmit={handleAddDistrict} className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newDistName}
+                      onChange={(e) => setNewDistName(e.target.value)}
+                      disabled={!selectedMgmtGovId}
+                      placeholder="اسم المركز أو المدينة..."
+                      className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 disabled:opacity-50"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!selectedMgmtGovId}
+                      className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-teal-700 text-white font-semibold hover:bg-slate-800 shrink-0 disabled:opacity-40"
+                    >
+                      + إضافة
+                    </button>
+                  </form>
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 border-t border-b border-slate-100 dark:border-slate-800 max-h-72 overflow-y-auto">
+                    {effectiveHierarchy.districts
+                      .filter((d) => d.governorateId === selectedMgmtGovId)
+                      .map((d) => {
+                        const parentGovName =
+                          effectiveHierarchy.governorates.find((g) => g.id === selectedMgmtGovId)?.name || '';
+                        const zoneCount = scopedDeliveryZones.filter(
+                          (z) =>
+                            normalizeGeoLabel(z.governorate || '').toLowerCase() === parentGovName.toLowerCase() &&
+                            normalizeGeoLabel(z.district || '').toLowerCase() === d.name.toLowerCase()
+                        ).length;
+                        return (
+                          <div
+                            key={d.id}
+                            className="flex items-center justify-between gap-2 px-3 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                          >
+                            <div>
+                              <span className="font-bold text-slate-800 dark:text-slate-200">{d.name}</span>
+                              <span className="text-[11px] text-slate-400 mr-2 tabular-nums">
+                                {zoneCount} منطقة
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (parentGovName) setZoneGov(parentGovName);
+                                  setZoneDist(d.name);
+                                  setEditingZoneId(null);
+                                  setZonePanelView('form');
+                                }}
+                                className="px-2 py-1 rounded text-[11px] font-semibold text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/30"
+                              >
+                                + منطقة
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingParentItem({ kind: 'dist', id: d.id, name: d.name })}
+                                className="p-1.5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                title="تعديل"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteDistrict(d.id)}
+                                className="p-1.5 rounded text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                                title="حذف"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    {selectedMgmtGovId &&
+                      effectiveHierarchy.districts.filter((d) => d.governorateId === selectedMgmtGovId).length === 0 && (
+                        <div className="py-8 text-center text-slate-400">
+                          لا توجد مراكز مضافة تحت هذه المحافظة بعد.
+                        </div>
+                      )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* VIEW 2: FOCUSED ADD / EDIT DELIVERY ZONE FORM */}
+          {zonePanelView === 'form' && (
+            <form
+              onSubmit={handleSaveZone}
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 max-w-3xl space-y-5 text-xs no-print"
+            >
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+                <div>
+                  <h2 className="font-bold text-base text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <MapPin className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                    <span>{editingZoneId ? 'تعديل منطقة توصيل' : 'إضافة قرية / منطقة توصيل جديدة'}</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    حدد الفرع والموقع الجغرافي ثم أدخل رسوم التوصيل والحدود الخاصة بالمنطقة.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={resetZoneForm}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  العودة للجدول
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1">
+                    الفرع المختص بالتوصيل *
+                  </label>
                   <select
                     value={isSuperAdmin ? zoneBranchId : currentBranch.id}
                     disabled={!isSuperAdmin}
@@ -2767,7 +2955,9 @@ export const CatalogAdminView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-slate-500 mb-1">المحافظة (المستوى 1) *</label>
+                  <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1">
+                    المحافظة *
+                  </label>
                   <select
                     required
                     value={zoneGov}
@@ -2780,7 +2970,7 @@ export const CatalogAdminView: React.FC = () => {
                         : undefined;
                       setZoneDist(firstD?.name || '');
                     }}
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2"
                   >
                     <option value="">-- اختر المحافظة --</option>
                     {effectiveHierarchy.governorates.map((g) => (
@@ -2792,12 +2982,14 @@ export const CatalogAdminView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-slate-500 mb-1">المركز / المدينة (المستوى 2) *</label>
+                  <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1">
+                    المركز / المدينة *
+                  </label>
                   <select
                     required
                     value={zoneDist}
                     onChange={(e) => setZoneDist(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2"
                   >
                     <option value="">-- اختر المركز / المدينة --</option>
                     {(() => {
@@ -2816,8 +3008,24 @@ export const CatalogAdminView: React.FC = () => {
                   </select>
                 </div>
 
+                <div className="sm:col-span-2">
+                  <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1">
+                    اسم القرية / المنطقة *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={zoneName}
+                    onChange={(e) => setZoneName(e.target.value)}
+                    placeholder="مثال: حي الروضة / قرية كذا"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2"
+                  />
+                </div>
+
                 <div>
-                  <label className="block text-slate-500 mb-1">كود القرية / المنطقة</label>
+                  <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1">
+                    كود المنطقة (اختياري)
+                  </label>
                   <input
                     type="text"
                     value={zoneCode}
@@ -2826,20 +3034,11 @@ export const CatalogAdminView: React.FC = () => {
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono-tabular"
                   />
                 </div>
-                <div>
-                  <label className="block text-slate-500 mb-1">القرية / المنطقة (المستوى 3) *</label>
-                  <input
-                    type="text"
-                    required
-                    value={zoneName}
-                    onChange={(e) => setZoneName(e.target.value)}
-                    placeholder="مثال: قرية كذا / حي كذا"
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2"
-                  />
-                </div>
 
                 <div>
-                  <label className="block text-slate-500 mb-1">رسوم التوصيل ({currentTenant.settings.currency}) *</label>
+                  <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1">
+                    رسوم التوصيل ({currentTenant.settings.currency}) *
+                  </label>
                   <input
                     type="number"
                     step="any"
@@ -2850,8 +3049,11 @@ export const CatalogAdminView: React.FC = () => {
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 tabular-nums font-bold"
                   />
                 </div>
+
                 <div>
-                  <label className="block text-slate-500 mb-1">مدة التوصيل (دقيقة)</label>
+                  <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1">
+                    المدة التقديرية (دقيقة)
+                  </label>
                   <input
                     type="number"
                     min="5"
@@ -2863,7 +3065,9 @@ export const CatalogAdminView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-slate-500 mb-1">الحد الأدنى للطلب</label>
+                  <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1">
+                    الحد الأدنى للطلب
+                  </label>
                   <input
                     type="number"
                     step="any"
@@ -2874,8 +3078,11 @@ export const CatalogAdminView: React.FC = () => {
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 tabular-nums"
                   />
                 </div>
+
                 <div>
-                  <label className="block text-slate-500 mb-1">حد التوصيل المجاني</label>
+                  <label className="block text-slate-600 dark:text-slate-400 font-semibold mb-1">
+                    حد التوصيل المجاني
+                  </label>
                   <input
                     type="number"
                     step="any"
@@ -2887,130 +3094,84 @@ export const CatalogAdminView: React.FC = () => {
                   />
                 </div>
 
-                <div className="col-span-2 rounded-lg border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 px-3 py-2 flex items-start gap-2">
-                  <Lock className="w-3.5 h-3.5 text-indigo-700 dark:text-indigo-400 shrink-0 mt-0.5" />
-                  <div className="min-w-0">
-                    <div className="font-bold text-indigo-900 dark:text-indigo-200">
-                      ربط محاسبي تلقائي ومحمي ({protectedDeliveryAccount.code})
-                    </div>
-                    <div className="text-[11px] text-indigo-700 dark:text-indigo-300">
-                      {protectedDeliveryAccount.name} — مربوط آلياً مع جميع القرى والمناطق ولا يمكن فك ارتباطه.
-                    </div>
-                  </div>
-                </div>
-
-                <label className="col-span-2 flex items-center gap-2 pt-1 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={zoneActive}
-                    onChange={(e) => setZoneActive(e.target.checked)}
-                    className="rounded border-slate-300 text-teal-700"
-                  />
-                  <span className="font-semibold text-slate-700 dark:text-slate-300">
-                    القرية/المنطقة نشطة ومتاحة للعملاء في المتجر الإلكتروني
+                <div className="sm:col-span-2 flex items-center gap-2 text-slate-500 pt-4">
+                  <Lock className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <span>
+                    مرتبط آلياً بحساب <strong className="font-mono-tabular text-slate-700 dark:text-slate-300">{protectedDeliveryAccount.code}</strong> ({protectedDeliveryAccount.name})
                   </span>
-                </label>
+                </div>
               </div>
 
-              <div className="flex gap-2 pt-1">
+              <label className="flex items-center gap-2 cursor-pointer select-none pt-1">
+                <input
+                  type="checkbox"
+                  checked={zoneActive}
+                  onChange={(e) => setZoneActive(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-700"
+                />
+                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  المنطقة نشطة ومتاحة للعملاء في المتجر الإلكتروني
+                </span>
+              </label>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={resetZoneForm}
+                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  إلغاء
+                </button>
                 <button
                   type="submit"
-                  className="flex-1 py-2 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 inline-flex items-center justify-center gap-1.5"
+                  className="px-6 py-2 rounded-lg bg-teal-700 text-white font-bold hover:bg-teal-800 inline-flex items-center gap-1.5"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  <span>{editingZoneId ? 'حفظ التعديلات' : 'حفظ القرية / المنطقة'}</span>
+                  <span>{editingZoneId ? 'حفظ التعديلات' : 'حفظ المنطقة'}</span>
                 </button>
-                {editingZoneId && (
-                  <button
-                    type="button"
-                    onClick={resetZoneForm}
-                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700"
-                  >
-                    إلغاء
-                  </button>
-                )}
               </div>
             </form>
+          )}
 
-            {/* Delivery Zones Table & Actions */}
-            <div className="lg:col-span-2 space-y-3">
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-2.5 no-print">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0 text-xs">
-                    <div className="relative flex-1 min-w-[160px] max-w-xs">
-                      <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="text"
-                        value={zoneSearch}
-                        onChange={(e) => setZoneSearch(e.target.value)}
-                        placeholder="بحث بالمحافظة أو المركز أو القرية..."
-                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
-                      />
-                    </div>
-                    {isSuperAdmin && (
-                      <select
-                        value={zoneBranchFilter}
-                        onChange={(e) => setZoneBranchFilter(e.target.value)}
-                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
-                      >
-                        <option value="all">كل الفروع</option>
-                        {branches.map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {b.name}
-                          </option>
-                        ))}
-                      </select>
-                    )}
+          {/* VIEW 3 (DEFAULT): FULL-WIDTH SPACIOUS DELIVERY ZONES TABLE */}
+          {zonePanelView === 'zones' && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              {/* Filter Bar inside Table Surface */}
+              <div className="p-4 border-b border-slate-100 dark:border-slate-800 space-y-3 no-print">
+                <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                  <div className="relative flex-1 min-w-[200px] max-w-sm">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={zoneSearch}
+                      onChange={(e) => setZoneSearch(e.target.value)}
+                      placeholder="بحث بالمحافظة أو المركز أو القرية أو الكود..."
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-9 pl-3 py-2"
+                    />
+                  </div>
+                  {isSuperAdmin && (
                     <select
-                      value={zoneStatusFilter}
-                      onChange={(e) => setZoneStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
-                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
+                      value={zoneBranchFilter}
+                      onChange={(e) => setZoneBranchFilter(e.target.value)}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2"
                     >
-                      <option value="all">كل الحالات</option>
-                      <option value="active">نشطة فقط</option>
-                      <option value="inactive">متوقفة فقط</option>
+                      <option value="all">كل الفروع</option>
+                      {branches.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
                     </select>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <button
-                      type="button"
-                      onClick={handleDownloadZonesTemplate}
-                      className="px-2.5 py-1.5 rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/30 text-teal-800 dark:text-teal-300 font-semibold inline-flex items-center gap-1 hover:bg-teal-100"
-                    >
-                      <FileSpreadsheet className="w-3.5 h-3.5" />
-                      <span>نموذج إكسيل</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setZoneImportError('');
-                        setZoneImportRows([]);
-                        setZoneImportFileName('');
-                        setShowZoneImportModal(true);
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold inline-flex items-center gap-1 hover:bg-indigo-700"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>استيراد إكسيل</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportZonesExcel}
-                      className="px-2.5 py-1.5 rounded-lg bg-teal-700 text-white font-semibold inline-flex items-center gap-1 hover:bg-teal-800"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>تصدير إكسيل</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => printDocument()}
-                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-semibold inline-flex items-center gap-1 hover:bg-slate-50"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      <span>طباعة</span>
-                    </button>
-                  </div>
+                  )}
+                  <select
+                    value={zoneStatusFilter}
+                    onChange={(e) => setZoneStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2"
+                  >
+                    <option value="all">كل الحالات</option>
+                    <option value="active">نشطة فقط</option>
+                    <option value="inactive">متوقفة فقط</option>
+                  </select>
                 </div>
 
                 <CascadingGeoPicker
@@ -3025,139 +3186,139 @@ export const CatalogAdminView: React.FC = () => {
                 />
               </div>
 
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-right text-xs">
-                    <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+              <div className="overflow-x-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <tr>
+                      <th className="py-3 px-4">القرية / المنطقة</th>
+                      <th className="py-3 px-4">المحافظة / المركز</th>
+                      <th className="py-3 px-4">الفرع</th>
+                      <th className="py-3 px-4">رسوم التوصيل</th>
+                      <th className="py-3 px-4">المدة والحدود</th>
+                      <th className="py-3 px-4">الأداء المحقق</th>
+                      <th className="py-3 px-4">الحالة</th>
+                      <th className="py-3 px-4 no-print">إجراءات</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {filteredDeliveryZones.length === 0 ? (
                       <tr>
-                        <th className="py-2.5 px-3">القرية / المنطقة (المستوى 3)</th>
-                        <th className="py-2.5 px-3">المحافظة / المركز</th>
-                        <th className="py-2.5 px-3">الفرع</th>
-                        <th className="py-2.5 px-3">رسوم التوصيل</th>
-                        <th className="py-2.5 px-3">المدة / الحدود</th>
-                        <th className="py-2.5 px-3">الربط المحاسبي</th>
-                        <th className="py-2.5 px-3">الأداء المحقق</th>
-                        <th className="py-2.5 px-3">الحالة</th>
-                        <th className="py-2.5 px-3 no-print">إجراءات</th>
+                        <td colSpan={8} className="py-12 text-center text-slate-400">
+                          لا توجد مناطق توصيل مطابقة للبحث أو الفلتر المحدد.
+                        </td>
                       </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {filteredDeliveryZones.length === 0 ? (
-                        <tr>
-                          <td colSpan={9} className="py-8 text-center text-slate-400">
-                            لا توجد مناطق توصيل مطابقة للبحث أو الفلتر المحدد.
-                          </td>
-                        </tr>
-                      ) : (
-                        filteredDeliveryZones.map((z) => {
-                          const br = branches.find((b) => b.id === z.branchId);
-                          const metrics = getZoneMetrics(z);
-                          return (
-                            <tr key={z.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                              <td className="py-2.5 px-3">
-                                <div className="font-bold text-slate-900 dark:text-slate-100">
-                                  {getZoneVillageName(z)}
+                    ) : (
+                      filteredDeliveryZones.map((z) => {
+                        const br = branches.find((b) => b.id === z.branchId);
+                        const metrics = getZoneMetrics(z);
+                        return (
+                          <tr key={z.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                            <td className="py-3 px-4">
+                              <div className="font-bold text-slate-900 dark:text-slate-100">
+                                {getZoneVillageName(z)}
+                              </div>
+                              {z.code && (
+                                <div className="text-[11px] font-mono-tabular text-slate-400 mt-0.5">{z.code}</div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
+                              <div className="font-semibold">{z.governorate || '—'}</div>
+                              <div className="text-[11px] text-slate-400">{z.district || '—'}</div>
+                            </td>
+                            <td className="py-3 px-4 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                              {br?.name || z.branchId}
+                            </td>
+                            <td className="py-3 px-4 font-extrabold tabular-nums text-teal-700 dark:text-teal-400 whitespace-nowrap">
+                              {formatMoney(z.fee)}
+                            </td>
+                            <td className="py-3 px-4 text-[11px] text-slate-500">
+                              <div>~{z.estimatedMinutes} دقيقة</div>
+                              {(Number(z.minOrderAmount || 0) > 0 ||
+                                Number(z.freeDeliveryThreshold || 0) > 0) && (
+                                <div className="text-[11px] text-slate-400 mt-0.5 flex flex-wrap gap-x-2">
+                                  {Number(z.minOrderAmount || 0) > 0 && (
+                                    <span>أدنى: {formatMoney(Number(z.minOrderAmount))}</span>
+                                  )}
+                                  {Number(z.freeDeliveryThreshold || 0) > 0 && (
+                                    <span className="text-emerald-600 dark:text-emerald-400">
+                                      مجاني ≥ {formatMoney(Number(z.freeDeliveryThreshold))}
+                                    </span>
+                                  )}
                                 </div>
-                                {z.code && (
-                                  <div className="text-[11px] font-mono-tabular text-slate-400">{z.code}</div>
-                                )}
-                              </td>
-                              <td className="py-2.5 px-3 text-[11px] text-slate-600 dark:text-slate-300">
-                                <div className="font-semibold">{z.governorate || '—'}</div>
-                                <div className="text-slate-400">{z.district || '—'}</div>
-                              </td>
-                              <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
-                                {br?.name || z.branchId}
-                              </td>
-                              <td className="py-2.5 px-3 font-extrabold tabular-nums text-teal-700 dark:text-teal-400">
-                                {formatMoney(z.fee)}
-                              </td>
-                              <td className="py-2.5 px-3 text-[11px] text-slate-500">
-                                <div>~{z.estimatedMinutes} دقيقة</div>
-                                {(Number(z.minOrderAmount || 0) > 0 ||
-                                  Number(z.freeDeliveryThreshold || 0) > 0) && (
-                                  <div className="text-[10px] text-slate-400 mt-0.5 space-x-2 space-x-reverse">
-                                    {Number(z.minOrderAmount || 0) > 0 && (
-                                      <span>أدنى: {formatMoney(Number(z.minOrderAmount))}</span>
-                                    )}
-                                    {Number(z.freeDeliveryThreshold || 0) > 0 && (
-                                      <span className="text-emerald-600 dark:text-emerald-400">
-                                        مجاني ≥ {formatMoney(Number(z.freeDeliveryThreshold))}
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
-                              </td>
-                              <td className="py-2.5 px-3 text-[11px]">
-                                <div className="inline-flex items-center gap-1 font-mono-tabular font-bold text-indigo-700 dark:text-indigo-400">
-                                  <Lock className="w-3 h-3" />
-                                  <span>{protectedDeliveryAccount.code}</span>
-                                </div>
-                                <div className="text-slate-500 truncate max-w-[140px]">
-                                  {protectedDeliveryAccount.name}
-                                </div>
-                              </td>
-                              <td className="py-2.5 px-3 text-[11px]">
-                                <div className="font-bold tabular-nums">{formatMoney(metrics.revenue)}</div>
-                                <div className="text-slate-400">{metrics.ordersCount} طلب</div>
-                              </td>
-                              <td className="py-2.5 px-3">
+                              )}
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              <div className="font-bold tabular-nums">{formatMoney(metrics.revenue)}</div>
+                              <div className="text-[11px] text-slate-400">{metrics.ordersCount} طلب</div>
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  upsertStoreDeliveryZone({
+                                    ...z,
+                                    active: z.active === false,
+                                    updatedAt: new Date().toISOString(),
+                                  })
+                                }
+                                className={`text-[11px] font-bold hover:underline ${
+                                  z.active !== false
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-rose-600'
+                                }`}
+                              >
+                                {z.active !== false ? 'نشط' : 'متوقف'}
+                              </button>
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap no-print">
+                              <div className="flex items-center gap-3">
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    upsertStoreDeliveryZone({
-                                      ...z,
-                                      active: z.active === false,
-                                      updatedAt: new Date().toISOString(),
-                                    })
-                                  }
-                                  className={`text-[11px] font-bold hover:underline ${
-                                    z.active !== false
-                                      ? 'text-emerald-700 dark:text-emerald-400'
-                                      : 'text-rose-600'
-                                  }`}
+                                  onClick={() => {
+                                    setEditingZoneId(z.id);
+                                    setZoneBranchId(z.branchId);
+                                    setZoneGov(z.governorate || '');
+                                    setZoneDist(z.district || '');
+                                    setZoneCode(z.code || '');
+                                    setZoneName(getZoneVillageName(z));
+                                    setZoneFee(String(z.fee));
+                                    setZoneMins(String(z.estimatedMinutes));
+                                    setZoneMinOrder(String(z.minOrderAmount || 0));
+                                    setZoneFreeThreshold(String(z.freeDeliveryThreshold || 0));
+                                    setZoneActive(z.active !== false);
+                                    setZonePanelView('form');
+                                  }}
+                                  className="text-teal-700 dark:text-teal-400 font-semibold hover:underline inline-flex items-center gap-1"
                                 >
-                                  {z.active !== false ? 'نشط' : 'متوقف'}
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                  <span>تعديل</span>
                                 </button>
-                              </td>
-                              <td className="py-2.5 px-3 no-print">
-                                <div className="flex items-center gap-3">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setEditingZoneId(z.id);
-                                      setZoneBranchId(z.branchId);
-                                      setZoneGov(z.governorate || '');
-                                      setZoneDist(z.district || '');
-                                      setZoneCode(z.code || '');
-                                      setZoneName(getZoneVillageName(z));
-                                      setZoneFee(String(z.fee));
-                                      setZoneMins(String(z.estimatedMinutes));
-                                      setZoneMinOrder(String(z.minOrderAmount || 0));
-                                      setZoneFreeThreshold(String(z.freeDeliveryThreshold || 0));
-                                      setZoneActive(z.active !== false);
-                                    }}
-                                    className="text-teal-700 dark:text-teal-400 font-semibold hover:underline inline-flex items-center gap-1"
-                                  >
-                                    <Edit3 className="w-3.5 h-3.5" />
-                                    <span>تعديل</span>
-                                  </button>
-                                  {renderDeleteButton(`dz_${z.id}`, () => {
-                                    deleteStoreDeliveryZone(z.id);
-                                    if (editingZoneId === z.id) resetZoneForm();
-                                  })}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+                                {renderDeleteButton(`dz_${z.id}`, () => {
+                                  deleteStoreDeliveryZone(z.id);
+                                  if (editingZoneId === z.id) resetZoneForm();
+                                })}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              <div className="px-4 py-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-500">
+                <span>
+                  إجمالي المعروض: <strong className="tabular-nums text-slate-700 dark:text-slate-200">{filteredDeliveryZones.length}</strong> منطقة توصيل
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Lock className="w-3 h-3 text-indigo-600 dark:text-indigo-400" />
+                  <span>
+                    مربوط آلياً بالحساب المحاسبي <strong className="font-mono-tabular">{protectedDeliveryAccount.code}</strong> ({protectedDeliveryAccount.name})
+                  </span>
+                </span>
               </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -3638,584 +3799,1154 @@ export const CatalogAdminView: React.FC = () => {
         </div>
       )}
 
-      {/* Product Preview & Variants Modal */}
-      {activePreviewProduct && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-2.5 sm:p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-5xl max-h-[92dvh] flex flex-col overflow-hidden shadow-xl">
-            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="font-bold text-sm sm:text-base text-slate-900 dark:text-slate-100 truncate">
-                    معاينة المنتج: {activePreviewProduct.name}
+      {/* Product Preview & Print Sheet (Compact High-Density Table for 50+ Variants & Clean Printing) */}
+      {activePreviewProduct && (() => {
+        const previewCatName = categories.find((c) => c.id === activePreviewProduct.categoryId)?.name || '—';
+        const previewBranches = scopedBranches.filter((b) =>
+          activePreviewProduct.branchIds.includes(b.id)
+        );
+        const previewAuthorizedWhs = previewBranches.flatMap(
+          (b) => getProductBranchWarehouses(activePreviewProduct, b.id).selected
+        );
+        const previewTotalStock = roundQty(
+          activePreviewProduct.variants.reduce(
+            (sum, v) =>
+              sum +
+              previewBranches.reduce((bSum, b) => bSum + Number(v.stockByBranch[b.id] ?? 0), 0),
+            0
+          )
+        );
+        const previewLowVariantsCount = activePreviewProduct.variants.filter((v) =>
+          previewBranches.some((b) => Number(v.stockByBranch[b.id] ?? 0) <= v.lowStockThreshold)
+        ).length;
+
+        const qPreview = previewVarSearch.trim().toLowerCase();
+        const filteredPreviewVariants = activePreviewProduct.variants.filter((v) => {
+          if (!qPreview) return true;
+          const unitShort = units.find((u) => u.id === v.unitId)?.shortName || '';
+          return (
+            (v.name || '').toLowerCase().includes(qPreview) ||
+            (v.barcode || '').toLowerCase().includes(qPreview) ||
+            (v.sku || '').toLowerCase().includes(qPreview) ||
+            (v.pluCode || '').toLowerCase().includes(qPreview) ||
+            unitShort.toLowerCase().includes(qPreview)
+          );
+        });
+
+        const filteredStockTotal = roundQty(
+          filteredPreviewVariants.reduce(
+            (sum, v) =>
+              sum +
+              previewBranches.reduce((bSum, b) => bSum + Number(v.stockByBranch[b.id] ?? 0), 0),
+            0
+          )
+        );
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-2 sm:p-4 print-modal-backdrop">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-6xl max-h-[94dvh] flex flex-col overflow-hidden shadow-xl print-modal-card print:text-black">
+              {/* Screen Top Bar */}
+              <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/80 dark:bg-slate-950/60 no-print shrink-0">
+                <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100 truncate">
+                    {activePreviewProduct.name}
                   </h3>
+                  {activePreviewProduct.nameEn && (
+                    <span dir="ltr" className="text-xs text-slate-400 truncate">
+                      ({activePreviewProduct.nameEn})
+                    </span>
+                  )}
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                  <span className="text-xs text-slate-500 dark:text-slate-400">{previewCatName}</span>
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
                   <span
-                    className={`text-xs font-semibold ${
-                      activePreviewProduct.active ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-400'
+                    className={`text-xs font-bold ${
+                      activePreviewProduct.active
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-slate-400'
                     }`}
                   >
-                    ({activePreviewProduct.active ? 'نشط' : 'متوقف'})
+                    {activePreviewProduct.active ? 'نشط' : 'متوقف'}
                   </span>
                 </div>
-                <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                  الفئة: {categories.find((c) => c.id === activePreviewProduct.categoryId)?.name || '—'} · الفروع:{' '}
-                  {scopedBranches
-                    .filter((b) => activePreviewProduct.branchIds.includes(b.id))
-                    .map((b) => b.name)
-                    .join('، ') || '—'}
-                </div>
-                <div className="text-[11px] text-teal-700 dark:text-teal-400 mt-0.5 truncate">
-                  المخازن المحددة:{' '}
-                  {warehouses
-                    .filter(
-                      (w) =>
-                        scopedBranches.some((b) => b.id === w.branchId) &&
-                        (activePreviewProduct.warehouseIds?.includes(w.id) ||
-                          (!activePreviewProduct.warehouseIds?.length &&
-                            activePreviewProduct.branchIds.includes(w.branchId) &&
-                            w.isDefault))
-                    )
-                    .map((w) => w.name)
-                    .join('، ') || '—'}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPreviewProductId(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-4 sm:p-5 overflow-y-auto space-y-4 text-xs">
-              <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs text-right">
-                    <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
-                      <tr>
-                        <th className="py-2.5 px-3 whitespace-nowrap">التباين</th>
-                        <th className="py-2.5 px-3 whitespace-nowrap">الوحدة</th>
-                        <th className="py-2.5 px-3 whitespace-nowrap">الباركود</th>
-                        <th className="py-2.5 px-3 whitespace-nowrap">SKU</th>
-                        <th className="py-2.5 px-3 whitespace-nowrap">التكلفة</th>
-                        <th className="py-2.5 px-3 whitespace-nowrap">السعر</th>
-                        <th className="py-2.5 px-3 whitespace-nowrap">هامش الربح</th>
-                        <th className="py-2.5 px-3 whitespace-nowrap">عمولة المندوب</th>
-                        <th className="py-2.5 px-3 whitespace-nowrap">المخزون (حسب الفرع)</th>
-                        <th className="py-2.5 px-3 text-left whitespace-nowrap no-print">إجراء</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {activePreviewProduct.variants.map((v) => {
-                        const unitName = units.find((u) => u.id === v.unitId)?.shortName || '—';
-                        const margin = v.price - v.cost;
-                        const marginPct = v.price > 0 ? (margin / v.price) * 100 : 0;
-                        const activeBranches = scopedBranches.filter((b) => activePreviewProduct.branchIds.includes(b.id));
-                        return (
-                          <tr key={v.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                            <td className="py-2.5 px-3 font-semibold whitespace-nowrap">
-                              <div>{v.name}</div>
-                              {v.isWeighable && (
-                                <div className="text-[11px] text-teal-700 dark:text-teal-400 font-mono-tabular">
-                                  ميزان إلكتروني · PLU: {v.pluCode || '—'}
-                                </div>
-                              )}
-                            </td>
-                            <td className="py-2.5 px-3 text-slate-500 whitespace-nowrap">{unitName}</td>
-                            <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap">{v.barcode}</td>
-                            <td className="py-2.5 px-3 font-mono-tabular text-slate-500 whitespace-nowrap">{v.sku}</td>
-                            <td className="py-2.5 px-3 tabular-nums whitespace-nowrap">{formatMoney(v.cost)}</td>
-                            <td className="py-2.5 px-3 tabular-nums font-bold text-teal-700 dark:text-teal-400 whitespace-nowrap">
-                              {formatMoney(v.price)}
-                            </td>
-                            <td className="py-2.5 px-3 tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-                              {formatMoney(margin)} ({marginPct.toFixed(0)}%)
-                            </td>
-                            <td className="py-2.5 px-3 tabular-nums font-semibold text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
-                              {(v.salesRepCommission || 0) > 0 ? formatMoney(v.salesRepCommission || 0) : '—'}
-                            </td>
-                            <td className="py-2.5 px-3 tabular-nums text-[11px] min-w-[220px]">
-                              <div className="space-y-1">
-                                {activeBranches.map((b) => {
-                                  const qty = v.stockByBranch[b.id] ?? 0;
-                                  const isLow = qty <= v.lowStockThreshold;
-                                  const brWhs = warehouses.filter((w) => w.branchId === b.id);
-                                  return (
-                                    <div key={b.id} className="flex flex-col gap-0.5">
-                                      <span className={isLow ? 'text-amber-600 font-bold' : 'text-slate-800 dark:text-slate-200 font-semibold'}>
-                                        {b.code}: {qty}
-                                      </span>
-                                      {brWhs.length > 0 && (
-                                        <div className="flex flex-wrap gap-x-2 text-[11px] text-slate-500 dark:text-slate-400 pr-1.5">
-                                          {brWhs.map((w) => {
-                                            const wQty = v.stockByWarehouse?.[w.id] ?? (w.isDefault ? qty : 0);
-                                            return (
-                                              <span key={w.id}>
-                                                {w.code}: <span className="font-mono-tabular">{wQty}</span>
-                                              </span>
-                                            );
-                                          })}
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </td>
-                            <td className="py-2.5 px-3 text-left whitespace-nowrap no-print">
-                              <button
-                                type="button"
-                                onClick={() => deleteVariantSafely(activePreviewProduct.id, v.id)}
-                                disabled={activePreviewProduct.variants.length <= 1}
-                                title="حذف هذا التباين دون المساس بباركود الباقي"
-                                className="text-rose-600 hover:underline disabled:opacity-30 inline-flex items-center gap-1 font-semibold"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                                <span>حذف</span>
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-
-            <div className="px-4 sm:px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 no-print">
-              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => printDocument()}
-                  className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  onClick={() => setPreviewProductId(null)}
+                  aria-label="إغلاق المعاينة"
+                  className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
                 >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>طباعة</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const clone = structuredClone(activePreviewProduct);
-                    setPreviewProductId(null);
-                    setEditingProduct(clone);
-                    setShowProductModal(true);
-                  }}
-                  className="px-3.5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center gap-1.5 hover:bg-teal-800"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />
-                  <span>تعديل المنتج والتباينات</span>
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setPreviewProductId(null)}
-                className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-slate-700 text-white text-xs font-semibold"
-              >
-                إغلاق
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
-      {/* Product & Variants Editor Modal */}
-      {showProductModal && editingProduct && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2.5 sm:p-4 no-print">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-3xl max-h-[92dvh] flex flex-col overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <h3 className="font-bold text-sm">بيانات المنتج والتباينات والباركود المستقل</h3>
-              <button type="button" onClick={() => setShowProductModal(false)}>
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto space-y-4 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div>
-                  <label className="block font-semibold mb-1">اسم المنتج (عربي)</label>
-                  <input
-                    type="text"
-                    value={editingProduct.name}
-                    onChange={(e) => setEditingProduct({ ...editingProduct, name: e.target.value })}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold mb-1">الاسم بالإنجليزية (Product EN)</label>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={editingProduct.nameEn || ''}
-                    onChange={(e) => setEditingProduct({ ...editingProduct, nameEn: e.target.value })}
-                    placeholder="Product English Name"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold mb-1">الفئة</label>
-                  <select
-                    value={editingProduct.categoryId}
-                    onChange={(e) => setEditingProduct({ ...editingProduct, categoryId: e.target.value })}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-                  >
-                    {categories.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="flex items-end pb-2">
-                  <label className="flex items-center gap-2 cursor-pointer font-semibold">
-                    <input
-                      type="checkbox"
-                      checked={editingProduct.active}
-                      onChange={(e) => setEditingProduct({ ...editingProduct, active: e.target.checked })}
-                    />
-                    <span>المنتج نشط في شاشة البيع</span>
-                  </label>
-                </div>
-              </div>
-
-              <div className="space-y-3 bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-xl p-3">
-                <div>
-                  <label className="block font-bold text-slate-800 dark:text-slate-200 mb-1.5">
-                    {isSuperAdmin ? 'الأفرع والمخازن المرتبطة بالمنتج' : 'الفرع والمخازن المخوّلة'}
-                  </label>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
-                    حدد الفرع والمخازن التي يتوفر ويُباع/يُخزن فيها هذا المنتج، ثم عدّل رصيد كل مخزن أسفل كل تباين.
-                  </p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                    {scopedBranches.map((b) => {
-                      const branchChecked = editingProduct.branchIds.includes(b.id);
-                      const branchWhs = warehouses.filter((w) => w.branchId === b.id);
-                      const currentWhIds = editingProduct.warehouseIds || [];
-                      return (
-                        <div
-                          key={b.id}
-                          className={`rounded-lg border p-2.5 transition-colors ${
-                            branchChecked
-                              ? 'border-teal-300 dark:border-teal-800 bg-white dark:bg-slate-900'
-                              : 'border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-900/40 opacity-75'
-                          }`}
-                        >
-                          <label className="flex items-center gap-2 cursor-pointer font-bold text-slate-900 dark:text-slate-100">
-                            <input
-                              type="checkbox"
-                              checked={branchChecked}
-                              className="accent-teal-700"
-                              onChange={() => {
-                                const nextBranchIds = branchChecked
-                                  ? editingProduct.branchIds.filter((x) => x !== b.id)
-                                  : [...editingProduct.branchIds, b.id];
-                                const brWhIds = branchWhs.map((w) => w.id);
-                                const defWh = resolveDefaultWarehouseForBranch(warehouses, b.id);
-                                let nextWhIds = branchChecked
-                                  ? currentWhIds.filter((id) => !brWhIds.includes(id))
-                                  : Array.from(new Set([...currentWhIds, ...(defWh ? [defWh.id] : brWhIds)]));
-                                setEditingProduct({
-                                  ...editingProduct,
-                                  branchIds: nextBranchIds,
-                                  warehouseIds: nextWhIds,
-                                });
-                              }}
-                            />
-                            <span>{b.name}</span>
-                            <span className="text-[11px] font-mono-tabular text-slate-400">({b.code})</span>
-                          </label>
-                          {branchWhs.length > 0 && (
-                            <div className="mt-2 pr-5 space-y-1">
-                              {branchWhs.map((w) => {
-                                const whChecked = currentWhIds.includes(w.id);
-                                return (
-                                  <label
-                                    key={w.id}
-                                    className="flex items-center justify-between gap-2 text-[11px] cursor-pointer text-slate-700 dark:text-slate-300"
-                                  >
-                                    <span className="flex items-center gap-1.5">
-                                      <input
-                                        type="checkbox"
-                                        checked={whChecked}
-                                        className="accent-teal-700"
-                                        onChange={() => {
-                                          const nextWhIds = whChecked
-                                            ? currentWhIds.filter((id) => id !== w.id)
-                                            : [...currentWhIds, w.id];
-                                          const nextBranchIds =
-                                            !whChecked && !editingProduct.branchIds.includes(b.id)
-                                              ? [...editingProduct.branchIds, b.id]
-                                              : editingProduct.branchIds;
-                                          setEditingProduct({
-                                            ...editingProduct,
-                                            branchIds: nextBranchIds,
-                                            warehouseIds: nextWhIds,
-                                          });
-                                        }}
-                                      />
-                                      <span>{w.name}</span>
-                                    </span>
-                                    <span className="text-[11px] text-slate-400">
-                                      {WAREHOUSE_TYPE_META[w.type].shortLabel}
-                                      {w.isDefault ? ' · افتراضي' : ''}
-                                    </span>
-                                  </label>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+              {/* Scrollable & Printable Body */}
+              <div className="p-3 sm:p-4 overflow-y-auto space-y-2.5 text-xs flex-1 print-scroll-area print:space-y-2">
+                {/* Formal Compact Print Header (Print-Only) */}
+                <div className="hidden print:flex items-end justify-between border-b-2 border-slate-900 pb-1.5 mb-1.5 text-[11px]">
+                  <div>
+                    <div className="text-sm font-bold text-black">
+                      {currentTenant.name} — بطاقة بيانات وتباينات الصنف
+                    </div>
+                    <div className="font-bold text-slate-900 mt-0.5">
+                      {activePreviewProduct.name}
+                      {activePreviewProduct.nameEn ? ` (${activePreviewProduct.nameEn})` : ''}
+                      {' · '}
+                      {previewCatName}
+                      {' · '}
+                      {activePreviewProduct.active ? 'نشط' : 'متوقف'}
+                    </div>
+                  </div>
+                  <div className="text-left text-[10px] text-slate-700 tabular-nums">
+                    <div>الفرع الحالي: {currentBranch.name}</div>
+                    <div>تاريخ الطباعة: {formatDateTimeEn(new Date())}</div>
                   </div>
                 </div>
-              </div>
 
-              <div className="space-y-2.5 bg-teal-50/40 dark:bg-teal-950/20 border border-teal-200/80 dark:border-teal-900 rounded-xl p-3">
-                <div className="flex flex-wrap items-center gap-4 font-semibold">
-                  <label className="flex items-center gap-2 cursor-pointer text-teal-900 dark:text-teal-200">
-                    <input
-                      type="checkbox"
-                      className="accent-teal-700"
-                      checked={editingProduct.showInStore !== false}
-                      onChange={(e) => setEditingProduct({ ...editingProduct, showInStore: e.target.checked })}
-                    />
-                    <span>إظهار المنتج في المتجر الإلكتروني (/store)</span>
-                  </label>
-                  <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-200">
-                    <input
-                      type="checkbox"
-                      className="accent-amber-600"
-                      checked={Boolean(editingProduct.isFeatured)}
-                      onChange={(e) => setEditingProduct({ ...editingProduct, isFeatured: e.target.checked })}
-                    />
-                    <span>منتج مميز في المتجر</span>
-                  </label>
+                {/* Tight Single-Band 4-Cell Summary Strip (Zero Empty Gaps) */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 border border-slate-200 dark:border-slate-800 rounded-lg divide-x divide-y lg:divide-y-0 divide-slate-200 dark:divide-slate-800 rtl:divide-x-reverse bg-slate-50/70 dark:bg-slate-950/40 print:grid-cols-4 print:divide-y-0 print:bg-white print:border-slate-400">
+                  <div className="px-3 py-1.5 print:px-2 print:py-1">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 print:text-slate-700">الفئة والتباينات</div>
+                    <div className="font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
+                      {previewCatName} · {activePreviewProduct.variants.length} تباين
+                    </div>
+                  </div>
+                  <div className="px-3 py-1.5 print:px-2 print:py-1">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 print:text-slate-700">النطاق المخزني</div>
+                    <div className="font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
+                      {previewBranches.length} فرع · {previewAuthorizedWhs.length} مخزن
+                    </div>
+                  </div>
+                  <div className="px-3 py-1.5 print:px-2 print:py-1">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 print:text-slate-700">إجمالي المخزون</div>
+                    <div className="font-bold text-teal-700 dark:text-teal-400 print:text-black tabular-nums">
+                      {previewTotalStock}{' '}
+                      <span className="font-normal text-[10px] text-slate-500 print:text-slate-700">
+                        ({previewLowVariantsCount > 0 ? `${previewLowVariantsCount} قرب النفاد` : 'مستقر'})
+                      </span>
+                    </div>
+                  </div>
+                  <div className="px-3 py-1.5 print:px-2 print:py-1">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 print:text-slate-700">المتجر الإلكتروني</div>
+                    <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {activePreviewProduct.showInStore !== false ? 'ظاهر بالمتجر' : 'مخفي'}
+                      {activePreviewProduct.isFeatured ? ' · مميز' : ''}
+                    </div>
+                  </div>
                 </div>
-                {editingProduct.showInStore !== false && (
-                  <div className="space-y-2">
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
-                        فروع ظهور المنتج في المتجر (اتركه فارغاً ليتبع فروع المنتج الأساسية)
-                      </label>
-                      <div className="flex flex-wrap gap-2">
-                        {scopedBranches.map((b) => {
-                          const storeBranches = editingProduct.storeBranchIds || [];
-                          const checked = storeBranches.includes(b.id);
-                          return (
-                            <label
-                              key={b.id}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] cursor-pointer"
-                            >
-                              <input
-                                type="checkbox"
-                                className="accent-teal-700"
-                                checked={checked}
-                                onChange={() => {
-                                  const next = checked
-                                    ? storeBranches.filter((x) => x !== b.id)
-                                    : [...storeBranches, b.id];
-                                  setEditingProduct({ ...editingProduct, storeBranchIds: next });
-                                }}
-                              />
-                              <span>{b.name}</span>
-                            </label>
-                          );
-                        })}
-                      </div>
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
-                        وصف المنتج للمتجر الإلكتروني (اختياري)
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={editingProduct.description || ''}
-                        onChange={(e) => setEditingProduct({ ...editingProduct, description: e.target.value })}
-                        placeholder="تفاصيل المنتج ومميزاته التي تظهر للعملاء في صفحة المنتج..."
-                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                      />
-                    </div>
+
+                {/* Inline Compact Warehouses & Description Line */}
+                {(previewAuthorizedWhs.length > 0 || activePreviewProduct.description) && (
+                  <div className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 print:border-slate-300 text-[11px] leading-snug text-slate-700 dark:text-slate-300 print:text-slate-900 flex flex-wrap gap-x-4 gap-y-0.5">
+                    {previewAuthorizedWhs.length > 0 && (
+                      <span>
+                        <strong className="text-slate-900 dark:text-slate-100 print:text-black">المخازن المخولة:</strong>{' '}
+                        {previewAuthorizedWhs.map((w) => w.name).join('، ')}
+                      </span>
+                    )}
+                    {activePreviewProduct.description && (
+                      <span className="text-slate-500 dark:text-slate-400 print:text-slate-700">
+                        <strong className="text-slate-700 dark:text-slate-200 print:text-black">الوصف:</strong>{' '}
+                        {activePreviewProduct.description}
+                      </span>
+                    )}
                   </div>
                 )}
-              </div>
 
-              <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-sm">التباينات (باركود مستقل لكل تباين)</span>
+                {/* Screen Filter & Barcode Density Toggle */}
+                <div className="flex flex-wrap items-center justify-between gap-2 no-print">
+                  <div className="flex items-center gap-2 flex-1 min-w-[200px] max-w-md">
+                    <div className="relative flex-1">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={previewVarSearch}
+                        onChange={(e) => setPreviewVarSearch(e.target.value)}
+                        placeholder="تصفية التباينات بالاسم أو الباركود أو SKU..."
+                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 pr-8 pl-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                      {filteredPreviewVariants.length} / {activePreviewProduct.variants.length} تباين
+                    </span>
+                  </div>
                   <button
                     type="button"
-                    onClick={addVariantToEditing}
-                    className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-700 text-white font-semibold flex items-center gap-1"
+                    onClick={() => setPreviewShowBarcodes((prev) => !prev)}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      previewShowBarcodes
+                        ? 'bg-teal-700 text-white border-teal-700'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>إضافة تباين</span>
+                    {previewShowBarcodes ? 'إخفاء رسم الباركود (جدول مضغوط)' : 'إظهار رسم الباركود للطباعة'}
                   </button>
                 </div>
 
-                {editingProduct.variants.map((v, idx) => (
-                  <div key={v.id} className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 space-y-2.5">
-                    <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                {/* High-Density Structured Variants Table (Zero Clutter, Print Multi-Page Ready) */}
+                <div className="border border-slate-200 dark:border-slate-800 print:border-slate-400 rounded-lg overflow-x-auto">
+                  <table className="w-full text-right border-collapse text-[11px] print:text-[10px]">
+                    <thead className="bg-slate-100 dark:bg-slate-950 print:bg-slate-200 text-slate-700 dark:text-slate-300 print:text-black border-b border-slate-200 dark:border-slate-800 print:border-slate-400 sticky top-0 print:static print:table-header-group">
+                      <tr>
+                        <th className="py-1.5 px-2 font-bold text-center w-8">#</th>
+                        <th className="py-1.5 px-2 font-bold min-w-[140px]">التباين والوحدة</th>
+                        <th className="py-1.5 px-2 font-bold min-w-[130px]">الباركود / SKU</th>
+                        <th className="py-1.5 px-2 font-bold text-left whitespace-nowrap">التكلفة</th>
+                        <th className="py-1.5 px-2 font-bold text-left whitespace-nowrap">السعر</th>
+                        <th className="py-1.5 px-2 font-bold text-left whitespace-nowrap">الهامش</th>
+                        <th className="py-1.5 px-2 font-bold min-w-[190px]">الأرصدة بالفروع والمخازن</th>
+                        <th className="py-1.5 px-2 font-bold text-center whitespace-nowrap">الإجمالي</th>
+                        <th className="py-1.5 px-2 font-bold text-center w-12 no-print">حذف</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800 print:divide-slate-300">
+                      {filteredPreviewVariants.length === 0 ? (
+                        <tr>
+                          <td colSpan={9} className="py-6 text-center text-slate-400">
+                            لا توجد تباينات مطابقة لعبارة البحث "{previewVarSearch}".
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredPreviewVariants.map((v, idx) => {
+                          const unitName = units.find((u) => u.id === v.unitId)?.shortName || '—';
+                          const margin = v.price - v.cost;
+                          const marginPct = v.price > 0 ? (margin / v.price) * 100 : 0;
+                          const variantTotalQty = roundQty(
+                            previewBranches.reduce((sum, b) => sum + Number(v.stockByBranch[b.id] ?? 0), 0)
+                          );
+                          const isAnyLow = previewBranches.some(
+                            (b) => Number(v.stockByBranch[b.id] ?? 0) <= v.lowStockThreshold
+                          );
+                          const hasAnyStock =
+                            Object.values(v.stockByBranch || {}).some((q) => Math.abs(Number(q || 0)) > 0.0005) ||
+                            Object.values(v.stockByWarehouse || {}).some((q) => Math.abs(Number(q || 0)) > 0.0005);
+
+                          return (
+                            <tr
+                              key={v.id}
+                              className="even:bg-slate-50/70 dark:even:bg-slate-950/35 hover:bg-teal-50/40 dark:hover:bg-teal-950/20 print:even:bg-slate-50 break-inside-avoid"
+                            >
+                              <td className="py-1.5 px-2 text-center font-mono-tabular text-slate-400 print:text-slate-700 align-top">
+                                {idx + 1}
+                              </td>
+                              <td className="py-1.5 px-2 align-top">
+                                <div className="font-bold text-slate-900 dark:text-slate-100 print:text-black leading-tight">
+                                  {v.name || `تباين ${idx + 1}`}
+                                </div>
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400 print:text-slate-700 mt-0.5">
+                                  {unitName}
+                                  {v.isWeighable ? ` · ميزان PLU ${v.pluCode || '—'}` : ''}
+                                  {(v.salesRepCommission || 0) > 0
+                                    ? ` · عمولة ${formatMoney(v.salesRepCommission || 0)}`
+                                    : ''}
+                                </div>
+                              </td>
+                              <td className="py-1.5 px-2 font-mono-tabular align-top">
+                                <div className="text-slate-800 dark:text-slate-200 print:text-black font-semibold leading-tight">
+                                  {v.barcode || '—'}
+                                </div>
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400 print:text-slate-700">
+                                  SKU: {v.sku || '—'}
+                                </div>
+                                {previewShowBarcodes && v.barcode && (
+                                  <div className="mt-1 inline-block bg-white px-1 py-0.5 rounded border border-slate-200">
+                                    <BarcodeSvg value={v.barcode} height={18} width={0.95} fontSize={8} />
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-2 text-left tabular-nums text-slate-700 dark:text-slate-300 print:text-black whitespace-nowrap align-top">
+                                {formatMoney(v.cost)}
+                              </td>
+                              <td className="py-1.5 px-2 text-left tabular-nums font-bold text-teal-700 dark:text-teal-400 print:text-black whitespace-nowrap align-top">
+                                {formatMoney(v.price)}
+                              </td>
+                              <td className="py-1.5 px-2 text-left tabular-nums whitespace-nowrap align-top">
+                                <div
+                                  className={`font-semibold ${
+                                    margin >= 0
+                                      ? 'text-emerald-700 dark:text-emerald-400 print:text-black'
+                                      : 'text-rose-600 dark:text-rose-400 print:text-black'
+                                  }`}
+                                >
+                                  {formatMoney(margin)}
+                                </div>
+                                <div className="text-[10px] text-slate-500 print:text-slate-700">
+                                  {marginPct.toFixed(1)}%
+                                </div>
+                              </td>
+                              <td className="py-1.5 px-2 tabular-nums align-top">
+                                {previewBranches.length === 0 ? (
+                                  <span className="text-slate-400">غير محدد</span>
+                                ) : (
+                                  <div className="space-y-0.5 leading-tight">
+                                    {previewBranches.map((b) => {
+                                      const qty = v.stockByBranch[b.id] ?? 0;
+                                      const { visible: brVisibleWhs, historicalExtra } = getProductBranchWarehouses(
+                                        activePreviewProduct,
+                                        b.id
+                                      );
+                                      const historicalIds = new Set(historicalExtra.map((w) => w.id));
+                                      return (
+                                        <div key={b.id} className="text-slate-700 dark:text-slate-300 print:text-black">
+                                          <span className="font-semibold">{b.name}:</span>{' '}
+                                          <span className="font-bold">{qty}</span>
+                                          {brVisibleWhs.length > 0 && (
+                                            <span className="text-[10px] text-slate-500 dark:text-slate-400 print:text-slate-700">
+                                              {' '}
+                                              (
+                                              {brVisibleWhs
+                                                .map((w) => {
+                                                  const wQty = v.stockByWarehouse?.[w.id] ?? (w.isDefault ? qty : 0);
+                                                  const isHist = historicalIds.has(w.id);
+                                                  return `${w.name}: ${wQty}${isHist ? ' غير مفعل' : ''}`;
+                                                })
+                                                .join(' · ')}
+                                              )
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-2 text-center tabular-nums whitespace-nowrap align-top">
+                                <span
+                                  className={`font-bold ${
+                                    isAnyLow
+                                      ? 'text-amber-700 dark:text-amber-400 print:text-black'
+                                      : 'text-slate-900 dark:text-slate-100 print:text-black'
+                                  }`}
+                                >
+                                  {variantTotalQty}
+                                </span>
+                                {isAnyLow && (
+                                  <div className="text-[9px] text-amber-700 dark:text-amber-400 print:text-slate-700">
+                                    منخفض
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-2 text-center no-print align-top">
+                                <button
+                                  type="button"
+                                  onClick={() => deleteVariantSafely(activePreviewProduct.id, v.id)}
+                                  disabled={activePreviewProduct.variants.length <= 1 || hasAnyStock}
+                                  title={
+                                    activePreviewProduct.variants.length <= 1
+                                      ? 'لا يمكن حذف التباين الوحيد'
+                                      : hasAnyStock
+                                      ? 'لا يمكن حذف تباين له رصيد مخزني'
+                                      : 'حذف هذا التباين دون المساس بباركود الباقي'
+                                  }
+                                  className="p-1 rounded text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-25 disabled:cursor-not-allowed"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                    {filteredPreviewVariants.length > 0 && (
+                      <tfoot className="bg-slate-100/80 dark:bg-slate-950/70 print:bg-slate-100 border-t border-slate-300 dark:border-slate-700 print:border-slate-500 font-bold tabular-nums">
+                        <tr>
+                          <td colSpan={7} className="py-1.5 px-2 text-slate-700 dark:text-slate-200 print:text-black">
+                            إجمالي التباينات المعروضة: {filteredPreviewVariants.length}
+                          </td>
+                          <td className="py-1.5 px-2 text-center text-teal-800 dark:text-teal-300 print:text-black">
+                            {filteredStockTotal}
+                          </td>
+                          <td className="no-print" />
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+              </div>
+
+              <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 no-print bg-slate-50/70 dark:bg-slate-950/50 shrink-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => printDocument(`بطاقة-${activePreviewProduct.name}`)}
+                    className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>طباعة التقرير</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clone = structuredClone(activePreviewProduct);
+                      setPreviewProductId(null);
+                      setEditingProduct(clone);
+                      setProductModalTab('basic');
+                      setExpandedVariantId(clone.variants[0]?.id || null);
+                      setShowProductModal(true);
+                    }}
+                    className="px-3.5 py-1.5 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center gap-1.5 hover:bg-teal-800"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>تعديل المنتج والتباينات</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewProductId(null)}
+                  className="px-4 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-700 text-white text-xs font-semibold"
+                >
+                  إغلاق
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Product & Variants Editor Modal (Clean 3-Tab Layout) */}
+      {showProductModal && editingProduct && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-2 sm:p-4 no-print">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-4xl max-h-[92dvh] flex flex-col overflow-hidden shadow-2xl">
+            {/* Header */}
+            <div className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-950/50">
+              <div className="flex items-center gap-2 min-w-0">
+                <Package className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+                <h3 className="font-bold text-sm truncate">بيانات المنتج والتباينات والباركود المستقل</h3>
+                {editingProduct.name.trim() && (
+                  <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 truncate">
+                    · {editingProduct.name}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowProductModal(false)}
+                aria-label="إغلاق"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Clean Internal Tab Bar (Scrollable on Mobile) */}
+            <div className="px-3 sm:px-5 pt-2 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto no-scrollbar bg-white dark:bg-slate-900 text-xs shrink-0">
+              {(
+                [
+                  {
+                    key: 'basic' as const,
+                    label: 'البيانات الأساسية والفروع',
+                    badge: `${editingProduct.branchIds.length}`,
+                    icon: FolderTree,
+                  },
+                  {
+                    key: 'variants' as const,
+                    label: 'التباينات والباركود والمخزون',
+                    badge: `${editingProduct.variants.length}`,
+                    icon: Layers,
+                  },
+                  {
+                    key: 'store' as const,
+                    label: 'المتجر الإلكتروني والوصف',
+                    badge: editingProduct.showInStore !== false ? 'ظاهر' : 'مخفي',
+                    icon: Store,
+                  },
+                ]
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = productModalTab === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setProductModalTab(tab.key)}
+                    className={`flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-t-lg border-b-2 font-bold whitespace-nowrap shrink-0 transition-colors ${
+                      active
+                        ? 'border-teal-700 text-teal-800 dark:text-teal-300 bg-teal-50/50 dark:bg-teal-950/30'
+                        : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>{tab.label}</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold tabular-nums ${
+                        active
+                          ? 'bg-teal-700 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {tab.badge}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Tab Content */}
+            <div className="p-3.5 sm:p-5 overflow-y-auto space-y-4 text-xs flex-1">
+              {/* TAB 1: Basic Info + Branches & Warehouses */}
+              {productModalTab === 'basic' && (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div>
+                      <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                        اسم المنتج (عربي) <span className="text-rose-500">*</span>
+                      </label>
                       <input
                         type="text"
-                        value={v.name}
-                        onChange={(e) => {
-                          const next = [...editingProduct.variants];
-                          next[idx] = { ...v, name: e.target.value };
-                          setEditingProduct({ ...editingProduct, variants: next });
-                        }}
-                        placeholder="اسم التباين"
-                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                        value={editingProduct.name}
+                        onChange={(e) => setEditingProduct({ ...editingProduct, name: e.target.value })}
+                        placeholder="أدخل اسم المنتج..."
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
                       />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                        الاسم بالإنجليزية (Product EN)
+                      </label>
                       <input
                         type="text"
-                        value={v.barcode}
-                        onChange={(e) => {
-                          const next = [...editingProduct.variants];
-                          next[idx] = { ...v, barcode: e.target.value };
-                          setEditingProduct({ ...editingProduct, variants: next });
-                        }}
-                        placeholder="الباركود"
-                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5 font-mono-tabular"
+                        dir="ltr"
+                        value={editingProduct.nameEn || ''}
+                        onChange={(e) => setEditingProduct({ ...editingProduct, nameEn: e.target.value })}
+                        placeholder="Product English Name"
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
                       />
-                      <input
-                        type="text"
-                        value={v.sku}
-                        onChange={(e) => {
-                          const next = [...editingProduct.variants];
-                          next[idx] = { ...v, sku: e.target.value };
-                          setEditingProduct({ ...editingProduct, variants: next });
-                        }}
-                        placeholder="SKU"
-                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5 font-mono-tabular"
-                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">الفئة</label>
                       <select
-                        value={v.unitId}
-                        onChange={(e) => {
-                          const next = [...editingProduct.variants];
-                          next[idx] = { ...v, unitId: e.target.value };
-                          setEditingProduct({ ...editingProduct, variants: next });
-                        }}
-                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                        value={editingProduct.categoryId}
+                        onChange={(e) => setEditingProduct({ ...editingProduct, categoryId: e.target.value })}
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
                       >
-                        {units.map((u) => (
-                          <option key={u.id} value={u.id}>
-                            {u.name}
+                        {categories.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
                           </option>
                         ))}
                       </select>
-                      <input
-                        type="number"
-                        step="any"
-                        value={v.cost}
-                        onChange={(e) => {
-                          const next = [...editingProduct.variants];
-                          next[idx] = { ...v, cost: parseFloat(e.target.value) || 0 };
-                          setEditingProduct({ ...editingProduct, variants: next });
-                        }}
-                        placeholder="التكلفة"
-                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5 tabular-nums"
-                      />
-                      <input
-                        type="number"
-                        step="any"
-                        value={v.price}
-                        onChange={(e) => {
-                          const next = [...editingProduct.variants];
-                          next[idx] = { ...v, price: parseFloat(e.target.value) || 0 };
-                          setEditingProduct({ ...editingProduct, variants: next });
-                        }}
-                        placeholder="سعر البيع"
-                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5 tabular-nums font-bold"
-                      />
                     </div>
+                    <div className="flex items-end pb-2">
+                      <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-800 dark:text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={editingProduct.active}
+                          onChange={(e) => setEditingProduct({ ...editingProduct, active: e.target.checked })}
+                          className="w-4 h-4 accent-teal-700"
+                        />
+                        <span>المنتج نشط في شاشة البيع</span>
+                      </label>
+                    </div>
+                  </div>
 
-                    {/* Stock per warehouse (grouped by branch) + low stock threshold */}
-                    <div className="space-y-2 pt-1">
-                      <div className="flex flex-wrap items-end gap-3">
-                        <div className="w-44">
-                          <label className="block text-[11px] text-slate-400 mb-0.5">حد تنبيه النفاد (لكل مخزن)</label>
-                          <input
-                            type="number"
-                            min="0"
-                            value={v.lowStockThreshold}
-                            onChange={(e) => {
-                              const next = [...editingProduct.variants];
-                              next[idx] = { ...v, lowStockThreshold: parseInt(e.target.value, 10) || 0 };
-                              setEditingProduct({ ...editingProduct, variants: next });
-                            }}
-                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
-                          />
-                        </div>
-                        <div className="w-56">
-                          <label className="block text-[11px] text-indigo-700 dark:text-indigo-300 font-semibold mb-0.5">
-                            عمولة المندوب الثابتة (للقطعة)
-                          </label>
-                          <input
-                            type="number"
-                            min="0"
-                            step="any"
-                            disabled={!canEditCommission}
-                            value={v.salesRepCommission ?? 0}
-                            onChange={(e) => {
-                              if (!canEditCommission) return;
-                              const next = [...editingProduct.variants];
-                              next[idx] = {
-                                ...v,
-                                salesRepCommission: Math.max(0, parseFloat(e.target.value) || 0),
-                              };
-                              setEditingProduct({ ...editingProduct, variants: next });
-                            }}
-                            placeholder="0"
-                            className="w-full rounded border border-indigo-300 dark:border-indigo-700 bg-indigo-50/40 dark:bg-indigo-950/30 px-2 py-1 tabular-nums font-bold text-indigo-800 dark:text-indigo-200 disabled:opacity-60"
-                          />
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                        {scopedBranches
-                          .filter((b) => editingProduct.branchIds.includes(b.id))
-                          .map((b) => {
-                            const brWhs = warehouses.filter((w) => w.branchId === b.id);
-                            const branchTotal = v.stockByBranch[b.id] ?? 0;
-                            return (
-                              <div
-                                key={b.id}
-                                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-2 space-y-1.5"
-                              >
-                                <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                                  <span>{b.name}</span>
-                                  <span className="font-mono-tabular text-teal-700 dark:text-teal-400">
-                                    إجمالي الفرع: {branchTotal}
-                                  </span>
-                                </div>
-                                <div className="grid grid-cols-2 gap-1.5">
-                                  {brWhs.map((w) => {
-                                    const currentWhVal =
-                                      v.stockByWarehouse?.[w.id] ?? (w.isDefault ? v.stockByBranch[b.id] ?? 0 : 0);
+                  <div className="space-y-3 bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5">
+                    <div>
+                      <label className="block font-bold text-slate-800 dark:text-slate-200 mb-1">
+                        {isSuperAdmin ? 'الأفرع والمخازن المرتبطة بالمنتج' : 'الفرع والمخازن المخوّلة'}
+                      </label>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        اختر الفروع والمخازن التي يظهر ويتوفر فيها هذا المنتج (إلغاء التحديد يخفي ظهور المنتج من المخزن فقط ولا يحذف المخزن)، ثم اضبط الكميات من تبويب «التباينات والباركود والمخزون».
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      {(() => {
+                        const savedExistingProduct = products.find((p) => p.id === editingProduct.id) || null;
+                        const isNewEditingProduct = !savedExistingProduct;
+                        return scopedBranches.map((b) => {
+                          const branchChecked = editingProduct.branchIds.includes(b.id);
+                          const branchWhs = warehouses.filter((w) => w.branchId === b.id);
+                          const currentWhIds = editingProduct.warehouseIds || [];
+                          return (
+                            <div
+                              key={b.id}
+                              className={`rounded-lg border p-2.5 transition-colors ${
+                                branchChecked
+                                  ? 'border-teal-300 dark:border-teal-800 bg-white dark:bg-slate-900'
+                                  : 'border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-900/40 opacity-75'
+                              }`}
+                            >
+                              <label className="flex items-center gap-2 cursor-pointer font-bold text-slate-900 dark:text-slate-100">
+                                <input
+                                  type="checkbox"
+                                  checked={branchChecked}
+                                  className="accent-teal-700"
+                                  onChange={() => {
+                                    if (branchChecked && !isNewEditingProduct) {
+                                      const branchHasActualStock =
+                                        branchWhs.some((w) => getWarehouseStockInProduct(editingProduct, w.id) > 0.0005) ||
+                                        editingProduct.variants.some((vr) => Math.abs(Number(vr.stockByBranch?.[b.id] || 0)) > 0.0005) ||
+                                        Boolean(
+                                          savedExistingProduct &&
+                                            (branchWhs.some((w) => getWarehouseStockInProduct(savedExistingProduct, w.id) > 0.0005) ||
+                                              savedExistingProduct.variants.some(
+                                                (vr) => Math.abs(Number(vr.stockByBranch?.[b.id] || 0)) > 0.0005
+                                              ))
+                                        );
+                                      if (branchHasActualStock) {
+                                        notifyToast(
+                                          'warning',
+                                          `لا يمكن إلغاء تحديد فرع "${b.name}" لوجود أرصدة فعلية في مخازنه — قم بتصفيرها أو تحويلها أولاً.`
+                                        );
+                                        return;
+                                      }
+                                    }
+                                    const nextBranchIds = branchChecked
+                                      ? editingProduct.branchIds.filter((x) => x !== b.id)
+                                      : [...editingProduct.branchIds, b.id];
+                                    const brWhIds = branchWhs.map((w) => w.id);
+                                    const defWh = resolveDefaultWarehouseForBranch(warehouses, b.id);
+                                    const nextWhIds = branchChecked
+                                      ? currentWhIds.filter((id) => !brWhIds.includes(id))
+                                      : Array.from(new Set([...currentWhIds, ...(defWh ? [defWh.id] : brWhIds)]));
+                                    const nextStoreBranchIds = Array.isArray(editingProduct.storeBranchIds)
+                                      ? branchChecked
+                                        ? editingProduct.storeBranchIds.filter((x) => x !== b.id)
+                                        : editingProduct.storeBranchIds
+                                      : editingProduct.storeBranchIds;
+                                    const nextVariants = branchChecked
+                                      ? editingProduct.variants.map((vr) => {
+                                          const nextStockWh = { ...(vr.stockByWarehouse || {}) };
+                                          brWhIds.forEach((wId) => {
+                                            nextStockWh[wId] = 0;
+                                          });
+                                          const nextStockBr = { ...vr.stockByBranch, [b.id]: 0 };
+                                          return {
+                                            ...vr,
+                                            stockByWarehouse: nextStockWh,
+                                            stockByBranch: nextStockBr,
+                                          };
+                                        })
+                                      : editingProduct.variants;
+                                    setEditingProduct({
+                                      ...editingProduct,
+                                      branchIds: nextBranchIds,
+                                      warehouseIds: nextWhIds,
+                                      storeBranchIds: nextStoreBranchIds,
+                                      variants: nextVariants,
+                                    });
+                                  }}
+                                />
+                                <span>{b.name}</span>
+                                <span className="text-[11px] font-mono-tabular text-slate-400">({b.code})</span>
+                              </label>
+                              {branchWhs.length > 0 && (
+                                <div className="mt-2 pr-5 space-y-1.5">
+                                  {branchWhs.map((w) => {
+                                    const whChecked = currentWhIds.includes(w.id);
+                                    const whStockSum = Math.max(
+                                      getWarehouseStockInProduct(editingProduct, w.id),
+                                      savedExistingProduct ? getWarehouseStockInProduct(savedExistingProduct, w.id) : 0
+                                    );
+                                    const whLockedByStock = !isNewEditingProduct && whChecked && whStockSum > 0.0005;
                                     return (
-                                      <div key={w.id}>
-                                        <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5 truncate" title={w.name}>
-                                          {w.name}
-                                        </label>
+                                      <label
+                                        key={w.id}
+                                        className="flex items-center justify-between gap-2 text-[11px] cursor-pointer text-slate-700 dark:text-slate-300"
+                                      >
+                                        <span className="flex items-center gap-1.5">
+                                          <input
+                                            type="checkbox"
+                                            checked={whChecked}
+                                            className="accent-teal-700"
+                                            onChange={() => {
+                                              if (!isNewEditingProduct && whChecked && whStockSum > 0.0005) {
+                                                notifyToast(
+                                                  'warning',
+                                                  `لا يمكن إلغاء ربط "${w.name}" لوجود رصيد فعلي مسجل به — قم بتصفير الرصيد أو تحويله أولاً.`
+                                                );
+                                                return;
+                                              }
+                                              const nextWhIds = whChecked
+                                                ? currentWhIds.filter((id) => id !== w.id)
+                                                : [...currentWhIds, w.id];
+                                              const branchHasAnySelectedWh = branchWhs.some((bw) =>
+                                                nextWhIds.includes(bw.id)
+                                              );
+                                              let nextBranchIds = editingProduct.branchIds;
+                                              let nextStoreBranchIds = editingProduct.storeBranchIds;
+                                              if (!whChecked && !nextBranchIds.includes(b.id)) {
+                                                nextBranchIds = [...nextBranchIds, b.id];
+                                              } else if (whChecked && !branchHasAnySelectedWh) {
+                                                nextBranchIds = nextBranchIds.filter((x) => x !== b.id);
+                                                if (Array.isArray(nextStoreBranchIds)) {
+                                                  nextStoreBranchIds = nextStoreBranchIds.filter((x) => x !== b.id);
+                                                }
+                                              }
+                                              const nextVariants = whChecked
+                                                ? editingProduct.variants.map((vr) => {
+                                                    const nextStockWh = { ...(vr.stockByWarehouse || {}), [w.id]: 0 };
+                                                    const branchSum = roundQty(
+                                                      branchWhs.reduce((s, bw) => s + Number(nextStockWh[bw.id] || 0), 0)
+                                                    );
+                                                    return {
+                                                      ...vr,
+                                                      stockByWarehouse: nextStockWh,
+                                                      stockByBranch: {
+                                                        ...vr.stockByBranch,
+                                                        [b.id]: branchSum,
+                                                      },
+                                                    };
+                                                  })
+                                                : editingProduct.variants;
+                                              setEditingProduct({
+                                                ...editingProduct,
+                                                branchIds: nextBranchIds,
+                                                warehouseIds: nextWhIds,
+                                                storeBranchIds: nextStoreBranchIds,
+                                                variants: nextVariants,
+                                              });
+                                            }}
+                                          />
+                                          <span>{w.name}</span>
+                                          {whLockedByStock && (
+                                            <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                                              · به رصيد
+                                            </span>
+                                          )}
+                                        </span>
+                                        <span className="text-[11px] text-slate-400">
+                                          {WAREHOUSE_TYPE_META[w.type].shortLabel}
+                                          {w.isDefault ? ' · افتراضي' : ''}
+                                        </span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        });
+                      })()}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 2: Variants, Independent Barcodes & Warehouse Stock (Collapsible Accordion) */}
+              {productModalTab === 'variants' && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-bold text-sm text-slate-900 dark:text-slate-100">
+                        التباينات (باركود مستقل لكل تباين)
+                      </span>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        انقر على أي تباين لتعديل حقوله وباركوده المستقل ومخزونه دون ازدحام الشاشة.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={addVariantToEditing}
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-700 text-white font-semibold flex items-center gap-1 hover:bg-slate-800"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>إضافة تباين</span>
+                    </button>
+                  </div>
+
+                  {editingProduct.variants.map((v, idx) => {
+                    const isExpanded =
+                      editingProduct.variants.length === 1 || expandedVariantId === v.id;
+                    const unitShortName = units.find((u) => u.id === v.unitId)?.shortName || '';
+                    const marginAmt = v.price - v.cost;
+                    const marginPct = v.price > 0 ? (marginAmt / v.price) * 100 : 0;
+                    const activeBranches = scopedBranches.filter((b) =>
+                      editingProduct.branchIds.includes(b.id)
+                    );
+                    const totalStock = activeBranches.reduce(
+                      (sum, b) => sum + Number(v.stockByBranch[b.id] ?? 0),
+                      0
+                    );
+
+                    return (
+                      <div
+                        key={v.id}
+                        className={`rounded-xl border transition-colors ${
+                          isExpanded
+                            ? 'border-teal-500/70 dark:border-teal-600/70 bg-white dark:bg-slate-900 shadow-sm'
+                            : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40'
+                        }`}
+                      >
+                        {/* Accordion Summary Bar */}
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() =>
+                            setExpandedVariantId((prev) => (prev === v.id ? null : v.id))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setExpandedVariantId((prev) => (prev === v.id ? null : v.id));
+                            }
+                          }}
+                          className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none"
+                        >
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                              {v.name || `تباين ${idx + 1}`}
+                            </span>
+                            {unitShortName && (
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                ({unitShortName})
+                              </span>
+                            )}
+                            <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono-tabular text-[11px] text-slate-700 dark:text-slate-300">
+                              {v.barcode || 'بدون باركود'}
+                            </span>
+                            {v.isWeighable && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                                <Scale className="w-3 h-3" />
+                                PLU: {v.pluCode || '—'}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-3 text-[11px]">
+                            <span className="tabular-nums text-slate-500 dark:text-slate-400">
+                              التكلفة: <strong className="text-slate-700 dark:text-slate-200">{formatMoney(v.cost)}</strong>
+                              {' ← '}
+                              السعر: <strong className="text-teal-700 dark:text-teal-400">{formatMoney(v.price)}</strong>
+                            </span>
+                            <span className="tabular-nums text-slate-500 dark:text-slate-400">
+                              المخزون: <strong className="text-slate-900 dark:text-slate-100">{totalStock}</strong>
+                            </span>
+                            <button
+                              type="button"
+                              disabled={editingProduct.variants.length <= 1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const savedProd = products.find((p) => p.id === editingProduct.id);
+                                const savedVar = savedProd?.variants.find((sv) => sv.id === v.id);
+                                const varHasStock =
+                                  Boolean(savedProd) &&
+                                  (Object.values(v.stockByBranch || {}).some((q) => Math.abs(Number(q || 0)) > 0.0005) ||
+                                    Object.values(v.stockByWarehouse || {}).some((q) => Math.abs(Number(q || 0)) > 0.0005) ||
+                                    Boolean(
+                                      savedVar &&
+                                        (Object.values(savedVar.stockByBranch || {}).some((q) => Math.abs(Number(q || 0)) > 0.0005) ||
+                                          Object.values(savedVar.stockByWarehouse || {}).some((q) => Math.abs(Number(q || 0)) > 0.0005))
+                                    ));
+                                if (varHasStock) {
+                                  notifyToast(
+                                    'warning',
+                                    `لا يمكن حذف التباين "${v.name || ''}" لوجود رصيد مخزني مسجل له — قم بتصفيره أو تسويته أولاً.`
+                                  );
+                                  return;
+                                }
+                                const remaining = editingProduct.variants.filter((item) => item.id !== v.id);
+                                setEditingProduct({ ...editingProduct, variants: remaining });
+                                if (expandedVariantId === v.id) {
+                                  setExpandedVariantId(remaining[0]?.id || null);
+                                }
+                              }}
+                              title="حذف هذا التباين"
+                              className="p-1 rounded text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-25"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                            {editingProduct.variants.length > 1 &&
+                              (isExpanded ? (
+                                <ChevronUp className="w-4 h-4 text-slate-400" />
+                              ) : (
+                                <ChevronDown className="w-4 h-4 text-slate-400" />
+                              ))}
+                          </div>
+                        </div>
+
+                        {/* Expanded Variant Editor Body */}
+                        {isExpanded && (
+                          <div className="px-3.5 pb-3.5 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                            {/* Labeled Core Fields + Auto Margin */}
+                            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 items-end">
+                              <div className="col-span-2 sm:col-span-2">
+                                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                  اسم التباين
+                                </label>
+                                <input
+                                  type="text"
+                                  value={v.name}
+                                  onChange={(e) => {
+                                    const next = [...editingProduct.variants];
+                                    next[idx] = { ...v, name: e.target.value };
+                                    setEditingProduct({ ...editingProduct, variants: next });
+                                  }}
+                                  placeholder="مثال: حبة / كرتون 12"
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                  SKU
+                                </label>
+                                <input
+                                  type="text"
+                                  value={v.sku}
+                                  onChange={(e) => {
+                                    const next = [...editingProduct.variants];
+                                    next[idx] = { ...v, sku: e.target.value };
+                                    setEditingProduct({ ...editingProduct, variants: next });
+                                  }}
+                                  placeholder="SKU"
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono-tabular"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                  الوحدة
+                                </label>
+                                <select
+                                  value={v.unitId}
+                                  onChange={(e) => {
+                                    const next = [...editingProduct.variants];
+                                    next[idx] = { ...v, unitId: e.target.value };
+                                    setEditingProduct({ ...editingProduct, variants: next });
+                                  }}
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+                                >
+                                  {units.map((u) => (
+                                    <option key={u.id} value={u.id}>
+                                      {u.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                  التكلفة
+                                </label>
+                                <input
+                                  type="number"
+                                  step="any"
+                                  value={v.cost}
+                                  onChange={(e) => {
+                                    const next = [...editingProduct.variants];
+                                    next[idx] = { ...v, cost: parseFloat(e.target.value) || 0 };
+                                    setEditingProduct({ ...editingProduct, variants: next });
+                                  }}
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                  سعر البيع
+                                </label>
+                                <input
+                                  type="number"
+                                  step="any"
+                                  value={v.price}
+                                  onChange={(e) => {
+                                    const next = [...editingProduct.variants];
+                                    next[idx] = { ...v, price: parseFloat(e.target.value) || 0 };
+                                    setEditingProduct({ ...editingProduct, variants: next });
+                                  }}
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 tabular-nums font-bold"
+                                />
+                              </div>
+                            </div>
+
+                            {/* Co-located Independent Barcode Block + Live Profit Margin */}
+                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg p-2.5">
+                              <div className="sm:col-span-5">
+                                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                  الباركود المستقل
+                                </label>
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={v.barcode}
+                                    onChange={(e) => {
+                                      const next = [...editingProduct.variants];
+                                      next[idx] = { ...v, barcode: e.target.value };
+                                      setEditingProduct({ ...editingProduct, variants: next });
+                                    }}
+                                    placeholder="أدخل أو امسح الباركود"
+                                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono-tabular"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const generated = `629${Math.floor(1000000000 + Math.random() * 8999999999)}`;
+                                      const next = [...editingProduct.variants];
+                                      next[idx] = { ...v, barcode: generated };
+                                      setEditingProduct({ ...editingProduct, variants: next });
+                                    }}
+                                    title="توليد باركود تلقائي فريد"
+                                    className="shrink-0 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-semibold flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                  >
+                                    <RefreshCw className="w-3 h-3" />
+                                    <span>توليد</span>
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="sm:col-span-4 flex justify-center">
+                                <div className="bg-white px-2.5 py-1 rounded border border-slate-200">
+                                  <BarcodeSvg value={v.barcode} height={26} width={1.2} fontSize={9} />
+                                </div>
+                              </div>
+
+                              <div className="sm:col-span-3 text-left sm:text-right">
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">هامش الربح</div>
+                                <div
+                                  className={`font-bold tabular-nums text-xs ${
+                                    marginAmt >= 0
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : 'text-rose-600 dark:text-rose-400'
+                                  }`}
+                                >
+                                  {formatMoney(marginAmt)} ({marginPct.toFixed(1)}%)
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Low stock threshold, Sales Rep Commission, and Progressive Scale PLU */}
+                            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end">
+                              <div>
+                                <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                                  حد تنبيه النفاد (لكل مخزن)
+                                </label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={v.lowStockThreshold}
+                                  onChange={(e) => {
+                                    const next = [...editingProduct.variants];
+                                    next[idx] = { ...v, lowStockThreshold: parseInt(e.target.value, 10) || 0 };
+                                    setEditingProduct({ ...editingProduct, variants: next });
+                                  }}
+                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-indigo-700 dark:text-indigo-300 font-semibold mb-1">
+                                  عمولة المندوب الثابتة (للقطعة)
+                                </label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="any"
+                                  disabled={!canEditCommission}
+                                  value={v.salesRepCommission ?? 0}
+                                  onChange={(e) => {
+                                    if (!canEditCommission) return;
+                                    const next = [...editingProduct.variants];
+                                    next[idx] = {
+                                      ...v,
+                                      salesRepCommission: Math.max(0, parseFloat(e.target.value) || 0),
+                                    };
+                                    setEditingProduct({ ...editingProduct, variants: next });
+                                  }}
+                                  placeholder="0"
+                                  className="w-full rounded-lg border border-indigo-300 dark:border-indigo-700 bg-indigo-50/40 dark:bg-indigo-950/30 px-2.5 py-1.5 tabular-nums font-bold text-indigo-800 dark:text-indigo-200 disabled:opacity-60"
+                                />
+                              </div>
+                              <div className="pb-1.5">
+                                <label className="flex items-center gap-2 cursor-pointer font-semibold text-[11px] text-slate-700 dark:text-slate-300">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(v.isWeighable)}
+                                    onChange={(e) => {
+                                      const next = [...editingProduct.variants];
+                                      next[idx] = {
+                                        ...v,
+                                        isWeighable: e.target.checked,
+                                        pluCode: e.target.checked
+                                          ? v.pluCode || String(Math.floor(100 + Math.random() * 900)).padStart(5, '0')
+                                          : v.pluCode,
+                                      };
+                                      setEditingProduct({ ...editingProduct, variants: next });
+                                    }}
+                                    className="accent-teal-700"
+                                  />
+                                  <span>صنف وزن (ميزان إلكتروني)</span>
+                                </label>
+                              </div>
+                              {v.isWeighable && (
+                                <div>
+                                  <label className="block text-[11px] text-teal-700 dark:text-teal-400 font-semibold mb-1">
+                                    رمز الميزان PLU (5 أرقام)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    maxLength={5}
+                                    value={v.pluCode || ''}
+                                    onChange={(e) => {
+                                      const digits = e.target.value.replace(/\D/g, '').slice(0, 5);
+                                      const next = [...editingProduct.variants];
+                                      next[idx] = { ...v, pluCode: digits };
+                                      setEditingProduct({ ...editingProduct, variants: next });
+                                    }}
+                                    placeholder="00101"
+                                    className="w-full rounded-lg border border-teal-300 dark:border-teal-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-mono-tabular"
+                                  />
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Stock ONLY for Authorized Warehouses per Active Branch */}
+                            {activeBranches.length === 0 ? (
+                              <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-800 dark:text-amber-200">
+                                <span>لم يتم تحديد فرع ومخزن لهذا المنتج بعد. اختر المخازن المخولة أولاً لإدخال الأرصدة.</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setProductModalTab('basic')}
+                                  className="px-2.5 py-1 rounded bg-amber-600 text-white font-bold hover:bg-amber-700"
+                                >
+                                  تحديد الفروع والمخازن
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+                                {activeBranches.map((b) => {
+                                  const brWhs = warehouses.filter((w) => w.branchId === b.id);
+                                  const { visible: scopedWhs, historicalExtra } = getProductBranchWarehouses(
+                                    editingProduct,
+                                    b.id
+                                  );
+                                  const historicalIds = new Set(historicalExtra.map((w) => w.id));
+                                  const branchTotal = v.stockByBranch[b.id] ?? 0;
+
+                                  if (brWhs.length > 0 && scopedWhs.length === 0) {
+                                    return null;
+                                  }
+
+                                  if (scopedWhs.length <= 1) {
+                                    const singleWh = scopedWhs[0];
+                                    const val = singleWh
+                                      ? v.stockByWarehouse?.[singleWh.id] ?? (singleWh.isDefault ? branchTotal : 0)
+                                      : branchTotal;
+                                    const isHistorical = singleWh ? historicalIds.has(singleWh.id) : false;
+                                    return (
+                                      <div
+                                        key={b.id}
+                                        className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-2.5 flex items-center justify-between gap-3"
+                                      >
+                                        <div className="min-w-0">
+                                          <div className="text-[11px] font-bold text-slate-800 dark:text-slate-200 truncate">
+                                            {b.name}
+                                          </div>
+                                          {singleWh && (
+                                            <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                              {singleWh.name}
+                                              {isHistorical ? ' · رصيد غير مفعل' : ''}
+                                            </div>
+                                          )}
+                                        </div>
                                         <input
                                           type="number"
                                           step="any"
-                                          value={currentWhVal}
+                                          value={val}
                                           onChange={(e) => {
-                                            const val = parseFloat(e.target.value) || 0;
-                                            const nextWhMap: Record<string, number> = {
-                                              ...(v.stockByWarehouse || {}),
-                                            };
-                                            // Preserve sibling default warehouse value before modifying non-default
-                                            brWhs.forEach((bw) => {
-                                              if (nextWhMap[bw.id] === undefined) {
-                                                nextWhMap[bw.id] = bw.isDefault ? (v.stockByBranch[b.id] ?? 0) : 0;
-                                              }
-                                            });
-                                            nextWhMap[w.id] = val;
-                                            const branchSum = roundQty(
-                                              brWhs.reduce((s, bw) => s + Number(nextWhMap[bw.id] || 0), 0)
-                                            );
+                                            const parsed = parseFloat(e.target.value) || 0;
+                                            const nextWhMap = { ...(v.stockByWarehouse || {}) };
+                                            if (singleWh) nextWhMap[singleWh.id] = parsed;
+                                            const branchSum =
+                                              brWhs.length > 0
+                                                ? roundQty(
+                                                    brWhs.reduce((s, bw) => s + Number(nextWhMap[bw.id] || 0), 0)
+                                                  )
+                                                : roundQty(parsed);
                                             const next = [...editingProduct.variants];
                                             next[idx] = {
                                               ...v,
@@ -4227,134 +4958,288 @@ export const CatalogAdminView: React.FC = () => {
                                             };
                                             setEditingProduct({ ...editingProduct, variants: next });
                                           }}
-                                          className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums text-[11px]"
+                                          className="w-28 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums text-xs font-semibold text-center"
                                         />
                                       </div>
                                     );
-                                  })}
-                                </div>
+                                  }
+
+                                  return (
+                                    <div
+                                      key={b.id}
+                                      className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-2.5 space-y-1.5"
+                                    >
+                                      <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                                        <span>{b.name}</span>
+                                        <span className="font-mono-tabular text-teal-700 dark:text-teal-400">
+                                          إجمالي الفرع: {branchTotal}
+                                        </span>
+                                      </div>
+                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                        {scopedWhs.map((w) => {
+                                          const currentWhVal =
+                                            v.stockByWarehouse?.[w.id] ?? (w.isDefault ? v.stockByBranch[b.id] ?? 0 : 0);
+                                          const isHistorical = historicalIds.has(w.id);
+                                          return (
+                                            <div key={w.id}>
+                                              <label
+                                                className={`block text-[11px] mb-0.5 truncate ${
+                                                  isHistorical
+                                                    ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                                                    : 'text-slate-500 dark:text-slate-400'
+                                                }`}
+                                                title={w.name}
+                                              >
+                                                {w.name}
+                                                {isHistorical ? ' (غير مفعل)' : ''}
+                                              </label>
+                                              <input
+                                                type="number"
+                                                step="any"
+                                                value={currentWhVal}
+                                                onChange={(e) => {
+                                                  const val = parseFloat(e.target.value) || 0;
+                                                  const nextWhMap: Record<string, number> = {
+                                                    ...(v.stockByWarehouse || {}),
+                                                  };
+                                                  brWhs.forEach((bw) => {
+                                                    if (nextWhMap[bw.id] === undefined) {
+                                                      nextWhMap[bw.id] = bw.isDefault ? v.stockByBranch[b.id] ?? 0 : 0;
+                                                    }
+                                                  });
+                                                  nextWhMap[w.id] = val;
+                                                  const branchSum = roundQty(
+                                                    brWhs.reduce((s, bw) => s + Number(nextWhMap[bw.id] || 0), 0)
+                                                  );
+                                                  const next = [...editingProduct.variants];
+                                                  next[idx] = {
+                                                    ...v,
+                                                    stockByWarehouse: nextWhMap,
+                                                    stockByBranch: {
+                                                      ...v.stockByBranch,
+                                                      [b.id]: branchSum,
+                                                    },
+                                                  };
+                                                  setEditingProduct({ ...editingProduct, variants: next });
+                                                }}
+                                                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums text-[11px]"
+                                              />
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
                               </div>
-                            );
-                          })}
+                            )}
+                          </div>
+                        )}
                       </div>
-                    </div>
+                    );
+                  })}
+                </div>
+              )}
 
-                    {/* Scale / PLU Configuration */}
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 items-center bg-slate-50 dark:bg-slate-950/60 p-2 rounded-lg border border-slate-200 dark:border-slate-800">
-                      <label className="flex items-center gap-2 cursor-pointer font-semibold text-[11px]">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(v.isWeighable)}
-                          onChange={(e) => {
-                            const next = [...editingProduct.variants];
-                            next[idx] = {
-                              ...v,
-                              isWeighable: e.target.checked,
-                              pluCode: e.target.checked ? v.pluCode || String(Math.floor(100 + Math.random() * 900)).padStart(5, '0') : v.pluCode,
-                            };
-                            setEditingProduct({ ...editingProduct, variants: next });
-                          }}
-                          className="accent-teal-700"
-                        />
-                        <span>صنف وزن (يدعم الميزان الإلكتروني)</span>
-                      </label>
-                      <div>
-                        <label className="block text-[11px] text-slate-400 mb-0.5">رمز الميزان PLU (5 أرقام لباركود الميزان)</label>
-                        <input
-                          type="text"
-                          maxLength={5}
-                          value={v.pluCode || ''}
-                          disabled={!v.isWeighable}
-                          onChange={(e) => {
-                            const digits = e.target.value.replace(/\D/g, '').slice(0, 5);
-                            const next = [...editingProduct.variants];
-                            next[idx] = { ...v, pluCode: digits };
-                            setEditingProduct({ ...editingProduct, variants: next });
-                          }}
-                          placeholder="مثال: 00101"
-                          className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono-tabular disabled:opacity-50"
-                        />
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        عند تفعيل الميزان يتم بيع هذا التباين بالكيلوغرام مع دعم قراءة الميزان المباشرة وملصقات الوزن.
-                      </div>
-                    </div>
-
-                    {/* Variant Store Visibility & Featured */}
-                    <div className="flex flex-wrap items-center gap-4 bg-teal-50/70 dark:bg-teal-950/30 p-2 rounded-lg border border-teal-200 dark:border-teal-800 text-[11px]">
-                      <label className="flex items-center gap-2 cursor-pointer font-semibold text-teal-900 dark:text-teal-200">
-                        <input
-                          type="checkbox"
-                          checked={v.showInStore !== false}
-                          onChange={(e) => {
-                            const next = [...editingProduct.variants];
-                            next[idx] = { ...v, showInStore: e.target.checked };
-                            setEditingProduct({ ...editingProduct, variants: next });
-                          }}
-                          className="accent-teal-700"
-                        />
-                        <span>إظهار التباين في المتجر الإلكتروني</span>
-                      </label>
-                      <label className="flex items-center gap-2 cursor-pointer font-semibold text-amber-800 dark:text-amber-300">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(v.isFeatured)}
-                          onChange={(e) => {
-                            const next = [...editingProduct.variants];
-                            next[idx] = { ...v, isFeatured: e.target.checked };
-                            setEditingProduct({ ...editingProduct, variants: next });
-                          }}
-                          className="accent-amber-600"
-                        />
-                        <span>تباين مميز في المتجر</span>
-                      </label>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-4 pt-1">
-                      <div className="bg-white p-1 rounded border border-slate-200">
-                        <BarcodeSvg value={v.barcode} height={24} width={1.2} fontSize={9} />
-                      </div>
-                      <button
-                        type="button"
-                        disabled={editingProduct.variants.length <= 1}
-                        onClick={() => {
-                          setEditingProduct({
-                            ...editingProduct,
-                            variants: editingProduct.variants.filter((item) => item.id !== v.id),
-                          });
-                        }}
-                        className="text-rose-600 font-semibold disabled:opacity-30"
-                      >
-                        حذف التباين
-                      </button>
-                    </div>
+              {/* TAB 3: Storefront Visibility, Branch Inheritance & Variants Store Matrix */}
+              {productModalTab === 'store' && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center gap-4 p-3.5 rounded-xl bg-teal-50/50 dark:bg-teal-950/20 border border-teal-200 dark:border-teal-800 font-semibold">
+                    <label className="flex items-center gap-2 cursor-pointer text-teal-900 dark:text-teal-200">
+                      <input
+                        type="checkbox"
+                        className="w-4 h-4 accent-teal-700"
+                        checked={editingProduct.showInStore !== false}
+                        onChange={(e) => setEditingProduct({ ...editingProduct, showInStore: e.target.checked })}
+                      />
+                      <span>إظهار المنتج في المتجر الإلكتروني (/store)</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-200">
+                      <input
+                        type="checkbox"
+                        className="w-4 h-4 accent-amber-600"
+                        checked={Boolean(editingProduct.isFeatured)}
+                        onChange={(e) => setEditingProduct({ ...editingProduct, isFeatured: e.target.checked })}
+                      />
+                      <span>منتج مميز في المتجر</span>
+                    </label>
                   </div>
-                ))}
-              </div>
+
+                  {editingProduct.showInStore !== false ? (
+                    <>
+                      {/* Branch Inheritance Selector (avoids duplicating branch checkboxes by default) */}
+                      <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 space-y-2.5">
+                        <div className="font-bold text-slate-800 dark:text-slate-200">نطاق الفروع في المتجر الإلكتروني</div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingProduct({ ...editingProduct, storeBranchIds: undefined })}
+                            className={`px-3 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors ${
+                              !Array.isArray(editingProduct.storeBranchIds)
+                                ? 'bg-teal-700 text-white border-teal-700'
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            مطابق لفروع المنتج الأساسية (افتراضي)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingProduct({
+                                ...editingProduct,
+                                storeBranchIds: Array.isArray(editingProduct.storeBranchIds)
+                                  ? editingProduct.storeBranchIds
+                                  : [...editingProduct.branchIds],
+                              })
+                            }
+                            className={`px-3 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors ${
+                              Array.isArray(editingProduct.storeBranchIds)
+                                ? 'bg-teal-700 text-white border-teal-700'
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            تخصيص فروع محددة للمتجر
+                          </button>
+                        </div>
+
+                        {Array.isArray(editingProduct.storeBranchIds) && (
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            {scopedBranches.map((b) => {
+                              const storeBranches = editingProduct.storeBranchIds || [];
+                              const checked = storeBranches.includes(b.id);
+                              return (
+                                <label
+                                  key={b.id}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    className="accent-teal-700"
+                                    checked={checked}
+                                    onChange={() => {
+                                      const next = checked
+                                        ? storeBranches.filter((x) => x !== b.id)
+                                        : [...storeBranches, b.id];
+                                      setEditingProduct({ ...editingProduct, storeBranchIds: next });
+                                    }}
+                                  />
+                                  <span>{b.name}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                          وصف المنتج للمتجر الإلكتروني (اختياري)
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={editingProduct.description || ''}
+                          onChange={(e) => setEditingProduct({ ...editingProduct, description: e.target.value })}
+                          placeholder="تفاصيل المنتج ومميزاته التي تظهر للعملاء في صفحة المنتج..."
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                        />
+                      </div>
+
+                      {/* Consolidated Variants Store Visibility Table */}
+                      <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                        <div className="px-3.5 py-2 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 font-bold text-[11px] text-slate-700 dark:text-slate-300">
+                          تخصيص عرض التباينات داخل المتجر الإلكتروني
+                        </div>
+                        <table className="w-full text-xs text-right">
+                          <thead className="bg-slate-50/70 dark:bg-slate-950/40 text-slate-500 border-b border-slate-100 dark:border-slate-800">
+                            <tr>
+                              <th className="py-2 px-3">التباين</th>
+                              <th className="py-2 px-3">السعر</th>
+                              <th className="py-2 px-3 text-center">إظهار في المتجر</th>
+                              <th className="py-2 px-3 text-center">تباين مميز</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {editingProduct.variants.map((v, idx) => (
+                              <tr key={v.id}>
+                                <td className="py-2 px-3 font-semibold">{v.name || `تباين ${idx + 1}`}</td>
+                                <td className="py-2 px-3 tabular-nums font-bold text-teal-700 dark:text-teal-400">
+                                  {formatMoney(v.price)}
+                                </td>
+                                <td className="py-2 px-3 text-center">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`إظهار ${v.name} في المتجر`}
+                                    checked={v.showInStore !== false}
+                                    onChange={(e) => {
+                                      const next = [...editingProduct.variants];
+                                      next[idx] = { ...v, showInStore: e.target.checked };
+                                      setEditingProduct({ ...editingProduct, variants: next });
+                                    }}
+                                    className="w-4 h-4 accent-teal-700 cursor-pointer"
+                                  />
+                                </td>
+                                <td className="py-2 px-3 text-center">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`تمييز ${v.name} في المتجر`}
+                                    checked={Boolean(v.isFeatured)}
+                                    disabled={v.showInStore === false}
+                                    onChange={(e) => {
+                                      const next = [...editingProduct.variants];
+                                      next[idx] = { ...v, isFeatured: e.target.checked };
+                                      setEditingProduct({ ...editingProduct, variants: next });
+                                    }}
+                                    className="w-4 h-4 accent-amber-600 cursor-pointer disabled:opacity-35"
+                                  />
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 text-center text-slate-500 dark:text-slate-400">
+                      هذا المنتج مخفي حالياً من المتجر الإلكتروني، ولذلك تم تعطيل خيارات العرض والوصف للتباينات تلقائياً.
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
-            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowProductModal(false)}
-                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
-              >
-                إلغاء
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (!editingProduct.name.trim()) {
-                    notifyToast('error', 'يرجى إدخال اسم المنتج.');
-                    return;
-                  }
-                  upsertProduct(editingProduct);
-                  setShowProductModal(false);
-                }}
-                className="px-5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800"
-              >
-                حفظ المنتج
-              </button>
+            <div className="px-4 sm:px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-950/50">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                {editingProduct.variants.length} تباين · {editingProduct.branchIds.length} فرع · {(editingProduct.warehouseIds?.length ?? editingProduct.branchIds.length)} مخزن
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowProductModal(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!editingProduct.name.trim()) {
+                      notifyToast('error', 'يرجى إدخال اسم المنتج.');
+                      setProductModalTab('basic');
+                      return;
+                    }
+                    if (editingProduct.branchIds.length === 0) {
+                      notifyToast('warning', 'يرجى تحديد فرع ومخزن واحد على الأقل للمنتج.');
+                      setProductModalTab('basic');
+                      return;
+                    }
+                    upsertProduct(editingProduct);
+                    setShowProductModal(false);
+                  }}
+                  className="px-5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 shadow-sm"
+                >
+                  حفظ المنتج
+                </button>
+              </div>
             </div>
           </div>
         </div>

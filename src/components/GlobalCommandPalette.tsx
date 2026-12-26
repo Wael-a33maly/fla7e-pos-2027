@@ -88,10 +88,13 @@ export const GlobalCommandPalette: React.FC<GlobalCommandPaletteProps> = ({ open
       { id: 'nav_loy', group: 'الشاشات', label: 'برنامج الولاء وعلاقات العملاء (CRM)', keywords: 'loyalty crm نقاط ولاء عملاء واتساب', icon: Sparkles, onSelect: go('loyalty') },
       { id: 'nav_ana', group: 'الشاشات', label: 'التحليلات الذكية (ABC / توقع النفاد / الهامش)', keywords: 'analytics abc forecast margin ذكية', icon: TrendingUp, onSelect: go('smart_analytics') },
       { id: 'nav_rep', group: 'الشاشات', label: 'التقارير العامة والمبيعات', keywords: 'reports تقارير', icon: BarChart3, onSelect: go('reports') },
-      { id: 'nav_store', group: 'الشاشات', label: 'إدارة المتجر الإلكتروني ولوحة التجهيز', keywords: 'store orders kanban متجر طلبات', icon: Store, onSelect: go('store_admin') },
+      { id: 'nav_store', group: 'الشاشات', label: 'المتجر الإلكتروني (الطلبات والتجهيز الموحدة)', keywords: 'store orders kanban fulfillment متجر طلبات تجهيز', icon: Store, onSelect: go('store_admin', 'orders') },
+      { id: 'nav_drivers', group: 'الشاشات', label: 'السائقون والعهد والعمولات', keywords: 'drivers custody commission سائقين سائق عهدة عمولات توصيل', icon: Truck, onSelect: go('drivers', 'drivers') },
+      { id: 'nav_drv_settle', group: 'الشاشات', label: 'تسوية عهد السائقين اليومية', keywords: 'driver settlement custody تسوية تصفية عهدة سائق وردية', icon: Truck, onSelect: go('drivers', 'settlement') },
+      { id: 'nav_zones', group: 'الشاشات', label: 'مناطق التوصيل (التعريفات الأساسية)', keywords: 'delivery zones مناطق توصيل محافظات قرى رسوم', icon: Package, onSelect: go('catalog', 'delivery_zones') },
       { id: 'nav_audit', group: 'الشاشات', label: 'مركز التدقيق وسجل النشاط', keywords: 'audit log تدقيق سجل نشاط', icon: ShieldCheck, onSelect: go('audit_log') },
       { id: 'nav_users', group: 'الشاشات', label: 'المستخدمون والصلاحيات', keywords: 'users permissions مستخدمين صلاحيات', icon: Users, onSelect: go('users') },
-      { id: 'nav_set', group: 'الشاشات', label: 'الإعدادات والنسخ الاحتياطي التلقائي', keywords: 'settings backup ضريبة اعدادات نسخ', icon: Settings, onSelect: go('settings') },
+      { id: 'nav_set', group: 'الشاشات', label: 'الإعدادات والنسخ الاحتياطي التلقائي', keywords: 'settings backup ضريبة اعدادات نسخ ثيم الوان خطوط', icon: Settings, onSelect: go('settings') },
     ];
   }, [onClose, setActiveSubTab, setActiveTab]);
 
@@ -242,7 +245,7 @@ export const GlobalCommandPalette: React.FC<GlobalCommandPaletteProps> = ({ open
       }}
       className="fixed inset-0 z-50 flex items-start justify-center pt-[10vh] bg-black/55 p-3 no-print"
     >
-      <div className="w-full max-w-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl overflow-hidden">
+      <div className="ui-glass-modal w-full max-w-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl overflow-hidden">
         <div className="flex items-center gap-2.5 px-4 py-3 border-b border-slate-200 dark:border-slate-800">
           <Search className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
           <input

@@ -440,25 +440,28 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {[
-                      { id: 'mysql' as const, label: 'MySQL / MariaDB (هوستنجر)', sub: 'استضافة هوستنجر المشتركة hPanel' },
-                      { id: 'file' as const, label: 'تخزين محلي مدمج', sub: 'بدون خادم خارجي' },
-                      { id: 'sqlite' as const, label: 'SQLite', sub: 'ملف قاعدة محلي' },
-                      { id: 'postgres' as const, label: 'PostgreSQL', sub: 'خادم سحابي / VPS' },
+                      { id: 'mysql' as const, label: 'MySQL / MariaDB (هوستنجر)', sub: 'استضافة هوستنجر المشتركة hPanel', active: true },
+                      { id: 'file' as const, label: 'تخزين محلي مدمج (JSON)', sub: 'بدون خادم خارجي — مفعّل', active: true },
+                      { id: 'sqlite' as const, label: 'SQLite (قريباً)', sub: 'قريباً — يُرجى استخدام الملف المحلي أو MySQL', active: false },
+                      { id: 'postgres' as const, label: 'PostgreSQL (قريباً)', sub: 'قريباً — يُرجى استخدام MySQL', active: false },
                     ].map((drv) => (
                       <button
                         key={drv.id}
                         type="button"
+                        disabled={!drv.active}
                         onClick={() => {
+                          if (!drv.active) return;
                           setDbDriver(drv.id);
                           setDbTestResult(null);
                           if (drv.id === 'mysql') {
                             setDbHost((prev) => (prev === '127.0.0.1' || !prev ? 'localhost' : prev));
                             setDbPort(3306);
                           }
-                          if (drv.id === 'postgres') setDbPort(5432);
                         }}
                         className={`p-3 rounded-xl border text-right transition-colors ${
-                          dbDriver === drv.id
+                          !drv.active
+                            ? 'opacity-50 cursor-not-allowed border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40'
+                            : dbDriver === drv.id
                             ? 'border-teal-700 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300'
                             : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
                         }`}

@@ -109,7 +109,7 @@ export const SearchablePicker: React.FC<SearchablePickerProps> = ({
   };
 
   return (
-    <div ref={containerRef} className={`relative ${className}`}>
+    <div ref={containerRef} data-dropdown-open={open ? 'true' : undefined} className={`relative ${open ? 'z-[60]' : ''} ${className}`}>
       {label && (
         <label className="block mb-1 text-[11px] font-bold text-slate-600 dark:text-slate-300">
           {label}
@@ -186,7 +186,7 @@ export const SearchablePicker: React.FC<SearchablePickerProps> = ({
       </div>
 
       {open && (
-        <div className="absolute z-50 left-0 right-0 mt-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
+        <div className="absolute z-[60] left-0 right-0 mt-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
           <div className="p-2 border-b border-slate-100 dark:border-slate-800 flex items-center gap-1.5">
             <div className="relative flex-1">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />

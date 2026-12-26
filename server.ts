@@ -11,17 +11,23 @@ import { fileURLToPath } from 'url';
 import { AppSeedBundle, INITIAL_SEED } from './src/data/seedData';
 import {
   ConflictRecord,
+  DriverSettlement,
   Expense,
   InstallmentPlan,
   Invoice,
+  ProductBatch,
+  PurchaseOrder,
   SalesRepCommissionScheme,
+  SerialNumberRecord,
   Shift,
+  StoreCoupon,
   StoreDeliveryZone,
   StoreOrder,
   StoreOrderItem,
   StorePaymentMethodKey,
   StorePaymentStatus,
   User,
+  UserAuthMode,
 } from './src/types/pos';
 import { classifyPaymentMethodType, mergeChartOfAccounts } from './src/utils/accountingEngine';
 import {
@@ -44,6 +50,7 @@ import {
   MysqlChartAccountRow,
   MysqlStoreSnapshot,
   generateMysqlSchemaSql,
+  getMysqlTableCount,
   loadStateFromMysql,
   saveStateToMysql,
   testMysqlConnection,
@@ -167,7 +174,7 @@ interface ActiveUserSession {
   loginAt: string;
 }
 
-type ServerUser = User & { pinHash?: string };
+type ServerUser = User & { pinHash?: string; passwordHash?: string };
 
 interface PersistedStore extends AppSeedBundle {
   users: ServerUser[];
@@ -176,26 +183,41 @@ interface PersistedStore extends AppSeedBundle {
   loyaltyTxs?: Array<Record<string, unknown>>;
   roleTemplates?: Array<Record<string, unknown>>;
   salesRepCommissionSchemes?: SalesRepCommissionScheme[];
+  driverSettlements?: DriverSettlement[];
+  purchaseOrders?: PurchaseOrder[];
+  productBatches?: ProductBatch[];
+  serialRecords?: SerialNumberRecord[];
   processedIdempotencyKeys: Record<string, { invoiceId: string; createdAt: string }>;
   conflicts: ConflictRecord[];
   activeSessions: Record<string, ActiveUserSession>;
   stateRevisions?: Record<string, number>;
 }
 
-function hashUserPin(pin: string): string {
+function resolveUserAuthMode(u: ServerUser): UserAuthMode {
+  if (u.authMode === 'pin' || u.authMode === 'password' || u.authMode === 'both') {
+    return u.authMode;
+  }
+  const hasPinCred = Boolean(u.pinHash || (u.pinCode && String(u.pinCode).trim()));
+  const hasPassCred = Boolean(u.passwordHash || (typeof u.password === 'string' && u.password.length > 0));
+  if (hasPinCred && hasPassCred) return 'both';
+  if (hasPassCred && !hasPinCred) return 'password';
+  return 'pin';
+}
+
+function hashUserPin(secret: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(pin, salt, 32).toString('hex');
+  const derived = crypto.scryptSync(secret, salt, 32).toString('hex');
   return `scrypt:${salt}:${derived}`;
 }
 
-function verifyUserPinHash(pin: string, stored?: string): boolean {
+function verifyUserPinHash(secret: string, stored?: string): boolean {
   if (!stored || !stored.startsWith('scrypt:')) return false;
   const parts = stored.split(':');
   if (parts.length !== 3) return false;
   const [, salt, hex] = parts;
   if (!salt || !hex) return false;
   try {
-    const derived = crypto.scryptSync(pin, salt, 32);
+    const derived = crypto.scryptSync(secret, salt, 32);
     const expected = Buffer.from(hex, 'hex');
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
@@ -204,24 +226,80 @@ function verifyUserPinHash(pin: string, stored?: string): boolean {
   }
 }
 
-function verifyUserPin(pin: string, user: ServerUser): boolean {
-  const clean = String(pin || '').trim();
-  if (!clean) return false;
-  if (user.pinHash) {
-    return verifyUserPinHash(clean, user.pinHash);
+function verifyUserPin(secret: string, user: ServerUser): boolean {
+  const raw = typeof secret === 'string' ? secret : String(secret || '');
+  if (raw.length === 0 || raw.length > 512) return false;
+  const mode = resolveUserAuthMode(user);
+
+  if (mode === 'pin' || mode === 'both') {
+    const cleanPin = raw.trim();
+    if (cleanPin) {
+      if (user.pinHash && verifyUserPinHash(cleanPin, user.pinHash)) return true;
+      if (user.pinCode && timingSafeStringEqual(String(user.pinCode).trim(), cleanPin)) return true;
+    }
   }
-  if (user.pinCode) {
-    return timingSafeStringEqual(String(user.pinCode).trim(), clean);
+
+  if (mode === 'password' || mode === 'both') {
+    if (user.passwordHash && verifyUserPinHash(raw, user.passwordHash)) return true;
+    if (typeof user.password === 'string' && user.password.length > 0 && timingSafeStringEqual(user.password, raw)) {
+      return true;
+    }
   }
+
   return false;
 }
 
+function mergeServerUserCredentials(incoming: ServerUser, prev: ServerUser | undefined, tenantId: string): ServerUser {
+  const cleanPin = String(incoming.pinCode || '').trim();
+  const incomingPassword = typeof incoming.password === 'string' ? incoming.password : '';
+  const requestedMode = resolveUserAuthMode(
+    incoming.authMode
+      ? incoming
+      : {
+          ...incoming,
+          pinHash: incoming.pinHash ?? prev?.pinHash,
+          passwordHash: incoming.passwordHash ?? prev?.passwordHash,
+        }
+  );
+
+  let pinHash: string | undefined;
+  if (requestedMode !== 'password') {
+    if (cleanPin && /^\d{4,10}$/.test(cleanPin)) {
+      pinHash = hashUserPin(cleanPin);
+    } else {
+      pinHash = incoming.pinHash ?? prev?.pinHash;
+    }
+  }
+
+  let passwordHash: string | undefined;
+  if (requestedMode !== 'pin') {
+    if (incomingPassword.length > 0 && incomingPassword.length <= 512) {
+      passwordHash = hashUserPin(incomingPassword);
+    } else {
+      passwordHash = incoming.passwordHash ?? prev?.passwordHash;
+    }
+  }
+
+  const { password: _pwd, hasPin: _hp, hasPassword: _hpw, ...cleanRest } = incoming;
+  return {
+    ...cleanRest,
+    tenantId,
+    authMode: requestedMode,
+    pinCode: '',
+    pinHash,
+    passwordHash,
+  };
+}
+
 function sanitizeUserForClient(u: ServerUser): User {
-  const { pinHash: _pinHash, ...rest } = u;
+  const { pinHash: _pinHash, passwordHash: _passwordHash, password: _password, ...rest } = u;
+  const authMode = resolveUserAuthMode(u);
   return {
     ...rest,
+    authMode,
     pinCode: '',
-    hasPin: Boolean(u.pinHash || u.pinCode),
+    hasPin: Boolean(u.pinHash || (u.pinCode && String(u.pinCode).trim())),
+    hasPassword: Boolean(u.passwordHash || (typeof u.password === 'string' && u.password.length > 0)),
   };
 }
 
@@ -281,6 +359,16 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
     if (!next.pinHash && next.pinCode && /^\d{4,10}$/.test(String(next.pinCode).trim())) {
       storeDirty = true;
       next = { ...next, pinHash: hashUserPin(String(next.pinCode).trim()), pinCode: '' };
+    }
+    if (!next.passwordHash && typeof next.password === 'string' && next.password.length > 0) {
+      storeDirty = true;
+      const { password: rawPwd, ...restUser } = next;
+      next = { ...restUser, passwordHash: hashUserPin(rawPwd) };
+    }
+    const inferredMode = resolveUserAuthMode(next);
+    if (next.authMode !== inferredMode) {
+      storeDirty = true;
+      next = { ...next, authMode: inferredMode };
     }
     return next;
   });
@@ -346,6 +434,18 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
     parsed.salesRepCommissionSchemes = [];
     storeDirty = true;
   }
+  if (!Array.isArray(parsed.purchaseOrders)) {
+    parsed.purchaseOrders = [];
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.productBatches)) {
+    parsed.productBatches = [];
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.serialRecords)) {
+    parsed.serialRecords = [];
+    storeDirty = true;
+  }
   const primaryTenant = parsed.tenants?.[0];
   if (primaryTenant) {
     if (!parsed.storeSettings || typeof parsed.storeSettings !== 'object') {
@@ -409,6 +509,10 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
     }
     if (!Array.isArray(parsed.storeOrders)) {
       parsed.storeOrders = [];
+      storeDirty = true;
+    }
+    if (!Array.isArray(parsed.driverSettlements)) {
+      parsed.driverSettlements = [];
       storeDirty = true;
     }
   }
@@ -563,8 +667,12 @@ function buildMysqlSnapshot(
     storeCoupons: store.storeCoupons || [],
     storeDeliveryZones: store.storeDeliveryZones || [],
     storeDrivers: store.storeDrivers || [],
+    driverSettlements: store.driverSettlements || [],
     storeCustomers: (store.storeCustomers || []) as unknown as Array<Record<string, unknown>>,
     storeOrders: store.storeOrders || [],
+    purchaseOrders: store.purchaseOrders || [],
+    productBatches: store.productBatches || [],
+    serialRecords: store.serialRecords || [],
     processedIdempotencyKeys: store.processedIdempotencyKeys || {},
     activeSessions: store.activeSessions || {},
     installLockJson: extra?.installLockJson,
@@ -573,24 +681,75 @@ function buildMysqlSnapshot(
 }
 
 let mysqlSyncInFlight = false;
+let mysqlSyncRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let mysqlSyncPending: {
   dbCfg: DbConfigRecord;
   payloadJson: string;
   snapshot: MysqlStoreSnapshot;
 } | null = null;
+const mysqlSyncState: {
+  status: 'disabled' | 'idle' | 'syncing' | 'ok' | 'error';
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  retryCount: number;
+  consecutiveFailures: number;
+  nextRetryAt: string | null;
+} = {
+  status: 'disabled',
+  lastSyncedAt: null,
+  lastError: null,
+  retryCount: 0,
+  consecutiveFailures: 0,
+  nextRetryAt: null,
+};
 
 function flushMysqlSyncQueue() {
   if (mysqlSyncInFlight || !mysqlSyncPending) return;
+  if (mysqlSyncRetryTimer) {
+    clearTimeout(mysqlSyncRetryTimer);
+    mysqlSyncRetryTimer = null;
+  }
   const nextJob = mysqlSyncPending;
   mysqlSyncPending = null;
   mysqlSyncInFlight = true;
+  mysqlSyncState.status = 'syncing';
+  mysqlSyncState.nextRetryAt = null;
   saveStateToMysql(nextJob.dbCfg, nextJob.payloadJson, nextJob.snapshot)
+    .then(() => {
+      mysqlSyncState.status = 'ok';
+      mysqlSyncState.lastSyncedAt = new Date().toISOString();
+      mysqlSyncState.lastError = null;
+      mysqlSyncState.consecutiveFailures = 0;
+      mysqlSyncState.retryCount = 0;
+      mysqlSyncState.nextRetryAt = null;
+    })
     .catch((err) => {
       console.error('Failed to sync store to Hostinger MySQL:', err);
+      mysqlSyncState.status = 'error';
+      mysqlSyncState.lastError = err instanceof Error ? err.message : String(err);
+      mysqlSyncState.consecutiveFailures += 1;
+      if (mysqlSyncState.consecutiveFailures <= 5) {
+        mysqlSyncState.retryCount += 1;
+        // Exponential backoff: 5s, 10s, 20s, 40s, 60s
+        const delayMs = Math.min(60_000, 5_000 * Math.pow(2, mysqlSyncState.consecutiveFailures - 1));
+        mysqlSyncState.nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+        // Re-queue latest job if nothing newer replaced it
+        if (!mysqlSyncPending) {
+          mysqlSyncPending = {
+            dbCfg: nextJob.dbCfg,
+            payloadJson: JSON.stringify(db, null, 2),
+            snapshot: buildMysqlSnapshot(db),
+          };
+        }
+        mysqlSyncRetryTimer = setTimeout(() => {
+          mysqlSyncRetryTimer = null;
+          flushMysqlSyncQueue();
+        }, delayMs);
+      }
     })
     .finally(() => {
       mysqlSyncInFlight = false;
-      if (mysqlSyncPending) {
+      if (mysqlSyncPending && mysqlSyncState.status !== 'error') {
         flushMysqlSyncQueue();
       }
     });
@@ -611,12 +770,15 @@ function saveStore(extra?: { installLockJson?: string; adminPasswordSha256?: str
 
   const dbCfg = readFullDbConfig();
   if (dbCfg.driver === 'mysql' && dbCfg.database && dbCfg.username) {
+    mysqlSyncState.consecutiveFailures = 0;
     mysqlSyncPending = {
       dbCfg,
       payloadJson,
       snapshot: buildMysqlSnapshot(db, extra),
     };
     flushMysqlSyncQueue();
+  } else {
+    mysqlSyncState.status = 'disabled';
   }
 }
 
@@ -846,23 +1008,89 @@ async function startServer() {
     });
   });
 
-  // Strict PIN-only login verification (timing-safe comparison + lockout + security notification)
+  app.get('/api/v1/db/health', async (req, res) => {
+    const dbCfg = readFullDbConfig();
+    const safeCfg = readSafeDbConfig();
+    let storeFileExists = false;
+    let storeFileSizeBytes = 0;
+    try {
+      if (fs.existsSync(STORE_PATH)) {
+        storeFileExists = true;
+        storeFileSizeBytes = fs.statSync(STORE_PATH).size;
+      }
+    } catch {
+      // ignore stat errors
+    }
+
+    let liveMysqlProbe: { ok: boolean; version?: string; message?: string } | null = null;
+    if (req.query.probe === '1' && dbCfg.driver === 'mysql' && dbCfg.database && dbCfg.username) {
+      liveMysqlProbe = await testMysqlConnection(dbCfg).catch((err) => ({
+        ok: false,
+        message: err instanceof Error ? err.message : 'فشل الاتصال بـ MySQL',
+      }));
+    }
+
+    const activeMysqlStatus =
+      dbCfg.driver === 'mysql'
+        ? mysqlSyncState.status === 'disabled'
+          ? 'idle'
+          : mysqlSyncState.status
+        : 'disabled';
+
+    res.json({
+      success: true,
+      driver: dbCfg.driver,
+      engineImplemented: dbCfg.driver === 'mysql' || dbCfg.driver === 'file',
+      tableCount: getMysqlTableCount(safeCfg.prefix || 'a33_'),
+      storeFileExists,
+      storeFileSizeBytes,
+      mysqlSync: {
+        ...mysqlSyncState,
+        status: activeMysqlStatus,
+        pendingInQueue: Boolean(mysqlSyncPending),
+        inFlight: mysqlSyncInFlight,
+      },
+      ...(liveMysqlProbe ? { liveMysqlProbe } : {}),
+      counts: {
+        tenants: db.tenants.length,
+        branches: db.branches.length,
+        products: db.products.length,
+        customers: db.customers.length,
+        invoices: db.invoices.length,
+        shifts: db.shifts.length,
+        purchaseOrders: (db.purchaseOrders || []).length,
+        productBatches: (db.productBatches || []).length,
+        serialRecords: (db.serialRecords || []).length,
+      },
+    });
+  });
+
+  // Credential verification (PIN, Password of any length/language/symbols, or Both)
   app.post('/api/v1/auth/verify-pin', pinRateLimiter, (req, res) => {
-    const { tenantId, userId, pinCode, issueSession, sessionId, deviceId, deviceLabel } = req.body as {
+    const { tenantId, userId, pinCode, password, credential, issueSession, sessionId, deviceId, deviceLabel } = req.body as {
       tenantId?: string;
       userId?: string;
       pinCode?: string;
+      password?: string;
+      credential?: string;
       issueSession?: boolean;
       sessionId?: string;
       deviceId?: string;
       deviceLabel?: string;
     };
-    const cleanPin = String(pinCode || '').trim();
-    if (!/^\d{4,10}$/.test(cleanPin)) {
+    const rawCredential =
+      typeof password === 'string' && password.length > 0
+        ? password
+        : typeof credential === 'string' && credential.length > 0
+        ? credential
+        : typeof pinCode === 'string'
+        ? pinCode
+        : '';
+    if (rawCredential.length === 0 || rawCredential.length > 512) {
       res.status(422).json({
         success: false,
-        code: 'INVALID_PIN_FORMAT',
-        message: 'الرمز السريع يجب أن يتكون من 4 إلى 10 أرقام فقط.',
+        code: 'INVALID_CREDENTIAL_FORMAT',
+        message: 'يرجى إدخال رمز الدخول أو كلمة المرور بشكل صحيح.',
       });
       return;
     }
@@ -889,7 +1117,7 @@ async function startServer() {
       ? scopedUsers.filter((u) => u.id === userId)
       : scopedUsers;
 
-    const matchedUsers = candidateUsers.filter((u) => verifyUserPin(cleanPin, u));
+    const matchedUsers = candidateUsers.filter((u) => verifyUserPin(rawCredential, u));
 
     if (matchedUsers.length === 0) {
       const nextCount = (failBucket && failBucket.resetAt > now ? failBucket.count : 0) + 1;
@@ -979,6 +1207,9 @@ async function startServer() {
         name: verified.name,
         email: verified.email,
         role: verified.role,
+        authMode: resolveUserAuthMode(verified),
+        hasPin: Boolean(verified.pinHash || (verified.pinCode && String(verified.pinCode).trim())),
+        hasPassword: Boolean(verified.passwordHash || (typeof verified.password === 'string' && verified.password.length > 0)),
         active: verified.active,
       },
       session: sessionData,
@@ -987,12 +1218,14 @@ async function startServer() {
 
   // Single Active Session per User (Auto-kick previous devices only with valid credential or matching session)
   app.post('/api/v1/auth/login-session', pinRateLimiter, (req, res) => {
-    const { userId, sessionId, deviceId, deviceLabel, pinCode } = req.body as {
+    const { userId, sessionId, deviceId, deviceLabel, pinCode, password, credential } = req.body as {
       userId?: string;
       sessionId?: string;
       deviceId?: string;
       deviceLabel?: string;
       pinCode?: string;
+      password?: string;
+      credential?: string;
     };
     if (!userId || !sessionId) {
       res.status(422).json({ success: false, message: 'معرف المستخدم ومعرف الجلسة مطلوبان.' });
@@ -1006,8 +1239,15 @@ async function startServer() {
     const previous = db.activeSessions[userId];
     const replacedOther = Boolean(previous && previous.sessionId !== sessionId);
     if (replacedOther) {
-      const providedPin = String(pinCode || '').trim();
-      const hasValidPin = Boolean(providedPin && verifyUserPin(providedPin, existingUser));
+      const providedCredential =
+        typeof password === 'string' && password.length > 0
+          ? password
+          : typeof credential === 'string' && credential.length > 0
+          ? credential
+          : typeof pinCode === 'string'
+          ? pinCode
+          : '';
+      const hasValidPin = Boolean(providedCredential && verifyUserPin(providedCredential, existingUser));
       let hasAdminSwitchAuth = false;
       if (!hasValidPin) {
         const caller = getVerifiedCaller(req, existingUser.tenantId);
@@ -1364,15 +1604,39 @@ async function startServer() {
       roleTemplates: (db.roleTemplates || []).filter((rt) => !rt.tenantId || String(rt.tenantId) === tenantId || String(rt.tenantId) === 'global'),
       suppliers: db.suppliers.filter((s) => s.tenantId === tenantId),
       purchases: db.purchases.filter((p) => p.tenantId === tenantId),
+      purchaseOrders: (db.purchaseOrders || []).filter((po) => po.tenantId === tenantId),
       warehouseInvoices: db.warehouseInvoices.filter((w) => w.tenantId === tenantId),
+      productBatches: (db.productBatches || []).filter((b) => b.tenantId === tenantId),
+      serialRecords: (db.serialRecords || []).filter((sr) => sr.tenantId === tenantId),
       expenses: db.expenses.filter((e) => e.tenantId === tenantId),
       accountingVouchers: db.accountingVouchers.filter((a) => a.tenantId === tenantId),
+      labelTemplates: (db.labelTemplates || []).filter((t) => t.tenantId === tenantId),
+      printJobs: (db.printJobs || []).filter((pj) => pj.tenantId === tenantId),
+      pushRules: db.pushRules || [],
+      notifications: (db.notifications || []).filter((n) => n.tenantId === tenantId),
+      apiKeys: (db.apiKeys || []).filter((k) => k.tenantId === tenantId),
+      webhooks: (db.webhooks || []).filter((w) => w.tenantId === tenantId),
+      auditLogs: (db.auditLogs || []).filter((a) => a.tenantId === tenantId),
       storeSettings: db.storeSettings?.[tenantId] || { ...DEFAULT_STORE_SETTINGS },
       storeSlides: (db.storeSlides || []).filter((s) => s.tenantId === tenantId),
       storeOffers: (db.storeOffers || []).filter((o) => o.tenantId === tenantId),
       storeCoupons: (db.storeCoupons || []).filter((c) => c.tenantId === tenantId),
       storeDeliveryZones: (db.storeDeliveryZones || []).filter((z) => z.tenantId === tenantId),
       storeDrivers: (db.storeDrivers || []).filter((d) => d.tenantId === tenantId),
+      driverSettlements: (db.driverSettlements || []).filter((st) => st.tenantId === tenantId),
+      storeCustomers: (db.storeCustomers || [])
+        .filter((c) => c.tenantId === tenantId)
+        .map((c) => ({
+          id: c.id,
+          tenantId: c.tenantId,
+          name: c.name,
+          phone: c.phone,
+          email: c.email,
+          address: c.address,
+          zoneId: c.zoneId,
+          savedAddresses: Array.isArray(c.savedAddresses) ? c.savedAddresses : [],
+          createdAt: c.createdAt,
+        })),
       storeOrders: (db.storeOrders || []).filter((o) => o.tenantId === tenantId),
     };
     const serialized = JSON.stringify(data);
@@ -1386,7 +1650,7 @@ async function startServer() {
       caller?.id || 'system',
       caller?.name || 'النظام',
       undefined,
-      `تصدير نسخة احتياطية (${data.products.length} منتج، ${data.invoices.length} فاتورة، ${data.storeOrders.length} طلب متجر)`
+      `تصدير نسخة احتياطية كاملة (${data.products.length} منتج، ${data.invoices.length} فاتورة، ${data.purchaseOrders.length} طلب شراء، ${data.storeOrders.length} طلب متجر)`
     );
     saveStore();
 
@@ -1394,7 +1658,7 @@ async function startServer() {
       success: true,
       meta: {
         tenantId,
-        version: '1.0.0',
+        version: '2.0.0',
         revision: getTenantRevision(tenantId),
         createdAt: new Date().toISOString(),
         checksum,
@@ -1404,10 +1668,679 @@ async function startServer() {
           customers: data.customers.length,
           invoices: data.invoices.length,
           shifts: data.shifts.length,
+          purchaseOrders: data.purchaseOrders.length,
           storeOrders: data.storeOrders.length,
         },
       },
       data,
+    });
+  });
+
+  // Fiscal Year-End Closing & Rollover Archives
+  const FISCAL_ARCHIVES_DIR = path.resolve(DATA_DIR, 'fiscal-archives');
+  const safeArchiveName = (raw: string) => raw.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const resolveSafeArchivePath = (fileName: string): string | null => {
+    const safeFile = safeArchiveName(fileName || '');
+    if (!safeFile || safeFile === '.' || safeFile === '..') return null;
+    const resolved = path.resolve(FISCAL_ARCHIVES_DIR, safeFile);
+    if (!resolved.startsWith(FISCAL_ARCHIVES_DIR + path.sep)) return null;
+    return resolved;
+  };
+  const writeArchiveAtomic = (fullPath: string, payload: unknown) => {
+    fs.mkdirSync(FISCAL_ARCHIVES_DIR, { recursive: true });
+    const tmpPath = `${fullPath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, fullPath);
+  };
+  const readArchiveJson = (fullPath: string): { meta?: Record<string, unknown>; data?: Record<string, unknown> } | null => {
+    try {
+      if (!fs.existsSync(fullPath)) return null;
+      const raw = fs.readFileSync(fullPath, 'utf-8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  app.get('/api/v1/admin/fiscal-archives', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin', 'branch_manager']);
+    if (!caller) return;
+    const tenant = db.tenants.find((t) => t.id === tenantId);
+    const list = Array.isArray(tenant?.settings?.fiscalArchives) ? tenant!.settings.fiscalArchives! : [];
+    const enriched = list.map((meta) => {
+      const fullPath = resolveSafeArchivePath(meta.fileName || '');
+      const fileExists = fullPath ? fs.existsSync(fullPath) : false;
+      const fileSizeBytes = fileExists && fullPath ? fs.statSync(fullPath).size : 0;
+      return { ...meta, fileExists, fileSizeBytes };
+    });
+    res.json({ success: true, data: enriched });
+  });
+
+  app.get('/api/v1/admin/fiscal-archives/:archiveId/download', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const tenant = db.tenants.find((t) => t.id === tenantId);
+    const list = Array.isArray(tenant?.settings?.fiscalArchives) ? tenant!.settings.fiscalArchives! : [];
+    const meta = list.find((a) => a.id === req.params.archiveId && a.tenantId === tenantId);
+    if (!meta) {
+      res.status(404).json({ success: false, message: 'لم يتم العثور على أرشيف السنة المالية المطلوب.' });
+      return;
+    }
+    const safeFile = safeArchiveName(meta.fileName);
+    const fullPath = resolveSafeArchivePath(safeFile);
+    if (!fullPath || !fs.existsSync(fullPath)) {
+      res.status(404).json({ success: false, message: 'ملف الأرشيف غير موجود على الخادم.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFile}"`);
+    res.sendFile(fullPath);
+  });
+
+  // Standalone Closed Fiscal Year State — Super Admin ONLY (reads independently from archive JSON)
+  app.get('/api/v1/admin/fiscal-archives/:archiveId/state', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin']);
+    if (!caller) return;
+    const tenant = db.tenants.find((t) => t.id === tenantId);
+    const list = Array.isArray(tenant?.settings?.fiscalArchives) ? tenant!.settings.fiscalArchives! : [];
+    const meta = list.find((a) => a.id === req.params.archiveId && a.tenantId === tenantId);
+    if (!meta) {
+      res.status(404).json({ success: false, message: 'لم يتم العثور على ملف السنة المالية المغلقة.' });
+      return;
+    }
+    const fullPath = resolveSafeArchivePath(meta.fileName);
+    if (!fullPath) {
+      res.status(400).json({ success: false, message: 'مسار ملف الأرشيف غير صالح.' });
+      return;
+    }
+    const parsed = readArchiveJson(fullPath);
+    if (!parsed || !parsed.data || typeof parsed.data !== 'object') {
+      res.status(404).json({ success: false, message: 'تعذّر قراءة محتوى ملف السنة المالية المغلقة.' });
+      return;
+    }
+    const d = parsed.data as Record<string, unknown>;
+    const liveUsers = db.users.filter((u) => u.tenantId === tenantId).map(sanitizeUserForClient);
+    const archiveTenantRaw = (d.tenant || tenant) as typeof tenant;
+    const archiveTenant = archiveTenantRaw
+      ? {
+          ...archiveTenantRaw,
+          settings: {
+            ...archiveTenantRaw.settings,
+            // Always keep live archive index visible so Super Admin can switch between years smoothly
+            fiscalArchives: list,
+          },
+        }
+      : tenant;
+    const archiveUsers = Array.isArray(d.users) && d.users.length > 0
+      ? (d.users as ServerUser[]).map(sanitizeUserForClient)
+      : liveUsers;
+    // Ensure active super_admin user always exists inside archive view for session continuity
+    const hasCaller = archiveUsers.some((u) => u.id === caller.id);
+    const mergedUsers = hasCaller ? archiveUsers : [sanitizeUserForClient(caller), ...archiveUsers];
+
+    res.json({
+      success: true,
+      archive: meta,
+      revision: Number((parsed.meta as { revision?: number } | undefined)?.revision || 1),
+      data: {
+        tenant: archiveTenant,
+        branches: Array.isArray(d.branches) ? d.branches : db.branches.filter((b) => b.tenantId === tenantId),
+        warehouses: Array.isArray(d.warehouses) ? d.warehouses : (db.warehouses || []).filter((w) => w.tenantId === tenantId),
+        users: mergedUsers,
+        categories: Array.isArray(d.categories) ? d.categories : [],
+        units: Array.isArray(d.units) ? d.units : [],
+        products: Array.isArray(d.products) ? d.products : [],
+        paymentMethods: Array.isArray(d.paymentMethods) ? d.paymentMethods : [],
+        salesReps: Array.isArray(d.salesReps) ? d.salesReps : [],
+        salesRepCommissionSchemes: Array.isArray(d.salesRepCommissionSchemes) ? d.salesRepCommissionSchemes : [],
+        customers: Array.isArray(d.customers) ? d.customers : [],
+        shifts: Array.isArray(d.shifts) ? d.shifts : [],
+        invoices: Array.isArray(d.invoices) ? d.invoices : [],
+        installmentPlans: Array.isArray(d.installmentPlans) ? d.installmentPlans : [],
+        quotations: Array.isArray(d.quotations) ? d.quotations : [],
+        loyaltyTxs: Array.isArray(d.loyaltyTxs) ? d.loyaltyTxs : [],
+        roleTemplates: Array.isArray(d.roleTemplates)
+          ? d.roleTemplates
+          : (db.roleTemplates || []).filter((rt) => !rt.tenantId || String(rt.tenantId) === tenantId || String(rt.tenantId) === 'global'),
+        suppliers: Array.isArray(d.suppliers) ? d.suppliers : [],
+        purchases: Array.isArray(d.purchases) ? d.purchases : [],
+        purchaseOrders: Array.isArray(d.purchaseOrders) ? d.purchaseOrders : [],
+        warehouseInvoices: Array.isArray(d.warehouseInvoices) ? d.warehouseInvoices : [],
+        productBatches: Array.isArray(d.productBatches) ? d.productBatches : [],
+        serialRecords: Array.isArray(d.serialRecords) ? d.serialRecords : [],
+        expenses: Array.isArray(d.expenses) ? d.expenses : [],
+        accountingVouchers: Array.isArray(d.accountingVouchers) ? d.accountingVouchers : [],
+        labelTemplates: Array.isArray(d.labelTemplates) ? d.labelTemplates : [],
+        printJobs: Array.isArray(d.printJobs) ? d.printJobs : [],
+        pushRules: Array.isArray(d.pushRules) ? d.pushRules : db.pushRules,
+        pushSubscriptions: [],
+        notifications: Array.isArray(d.notifications) ? d.notifications : [],
+        apiKeys: [],
+        webhooks: [],
+        auditLogs: Array.isArray(d.auditLogs) ? d.auditLogs : [],
+        conflicts: [],
+        storeSettings: d.storeSettings && typeof d.storeSettings === 'object' ? d.storeSettings : { ...DEFAULT_STORE_SETTINGS },
+        storeSlides: Array.isArray(d.storeSlides) ? d.storeSlides : [],
+        storeOffers: Array.isArray(d.storeOffers) ? d.storeOffers : [],
+        storeCoupons: Array.isArray(d.storeCoupons) ? d.storeCoupons : [],
+        storeDeliveryZones: Array.isArray(d.storeDeliveryZones) ? d.storeDeliveryZones : [],
+        storeDrivers: Array.isArray(d.storeDrivers) ? d.storeDrivers : [],
+        storeCustomers: Array.isArray(d.storeCustomers) ? d.storeCustomers : [],
+        storeOrders: Array.isArray(d.storeOrders) ? d.storeOrders : [],
+        driverSettlements: Array.isArray(d.driverSettlements) ? d.driverSettlements : [],
+      },
+    });
+  });
+
+  // Persist edits INSIDE a standalone closed fiscal year JSON file ONLY (never touches live mizan-store.json records)
+  app.put('/api/v1/admin/fiscal-archives/:archiveId/state', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin']);
+    if (!caller) return;
+    const tenantIdx = db.tenants.findIndex((t) => t.id === tenantId);
+    const tenant = tenantIdx >= 0 ? db.tenants[tenantIdx] : undefined;
+    const list = Array.isArray(tenant?.settings?.fiscalArchives) ? tenant!.settings.fiscalArchives! : [];
+    const metaIdx = list.findIndex((a) => a.id === req.params.archiveId && a.tenantId === tenantId);
+    if (!tenant || metaIdx < 0) {
+      res.status(404).json({ success: false, message: 'لم يتم العثور على ملف السنة المالية المغلقة.' });
+      return;
+    }
+    const meta = list[metaIdx];
+    const fullPath = resolveSafeArchivePath(meta.fileName);
+    if (!fullPath) {
+      res.status(400).json({ success: false, message: 'مسار ملف الأرشيف غير صالح.' });
+      return;
+    }
+    const parsed = readArchiveJson(fullPath);
+    if (!parsed || !parsed.data || typeof parsed.data !== 'object') {
+      res.status(404).json({ success: false, message: 'ملف الأرشيف غير موجود أو تالف على الخادم.' });
+      return;
+    }
+
+    const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const existingData = { ...(parsed.data as Record<string, unknown>) };
+    const allowedArrayKeys = [
+      'branches',
+      'warehouses',
+      'categories',
+      'units',
+      'products',
+      'paymentMethods',
+      'salesReps',
+      'salesRepCommissionSchemes',
+      'customers',
+      'shifts',
+      'invoices',
+      'installmentPlans',
+      'quotations',
+      'loyaltyTxs',
+      'roleTemplates',
+      'suppliers',
+      'purchases',
+      'purchaseOrders',
+      'warehouseInvoices',
+      'productBatches',
+      'serialRecords',
+      'expenses',
+      'accountingVouchers',
+      'labelTemplates',
+      'printJobs',
+      'notifications',
+      'auditLogs',
+      'storeSlides',
+      'storeOffers',
+      'storeCoupons',
+      'storeDeliveryZones',
+      'storeDrivers',
+      'storeOrders',
+      'driverSettlements',
+    ];
+    const editedKeys: string[] = [];
+    for (const key of allowedArrayKeys) {
+      if (Array.isArray(payload[key])) {
+        existingData[key] = (payload[key] as Array<Record<string, unknown>>).map((row) => ({
+          ...row,
+          tenantId,
+        }));
+        editedKeys.push(key);
+      }
+    }
+    if (Array.isArray(payload.tenants)) {
+      const updatedTenant = (payload.tenants as Array<Record<string, unknown>>).find((t) => t.id === tenantId);
+      if (updatedTenant && typeof updatedTenant === 'object') {
+        existingData.tenant = updatedTenant;
+        editedKeys.push('tenant');
+      }
+    }
+    if (Array.isArray(payload.users)) {
+      existingData.users = (payload.users as ServerUser[]).map((u) => sanitizeUserForClient({ ...u, tenantId }));
+      editedKeys.push('users');
+    }
+    if (payload.storeSettings && typeof payload.storeSettings === 'object') {
+      const incoming = (payload.storeSettings as Record<string, unknown>)[tenantId];
+      if (incoming && typeof incoming === 'object') {
+        existingData.storeSettings = incoming;
+        editedKeys.push('storeSettings');
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const prevMeta = (parsed.meta && typeof parsed.meta === 'object' ? parsed.meta : {}) as Record<string, unknown>;
+    const nextRev = Number(prevMeta.revision || 1) + 1;
+
+    // Record audit entry inside archive file itself
+    const archiveLogs = Array.isArray(existingData.auditLogs)
+      ? (existingData.auditLogs as Array<Record<string, unknown>>)
+      : [];
+    existingData.auditLogs = [
+      {
+        id: `aud_arc_${Date.now().toString(36)}`,
+        tenantId,
+        action: 'accounting.fiscal_archive_edited',
+        module: 'accounting',
+        targetId: meta.id,
+        userId: caller.id,
+        userName: caller.name,
+        details: `تعديل داخل ملف السنة المغلقة (${meta.fiscalYearLabel}) — الحقول: ${editedKeys.join(', ') || 'تحديث'}`,
+        createdAt: nowIso,
+      },
+      ...archiveLogs,
+    ].slice(0, 500);
+
+    try {
+      writeArchiveAtomic(fullPath, {
+        meta: {
+          ...prevMeta,
+          revision: nextRev,
+          lastEditedAt: nowIso,
+          lastEditedBy: caller.name || 'Super Admin',
+        },
+        data: existingData,
+      });
+    } catch {
+      res.status(500).json({ success: false, message: 'تعذّر حفظ التعديل داخل ملف السنة المالية المغلقة.' });
+      return;
+    }
+
+    // Update lightweight edit metadata on live archive index + audit trail only (does NOT touch live financial data!)
+    const updatedArchives = list.map((a, i) =>
+      i === metaIdx ? { ...a, lastEditedAt: nowIso, lastEditedByName: caller.name || 'Super Admin' } : a
+    );
+    db.tenants[tenantIdx] = {
+      ...tenant,
+      settings: {
+        ...tenant.settings,
+        fiscalArchives: updatedArchives,
+      },
+    };
+    appendServerAuditLog(
+      tenantId,
+      'accounting.fiscal_archive_edited',
+      'accounting',
+      meta.id,
+      caller.id,
+      caller.name,
+      undefined,
+      `تعديل داخل ملف السنة المالية المغلقة (${meta.fiscalYearLabel}) [${editedKeys.join(', ') || 'تحديث'}] — لا يغيّر القيد الافتتاحي للسنة الحالية تلقائياً.`
+    );
+    saveStore();
+
+    res.json({
+      success: true,
+      revision: nextRev,
+      lastEditedAt: nowIso,
+      warning: 'تم الحفظ داخل ملف السنة المغلقة فقط — لن يتعدل القيد الافتتاحي للسنة الحالية تلقائياً.',
+    });
+  });
+
+  app.post('/api/v1/admin/fiscal-rollover', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+
+    const body = req.body as {
+      fiscalYearLabel?: string;
+      closedUpToDate?: string;
+      newYearStartDate?: string;
+      openingVoucherNumber?: string;
+      openingLines?: Array<{
+        accountId: string;
+        accountCode?: string;
+        accountName: string;
+        debit: number;
+        credit: number;
+        memo?: string;
+      }>;
+      customerEndingBalances?: Array<{ customerId: string; balance: number }>;
+      supplierEndingBalances?: Array<{ supplierId: string; balance: number }>;
+      totals?: {
+        netSales: number;
+        cogs: number;
+        grossProfit: number;
+        expenses: number;
+        netProfit: number;
+        totalAssets: number;
+        totalLiabilities: number;
+        totalEquity: number;
+      };
+    };
+
+    const closedUpToDate = String(body?.closedUpToDate || '').trim().slice(0, 10);
+    const newYearStartDate = String(body?.newYearStartDate || '').trim().slice(0, 10);
+    const fiscalYearLabel = String(body?.fiscalYearLabel || '').trim() || closedUpToDate.slice(0, 4);
+    const openingLines = Array.isArray(body?.openingLines) ? body.openingLines : [];
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(closedUpToDate) || !/^\d{4}-\d{2}-\d{2}$/.test(newYearStartDate)) {
+      res.status(422).json({ success: false, message: 'يرجى تحديد تاريخ إغلاق وتاريخ بداية سنة جديدة صحيحين.' });
+      return;
+    }
+    if (newYearStartDate <= closedUpToDate) {
+      res.status(422).json({ success: false, message: 'تاريخ بداية السنة الجديدة يجب أن يكون بعد تاريخ الإغلاق.' });
+      return;
+    }
+
+    const totalDebit = openingLines.reduce((s, l) => s + Number(l.debit || 0), 0);
+    const totalCredit = openingLines.reduce((s, l) => s + Number(l.credit || 0), 0);
+    if (openingLines.length >= 2 && Math.abs(totalDebit - totalCredit) > 0.05) {
+      res.status(422).json({
+        success: false,
+        message: `قيد الافتتاح المرحّل غير متزن (فرق: ${Math.abs(totalDebit - totalCredit).toFixed(3)}).`,
+      });
+      return;
+    }
+
+    const tenantIdx = db.tenants.findIndex((t) => t.id === tenantId);
+    if (tenantIdx < 0) {
+      res.status(404).json({ success: false, message: 'المنشأة غير موجودة.' });
+      return;
+    }
+    const tenant = db.tenants[tenantIdx];
+    const archiveId = `fy_${Date.now().toString(36)}`;
+    const fileName = safeArchiveName(`fiscal-archive-${tenant.slug || tenantId}-${fiscalYearLabel}-${archiveId}.json`);
+    const fullArchivePath = resolveSafeArchivePath(fileName);
+    if (!fullArchivePath) {
+      res.status(500).json({ success: false, message: 'تعذّر إنشاء مسار ملف الأرشيف.' });
+      return;
+    }
+
+    // 1. Persist COMPLETE standalone pre-rollover snapshot covering ALL tenant collections
+    const tenantInstallmentPlans = (db.installmentPlans || []).filter((p) => p.tenantId === tenantId);
+    const tenantPurchaseOrders = (db.purchaseOrders || []).filter((po) => po.tenantId === tenantId);
+    const tenantStoreOrders = (db.storeOrders || []).filter((o) => o.tenantId === tenantId);
+    const tenantBatches = (db.productBatches || []).filter((b) => b.tenantId === tenantId);
+    const tenantSerials = (db.serialRecords || []).filter((sr) => sr.tenantId === tenantId);
+    const tenantQuotations = (db.quotations || []).filter((q) => String(q.tenantId || '') === tenantId);
+    const tenantLoyaltyTxs = (db.loyaltyTxs || []).filter((tx) => String(tx.tenantId || '') === tenantId);
+    const tenantDriverSettlements = (db.driverSettlements || []).filter((ds) => ds.tenantId === tenantId);
+
+    const preRolloverSnapshot = {
+      meta: {
+        archiveId,
+        tenantId,
+        fiscalYearLabel,
+        closedUpToDate,
+        newYearStartDate,
+        archivedAt: new Date().toISOString(),
+        archivedBy: caller?.name || 'النظام',
+        revision: 1,
+      },
+      data: {
+        tenant,
+        branches: db.branches.filter((b) => b.tenantId === tenantId),
+        warehouses: (db.warehouses || []).filter((w) => w.tenantId === tenantId),
+        users: db.users.filter((u) => u.tenantId === tenantId).map(sanitizeUserForClient),
+        categories: db.categories.filter((c) => c.tenantId === tenantId),
+        units: db.units.filter((u) => u.tenantId === tenantId),
+        products: db.products.filter((p) => p.tenantId === tenantId),
+        paymentMethods: db.paymentMethods.filter((pm) => pm.tenantId === tenantId),
+        salesReps: (db.salesReps || []).filter((sr) => sr.tenantId === tenantId),
+        salesRepCommissionSchemes: (db.salesRepCommissionSchemes || []).filter((sc) => sc.tenantId === tenantId),
+        customers: db.customers.filter((c) => c.tenantId === tenantId),
+        suppliers: db.suppliers.filter((s) => s.tenantId === tenantId),
+        roleTemplates: (db.roleTemplates || []).filter((rt) => !rt.tenantId || String(rt.tenantId) === tenantId || String(rt.tenantId) === 'global'),
+        labelTemplates: (db.labelTemplates || []).filter((lt) => lt.tenantId === tenantId),
+        shifts: db.shifts.filter((s) => s.tenantId === tenantId),
+        invoices: db.invoices.filter((i) => i.tenantId === tenantId),
+        installmentPlans: tenantInstallmentPlans,
+        quotations: tenantQuotations,
+        loyaltyTxs: tenantLoyaltyTxs,
+        purchases: db.purchases.filter((p) => p.tenantId === tenantId),
+        purchaseOrders: tenantPurchaseOrders,
+        warehouseInvoices: db.warehouseInvoices.filter((w) => w.tenantId === tenantId),
+        productBatches: tenantBatches,
+        serialRecords: tenantSerials,
+        expenses: db.expenses.filter((e) => e.tenantId === tenantId),
+        accountingVouchers: db.accountingVouchers.filter((a) => a.tenantId === tenantId),
+        storeSettings: db.storeSettings?.[tenantId] || { ...DEFAULT_STORE_SETTINGS },
+        storeSlides: (db.storeSlides || []).filter((s) => s.tenantId === tenantId),
+        storeOffers: (db.storeOffers || []).filter((o) => o.tenantId === tenantId),
+        storeCoupons: (db.storeCoupons || []).filter((c) => c.tenantId === tenantId),
+        storeDeliveryZones: (db.storeDeliveryZones || []).filter((z) => z.tenantId === tenantId),
+        storeDrivers: (db.storeDrivers || []).filter((d) => d.tenantId === tenantId),
+        storeCustomers: (db.storeCustomers || []).filter((c) => c.tenantId === tenantId).map((c) => ({
+          id: c.id,
+          tenantId: c.tenantId,
+          name: c.name,
+          phone: c.phone,
+          email: c.email,
+          address: c.address,
+          zoneId: c.zoneId,
+          savedAddresses: Array.isArray(c.savedAddresses) ? c.savedAddresses : [],
+          createdAt: c.createdAt,
+        })),
+        storeOrders: tenantStoreOrders,
+        driverSettlements: tenantDriverSettlements,
+        printJobs: (db.printJobs || []).filter((pj) => pj.tenantId === tenantId),
+        notifications: (db.notifications || []).filter((n) => n.tenantId === tenantId),
+        auditLogs: (db.auditLogs || []).filter((al) => al.tenantId === tenantId),
+      },
+    };
+
+    try {
+      writeArchiveAtomic(fullArchivePath, preRolloverSnapshot);
+    } catch {
+      res.status(500).json({
+        success: false,
+        message: 'تعذّر حفظ ملف الأرشيف قبل التدوير على الخادم. تم إلغاء العملية حفاظاً على البيانات.',
+      });
+      return;
+    }
+
+    // 2. Determine open commitments carried forward vs closed records archived & cleared
+    const keptInstallmentPlans = tenantInstallmentPlans.filter((p) => p.status === 'active');
+    const keptPurchaseOrders = tenantPurchaseOrders.filter(
+      (po) => po.status === 'ordered' || po.status === 'partially_received'
+    );
+    const keptStoreOrders = tenantStoreOrders.filter(
+      (o) => o.status !== 'completed' && o.status !== 'cancelled'
+    );
+    const keptBatches = tenantBatches.filter((b) => Number(b.qty || 0) > 0);
+    const keptSerials = tenantSerials.filter((sr) => sr.status === 'in_stock' || sr.status === 'warranty');
+
+    // 3. Build comprehensive archive metadata
+    const counts = {
+      invoices: preRolloverSnapshot.data.invoices.length,
+      shifts: preRolloverSnapshot.data.shifts.length,
+      purchases: preRolloverSnapshot.data.purchases.length,
+      expenses: preRolloverSnapshot.data.expenses.length,
+      warehouseInvoices: preRolloverSnapshot.data.warehouseInvoices.length,
+      vouchers: preRolloverSnapshot.data.accountingVouchers.length,
+      quotations: tenantQuotations.length,
+      loyaltyTxs: tenantLoyaltyTxs.length,
+      driverSettlements: tenantDriverSettlements.length,
+      installmentPlansArchived: tenantInstallmentPlans.length - keptInstallmentPlans.length,
+      installmentPlansCarried: keptInstallmentPlans.length,
+      purchaseOrdersArchived: tenantPurchaseOrders.length - keptPurchaseOrders.length,
+      purchaseOrdersCarried: keptPurchaseOrders.length,
+      storeOrdersArchived: tenantStoreOrders.length - keptStoreOrders.length,
+      storeOrdersCarried: keptStoreOrders.length,
+      batchesArchived: tenantBatches.length - keptBatches.length,
+      batchesCarried: keptBatches.length,
+      serialsArchived: tenantSerials.length - keptSerials.length,
+      serialsCarried: keptSerials.length,
+      productsCount: preRolloverSnapshot.data.products.length,
+      warehousesCount: preRolloverSnapshot.data.warehouses.length,
+      customersCount: preRolloverSnapshot.data.customers.length,
+      suppliersCount: preRolloverSnapshot.data.suppliers.length,
+    };
+
+    const openingVoucherNumber =
+      String(body?.openingVoucherNumber || '').trim() || `OPN-${newYearStartDate.slice(2, 4)}${newYearStartDate.slice(5, 7)}-0001`;
+    const mainBranchId = db.branches.find((b) => b.tenantId === tenantId)?.id || '';
+
+    const archiveMeta = {
+      id: archiveId,
+      tenantId,
+      fiscalYearLabel,
+      closedUpToDate,
+      newYearStartDate,
+      createdAt: new Date().toISOString(),
+      createdByName: caller?.name || 'النظام',
+      openingVoucherNumber,
+      fileName,
+      counts,
+      totals: body?.totals || {
+        netSales: 0,
+        cogs: 0,
+        grossProfit: 0,
+        expenses: 0,
+        netProfit: 0,
+        totalAssets: 0,
+        totalLiabilities: 0,
+        totalEquity: 0,
+      },
+    };
+
+    // 4. Roll forward customer & supplier ending balances into their openingBalance field (fixed mode avoids double-counting old installments)
+    const dec = tenant.settings.decimals || 3;
+    if (Array.isArray(body?.customerEndingBalances)) {
+      const cusBalMap = new Map(body.customerEndingBalances.map((r) => [r.customerId, Number(r.balance || 0)]));
+      db.customers = db.customers.map((c) => {
+        if (c.tenantId !== tenantId || !cusBalMap.has(c.id)) return c;
+        const nextBal = Math.max(0, Number(cusBalMap.get(c.id)!.toFixed(dec)));
+        return {
+          ...c,
+          openingBalance: nextBal,
+          openingBalanceMode: 'fixed' as const,
+          openingBalanceInstallments: [],
+        };
+      });
+    }
+    if (Array.isArray(body?.supplierEndingBalances)) {
+      const supBalMap = new Map(body.supplierEndingBalances.map((r) => [r.supplierId, Number(r.balance || 0)]));
+      db.suppliers = db.suppliers.map((s) => {
+        if (s.tenantId !== tenantId || !supBalMap.has(s.id)) return s;
+        const nextBal = Math.max(0, Number(supBalMap.get(s.id)!.toFixed(dec)));
+        return {
+          ...s,
+          openingBalance: nextBal,
+          openingBalanceMode: 'fixed' as const,
+          openingBalanceInstallments: [],
+        };
+      });
+    }
+
+    // 5. Clear closed-year operational history while preserving open commitments & master data + ending warehouse stock
+    db.invoices = db.invoices.filter((i) => i.tenantId !== tenantId);
+    db.shifts = db.shifts.filter((s) => s.tenantId !== tenantId);
+    db.expenses = db.expenses.filter((e) => e.tenantId !== tenantId);
+    db.purchases = db.purchases.filter((p) => p.tenantId !== tenantId);
+    db.warehouseInvoices = db.warehouseInvoices.filter((w) => w.tenantId !== tenantId);
+    db.accountingVouchers = db.accountingVouchers.filter((a) => a.tenantId !== tenantId);
+    db.quotations = (db.quotations || []).filter((q) => String(q.tenantId || '') !== tenantId);
+    db.loyaltyTxs = (db.loyaltyTxs || []).filter((tx) => String(tx.tenantId || '') !== tenantId);
+    db.driverSettlements = (db.driverSettlements || []).filter((ds) => ds.tenantId !== tenantId);
+    db.installmentPlans = [
+      ...(db.installmentPlans || []).filter((p) => p.tenantId !== tenantId),
+      ...keptInstallmentPlans,
+    ];
+    db.purchaseOrders = [
+      ...(db.purchaseOrders || []).filter((po) => po.tenantId !== tenantId),
+      ...keptPurchaseOrders,
+    ];
+    db.storeOrders = [
+      ...(db.storeOrders || []).filter((o) => o.tenantId !== tenantId),
+      ...keptStoreOrders,
+    ];
+    db.productBatches = [
+      ...(db.productBatches || []).filter((b) => b.tenantId !== tenantId),
+      ...keptBatches,
+    ];
+    db.serialRecords = [
+      ...(db.serialRecords || []).filter((sr) => sr.tenantId !== tenantId),
+      ...keptSerials,
+    ];
+
+    // 6. Insert balanced Opening Balance Voucher for new fiscal year
+    if (openingLines.length >= 2 && totalDebit > 0) {
+      const firstDebit = openingLines.find((l) => Number(l.debit || 0) > 0);
+      const firstCredit = openingLines.find((l) => Number(l.credit || 0) > 0);
+      const openingVoucher = {
+        id: `acc_open_${Date.now().toString(36)}`,
+        tenantId,
+        branchId: mainBranchId,
+        voucherNumber: openingVoucherNumber,
+        type: 'opening' as const,
+        channel: 'bank' as const,
+        fromAccountId: firstCredit?.accountId,
+        toAccountId: firstDebit?.accountId,
+        fromAccount: firstCredit ? `${firstCredit.accountCode || ''} · ${firstCredit.accountName}` : 'أرصدة دائنة افتتاحية',
+        toAccount: firstDebit ? `${firstDebit.accountCode || ''} · ${firstDebit.accountName}` : 'أرصدة مدينة افتتاحية',
+        category: `سند قيد افتتاحي — تدوير السنة المالية ${fiscalYearLabel}`,
+        partyType: 'other' as const,
+        amount: Number(totalDebit.toFixed(dec)),
+        notes: `ترحيل الأرصدة الختامية بعد إغلاق الفترة حتى ${closedUpToDate} (مرجع الأرشيف: ${fileName})`,
+        createdAt: `${newYearStartDate}T00:05:00.000Z`,
+        status: 'posted' as const,
+        lines: openingLines.map((l) => ({
+          accountId: l.accountId,
+          accountCode: l.accountCode,
+          accountName: l.accountName,
+          debit: Number(l.debit || 0),
+          credit: Number(l.credit || 0),
+          memo: l.memo,
+        })),
+        userId: caller?.id || 'system',
+        userName: caller?.name || 'النظام المحاسبي',
+      };
+      db.accountingVouchers.push(openingVoucher as never);
+    }
+
+    // 7. Lock closed year & record archive metadata on tenant settings
+    const prevArchives = Array.isArray(tenant.settings?.fiscalArchives) ? tenant.settings.fiscalArchives! : [];
+    const updatedTenant = {
+      ...tenant,
+      settings: {
+        ...tenant.settings,
+        accountingPeriodLockDate: closedUpToDate,
+        fiscalArchives: [archiveMeta, ...prevArchives],
+      },
+    };
+    db.tenants[tenantIdx] = updatedTenant;
+    bumpTenantRevision(tenantId);
+
+    appendServerAuditLog(
+      tenantId,
+      'accounting.fiscal_rollover',
+      'accounting',
+      archiveId,
+      caller?.id || 'system',
+      caller?.name || 'النظام',
+      undefined,
+      `إقفال وتدوير السنة المالية (${fiscalYearLabel}) حتى ${closedUpToDate} وحفظ الأرشيف الشامل (${fileName}) — ترحيل ${keptInstallmentPlans.length} خطة تقسيط نشطة و${keptPurchaseOrders.length} أمر شراء مفتوح و${keptStoreOrders.length} طلب متجر مفتوح و${keptBatches.length} تشغيلة و${keptSerials.length} رقم تسلسلي.`
+    );
+    saveStore();
+
+    res.json({
+      success: true,
+      archive: archiveMeta,
+      snapshot: preRolloverSnapshot,
+      openingVoucherNumber,
+      message: `تم إقفال السنة المالية (${fiscalYearLabel}) وحفظ الأرشيف الشامل وإنشاء سند القيد الافتتاحي للسنة الجديدة بنجاح.`,
     });
   });
 
@@ -1430,6 +2363,7 @@ async function startServer() {
       customers: Array.isArray(d.customers) ? d.customers.length : 0,
       invoices: Array.isArray(d.invoices) ? d.invoices.length : 0,
       shifts: Array.isArray(d.shifts) ? d.shifts.length : 0,
+      purchaseOrders: Array.isArray(d.purchaseOrders) ? d.purchaseOrders.length : 0,
       storeOrders: Array.isArray(d.storeOrders) ? d.storeOrders.length : 0,
     };
     res.json({
@@ -1442,6 +2376,183 @@ async function startServer() {
       message: checksumMatch
         ? 'تم التحقق من سلامة النسخة الاحتياطية وبصمة SHA-256 مطابقة.'
         : 'تحذير: بنية الملف مقروءة لكن بصمة التحقق غير مطابقة (قد يكون الملف عُدّل يدوياً).',
+    });
+  });
+
+  app.post('/api/v1/admin/backup/restore', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+
+    const body = req.body as {
+      meta?: { checksum?: string; tenantId?: string };
+      data?: Record<string, unknown>;
+      force?: boolean;
+    };
+    if (!body || !body.data || typeof body.data !== 'object') {
+      res.status(422).json({ success: false, message: 'صيغة ملف الاستعادة غير صالحة.' });
+      return;
+    }
+
+    if (body.meta?.checksum && !body.force) {
+      const computed = crypto.createHash('sha256').update(JSON.stringify(body.data)).digest('hex');
+      if (computed !== body.meta.checksum) {
+        res.status(422).json({
+          success: false,
+          checksumMismatch: true,
+          message: 'بصمة التحقق SHA-256 للنسخة غير مطابقة. تأكد من سلامة الملف قبل الاستعادة.',
+        });
+        return;
+      }
+    }
+
+    const d = body.data as Record<string, unknown>;
+    const mergeByTenant = <T extends { tenantId: string }>(existing: T[], incoming?: unknown): T[] => {
+      if (!Array.isArray(incoming)) return existing;
+      return [
+        ...existing.filter((x) => x.tenantId !== tenantId),
+        ...(incoming as T[]).map((x) => ({ ...x, tenantId })),
+      ];
+    };
+
+    if (d.tenant && typeof d.tenant === 'object') {
+      const incomingTenant = d.tenant as PersistedStore['tenants'][number];
+      if (incomingTenant.settings) {
+        db.tenants = db.tenants.map((t) =>
+          t.id === tenantId
+            ? {
+                ...incomingTenant,
+                id: tenantId,
+                settings: {
+                  ...t.settings,
+                  ...incomingTenant.settings,
+                },
+              }
+            : t
+        );
+      }
+    }
+
+    if (Array.isArray(d.branches)) db.branches = mergeByTenant(db.branches, d.branches);
+    if (Array.isArray(d.warehouses)) db.warehouses = mergeByTenant(db.warehouses || [], d.warehouses);
+    if (Array.isArray(d.categories)) db.categories = mergeByTenant(db.categories, d.categories);
+    if (Array.isArray(d.units)) db.units = mergeByTenant(db.units, d.units);
+    if (Array.isArray(d.products)) db.products = mergeByTenant(db.products, d.products);
+    if (Array.isArray(d.paymentMethods)) db.paymentMethods = mergeByTenant(db.paymentMethods, d.paymentMethods);
+    if (Array.isArray(d.salesReps)) db.salesReps = mergeByTenant(db.salesReps || [], d.salesReps);
+    if (Array.isArray(d.salesRepCommissionSchemes)) {
+      db.salesRepCommissionSchemes = mergeByTenant(db.salesRepCommissionSchemes || [], d.salesRepCommissionSchemes);
+    }
+    if (Array.isArray(d.customers)) db.customers = mergeByTenant(db.customers, d.customers);
+    if (Array.isArray(d.shifts)) db.shifts = mergeByTenant(db.shifts, d.shifts);
+    if (Array.isArray(d.invoices)) db.invoices = mergeByTenant(db.invoices, d.invoices);
+    if (Array.isArray(d.installmentPlans)) {
+      db.installmentPlans = mergeByTenant(db.installmentPlans || [], d.installmentPlans);
+    }
+    if (Array.isArray(d.quotations)) {
+      db.quotations = [
+        ...(db.quotations || []).filter((q) => String(q.tenantId || '') !== tenantId),
+        ...(d.quotations as Array<Record<string, unknown>>).map((q) => ({ ...q, tenantId })),
+      ];
+    }
+    if (Array.isArray(d.loyaltyTxs)) {
+      db.loyaltyTxs = [
+        ...(db.loyaltyTxs || []).filter((tx) => String(tx.tenantId || '') !== tenantId),
+        ...(d.loyaltyTxs as Array<Record<string, unknown>>).map((tx) => ({ ...tx, tenantId })),
+      ];
+    }
+    if (Array.isArray(d.roleTemplates)) {
+      db.roleTemplates = (d.roleTemplates as Array<Record<string, unknown>>).map((rt) => ({
+        ...rt,
+        tenantId: rt.tenantId || tenantId,
+      }));
+    }
+    if (Array.isArray(d.suppliers)) db.suppliers = mergeByTenant(db.suppliers, d.suppliers);
+    if (Array.isArray(d.purchases)) db.purchases = mergeByTenant(db.purchases, d.purchases);
+    if (Array.isArray(d.purchaseOrders)) {
+      db.purchaseOrders = mergeByTenant(db.purchaseOrders || [], d.purchaseOrders);
+    }
+    if (Array.isArray(d.warehouseInvoices)) {
+      db.warehouseInvoices = mergeByTenant(db.warehouseInvoices, d.warehouseInvoices);
+    }
+    if (Array.isArray(d.productBatches)) {
+      db.productBatches = mergeByTenant(db.productBatches || [], d.productBatches);
+    }
+    if (Array.isArray(d.serialRecords)) {
+      db.serialRecords = mergeByTenant(db.serialRecords || [], d.serialRecords);
+    }
+    if (Array.isArray(d.expenses)) db.expenses = mergeByTenant(db.expenses, d.expenses);
+    if (Array.isArray(d.accountingVouchers)) {
+      db.accountingVouchers = mergeByTenant(db.accountingVouchers, d.accountingVouchers);
+    }
+    if (Array.isArray(d.labelTemplates)) db.labelTemplates = mergeByTenant(db.labelTemplates, d.labelTemplates);
+    if (Array.isArray(d.printJobs)) db.printJobs = mergeByTenant(db.printJobs, d.printJobs);
+    if (Array.isArray(d.notifications)) db.notifications = mergeByTenant(db.notifications, d.notifications);
+    if (Array.isArray(d.apiKeys)) db.apiKeys = mergeByTenant(db.apiKeys, d.apiKeys);
+    if (Array.isArray(d.webhooks)) db.webhooks = mergeByTenant(db.webhooks, d.webhooks);
+    if (Array.isArray(d.storeSlides)) db.storeSlides = mergeByTenant(db.storeSlides || [], d.storeSlides);
+    if (Array.isArray(d.storeOffers)) db.storeOffers = mergeByTenant(db.storeOffers || [], d.storeOffers);
+    if (Array.isArray(d.storeCoupons)) db.storeCoupons = mergeByTenant(db.storeCoupons || [], d.storeCoupons);
+    if (Array.isArray(d.storeDeliveryZones)) {
+      db.storeDeliveryZones = mergeByTenant(db.storeDeliveryZones || [], d.storeDeliveryZones);
+    }
+    if (Array.isArray(d.storeDrivers)) db.storeDrivers = mergeByTenant(db.storeDrivers || [], d.storeDrivers);
+    if (Array.isArray(d.driverSettlements)) {
+      db.driverSettlements = mergeByTenant(db.driverSettlements || [], d.driverSettlements);
+    }
+    if (Array.isArray(d.storeOrders)) db.storeOrders = mergeByTenant(db.storeOrders || [], d.storeOrders);
+    if (d.storeSettings && typeof d.storeSettings === 'object' && !Array.isArray(d.storeSettings)) {
+      db.storeSettings = {
+        ...(db.storeSettings || {}),
+        [tenantId]: {
+          ...DEFAULT_STORE_SETTINGS,
+          ...(d.storeSettings as Record<string, unknown>),
+        },
+      };
+    }
+
+    // Safely preserve existing PIN & password hashes & ensure active admin caller never locks themselves out
+    if (Array.isArray(d.users)) {
+      const existingUsersMap = new Map(db.users.filter((u) => u.tenantId === tenantId).map((u) => [u.id, u]));
+      const restoredUsers: ServerUser[] = (d.users as ServerUser[]).map((u) =>
+        mergeServerUserCredentials(u, existingUsersMap.get(u.id), tenantId)
+      );
+      if (!restoredUsers.some((u) => u.id === caller.id)) {
+        const callerFull = existingUsersMap.get(caller.id);
+        if (callerFull) restoredUsers.unshift(callerFull);
+      }
+      db.users = [...db.users.filter((u) => u.tenantId !== tenantId), ...restoredUsers];
+    }
+
+    const nextRev = bumpTenantRevision(tenantId);
+    appendServerAuditLog(
+      tenantId,
+      'backup.restore',
+      'backup',
+      tenantId,
+      caller.id,
+      caller.name,
+      undefined,
+      `استعادة نسخة احتياطية كاملة (${db.products.filter((p) => p.tenantId === tenantId).length} منتج، ${db.invoices.filter((i) => i.tenantId === tenantId).length} فاتورة)`
+    );
+    saveStore();
+    broadcastTenantEvent(tenantId, 'state.updated', {
+      revision: nextRev,
+      keys: ['backup.restore'],
+      actorId: caller.id,
+    });
+
+    res.json({
+      success: true,
+      revision: nextRev,
+      message: 'تمت استعادة النسخة الاحتياطية على الخادم وقاعدة البيانات بنجاح.',
+      counts: {
+        products: db.products.filter((p) => p.tenantId === tenantId).length,
+        customers: db.customers.filter((c) => c.tenantId === tenantId).length,
+        invoices: db.invoices.filter((i) => i.tenantId === tenantId).length,
+        shifts: db.shifts.filter((s) => s.tenantId === tenantId).length,
+        purchaseOrders: (db.purchaseOrders || []).filter((po) => po.tenantId === tenantId).length,
+      },
     });
   });
 
@@ -1471,7 +2582,10 @@ async function startServer() {
         roleTemplates: (db.roleTemplates || []).filter((rt) => !rt.tenantId || String(rt.tenantId) === tenantId || String(rt.tenantId) === 'global'),
         suppliers: db.suppliers.filter((s) => s.tenantId === tenantId),
         purchases: db.purchases.filter((p) => p.tenantId === tenantId),
+        purchaseOrders: (db.purchaseOrders || []).filter((po) => po.tenantId === tenantId),
         warehouseInvoices: db.warehouseInvoices.filter((w) => w.tenantId === tenantId),
+        productBatches: (db.productBatches || []).filter((b) => b.tenantId === tenantId),
+        serialRecords: (db.serialRecords || []).filter((sr) => sr.tenantId === tenantId),
         expenses: db.expenses.filter((e) => e.tenantId === tenantId),
         accountingVouchers: db.accountingVouchers.filter((a) => a.tenantId === tenantId),
         labelTemplates: db.labelTemplates.filter((t) => t.tenantId === tenantId),
@@ -1501,8 +2615,51 @@ async function startServer() {
           createdAt: c.createdAt,
         })),
         storeOrders: (db.storeOrders || []).filter((o) => o.tenantId === tenantId),
+        driverSettlements: (db.driverSettlements || []).filter((st) => st.tenantId === tenantId),
       },
     });
+  });
+
+  // Lightweight tenant-scoped Store Orders polling endpoint (avoids fetching full /api/v1/bootstrap)
+  app.get('/api/v1/store/orders', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    res.json({
+      success: true,
+      revision: getTenantRevision(tenantId),
+      storeOrders: (db.storeOrders || []).filter((o) => o.tenantId === tenantId),
+    });
+  });
+
+  // Defense-in-depth: never let a closed fiscal year archive session accidentally write to live tenant collections
+  app.use('/api/v1', (req, res, next) => {
+    const archiveHeader = String(req.headers['x-fiscal-archive-id'] || '').trim();
+    if (!archiveHeader) {
+      next();
+      return;
+    }
+    const method = req.method.toUpperCase();
+    const p = req.path;
+    const isLiveMutation =
+      (method === 'PUT' &&
+        (p === '/tenant-state' ||
+          p === '/installments' ||
+          p === '/quotations' ||
+          p === '/loyalty-txs' ||
+          p === '/role-templates' ||
+          p === '/purchase-orders' ||
+          p === '/inventory-pro' ||
+          p === '/delivery-zones')) ||
+      (method === 'DELETE' && p.startsWith('/delivery-zones/')) ||
+      (method === 'POST' && (p === '/sales' || p === '/sync'));
+    if (isLiveMutation) {
+      res.status(409).json({
+        success: false,
+        code: 'CLOSED_ARCHIVE_ISOLATION',
+        message: 'أنت داخل ملف سنة مالية مغلقة؛ تم منع الكتابة في قاعدة السنة الحالية لحماية البيانات.',
+      });
+      return;
+    }
+    next();
   });
 
   // Save full tenant state snapshot (strictly enforces tenant & user isolation)
@@ -1523,17 +2680,15 @@ async function startServer() {
         });
         return;
       }
-      if (reqSessionId) {
-        const active = db.activeSessions[reqUserId];
-        if (!active || active.sessionId !== reqSessionId) {
-          res.status(401).json({
-            success: false,
-            code: 'SESSION_REPLACED',
-            message: 'تم تسجيل الدخول بحسابك من جهاز آخر، تم إنهاء هذه الجلسة تلقائياً.',
-            activeDeviceLabel: active?.deviceLabel,
-          });
-          return;
-        }
+      const active = db.activeSessions[reqUserId];
+      if (!reqSessionId || !active || active.sessionId !== reqSessionId) {
+        res.status(401).json({
+          success: false,
+          code: 'SESSION_REPLACED',
+          message: 'تم تسجيل الدخول بحسابك من جهاز آخر أو انتهت الجلسة، تم إنهاء هذه الجلسة تلقائياً.',
+          activeDeviceLabel: active?.deviceLabel,
+        });
+        return;
       }
     }
 
@@ -1559,6 +2714,7 @@ async function startServer() {
       loyaltyTxs?: Array<Record<string, unknown>>;
       roleTemplates?: Array<Record<string, unknown>>;
       salesRepCommissionSchemes?: SalesRepCommissionScheme[];
+      driverSettlements?: DriverSettlement[];
     };
     const mergeByTenant = <T extends { tenantId: string }>(existing: T[], incoming?: T[]) => {
       if (!Array.isArray(incoming)) return existing;
@@ -1621,18 +2777,9 @@ async function startServer() {
         const existingUsersMap = new Map(
           db.users.filter((u) => u.tenantId === tenantId).map((u) => [u.id, u])
         );
-        const mergedUsers: ServerUser[] = payload.users.map((u) => {
-          const prev = existingUsersMap.get(u.id);
-          const cleanPin = String(u.pinCode || '').trim();
-          const pinHash =
-            cleanPin && /^\d{4,10}$/.test(cleanPin) ? hashUserPin(cleanPin) : prev?.pinHash;
-          return {
-            ...u,
-            tenantId,
-            pinCode: '',
-            pinHash,
-          };
-        });
+        const mergedUsers: ServerUser[] = payload.users.map((u) =>
+          mergeServerUserCredentials(u as ServerUser, existingUsersMap.get(u.id), tenantId)
+        );
         db.users = [...db.users.filter((u) => u.tenantId !== tenantId), ...mergedUsers];
       }
       db.paymentMethods = mergeByTenant(db.paymentMethods, payload.paymentMethods);
@@ -1685,7 +2832,16 @@ async function startServer() {
     }
     db.suppliers = mergeByTenant(db.suppliers, payload.suppliers);
     db.purchases = mergeByTenant(db.purchases, payload.purchases);
+    if (Array.isArray(payload.purchaseOrders)) {
+      db.purchaseOrders = mergeByTenant(db.purchaseOrders || [], payload.purchaseOrders);
+    }
     db.warehouseInvoices = mergeByTenant(db.warehouseInvoices, payload.warehouseInvoices);
+    if (Array.isArray(payload.productBatches)) {
+      db.productBatches = mergeByTenant(db.productBatches || [], payload.productBatches);
+    }
+    if (Array.isArray(payload.serialRecords)) {
+      db.serialRecords = mergeByTenant(db.serialRecords || [], payload.serialRecords);
+    }
     db.expenses = mergeUserIsolated(db.expenses, payload.expenses);
     db.accountingVouchers = mergeUserIsolated(db.accountingVouchers, payload.accountingVouchers);
     db.labelTemplates = mergeByTenant(db.labelTemplates, payload.labelTemplates);
@@ -1761,6 +2917,9 @@ async function startServer() {
     }
     if (Array.isArray(payload.storeOrders)) {
       db.storeOrders = mergeByTenant(db.storeOrders || [], payload.storeOrders);
+    }
+    if (Array.isArray(payload.driverSettlements)) {
+      db.driverSettlements = mergeByTenant(db.driverSettlements || [], payload.driverSettlements);
     }
 
     const expectedRevRaw = req.headers['x-expected-revision'];
@@ -1838,6 +2997,13 @@ async function startServer() {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId);
     if (!caller) return;
+    if (
+      (caller.role === 'sales_rep' || caller.role === 'driver') &&
+      !(caller.customPermissions || []).includes('quotations.manage')
+    ) {
+      res.status(403).json({ success: false, message: 'ليست لديك صلاحية تعديل عروض الأسعار.' });
+      return;
+    }
     const incoming = req.body?.quotations;
     if (!Array.isArray(incoming)) {
       res.status(422).json({ success: false, message: 'قائمة عروض الأسعار مطلوبة.' });
@@ -1845,8 +3011,10 @@ async function startServer() {
     }
     const others = (db.quotations || []).filter((q) => String(q.tenantId || '') !== tenantId);
     db.quotations = [...others, ...incoming.map((q: Record<string, unknown>) => ({ ...q, tenantId }))];
+    const nextRev = bumpTenantRevision(tenantId);
     saveStore();
-    res.json({ success: true, count: incoming.length });
+    broadcastTenantEvent(tenantId, 'state.updated', { revision: nextRev, keys: ['quotations'], actorId: caller.id });
+    res.json({ success: true, revision: nextRev, count: incoming.length });
   });
 
   app.get('/api/v1/loyalty-txs', rateLimiter, resolveTenant, (req, res) => {
@@ -1868,8 +3036,10 @@ async function startServer() {
     }
     const others = (db.loyaltyTxs || []).filter((tx) => String(tx.tenantId || '') !== tenantId);
     db.loyaltyTxs = [...others, ...incoming.map((tx: Record<string, unknown>) => ({ ...tx, tenantId }))];
+    const nextRev = bumpTenantRevision(tenantId);
     saveStore();
-    res.json({ success: true, count: incoming.length });
+    broadcastTenantEvent(tenantId, 'state.updated', { revision: nextRev, keys: ['loyaltyTxs'], actorId: caller.id });
+    res.json({ success: true, revision: nextRev, count: incoming.length });
   });
 
   app.put('/api/v1/role-templates', rateLimiter, resolveTenant, (req, res) => {
@@ -1881,12 +3051,93 @@ async function startServer() {
       res.status(422).json({ success: false, message: 'قوالب الصلاحيات مطلوبة.' });
       return;
     }
-    db.roleTemplates = incoming.map((rt: Record<string, unknown>) => ({
-      ...rt,
-      tenantId: rt.tenantId || tenantId,
-    }));
+    const otherTenants = (db.roleTemplates || []).filter(
+      (rt) => rt.tenantId && String(rt.tenantId) !== tenantId && String(rt.tenantId) !== 'global'
+    );
+    db.roleTemplates = [
+      ...otherTenants,
+      ...incoming.map((rt: Record<string, unknown>) => ({
+        ...rt,
+        tenantId: rt.tenantId || tenantId,
+      })),
+    ];
+    const nextRev = bumpTenantRevision(tenantId);
     saveStore();
-    res.json({ success: true, count: incoming.length });
+    res.json({ success: true, revision: nextRev, count: incoming.length });
+  });
+
+  app.get('/api/v1/purchase-orders', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const list = (db.purchaseOrders || []).filter((po) => po.tenantId === tenantId);
+    res.json({ success: true, data: list });
+  });
+
+  app.put('/api/v1/purchase-orders', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const allowedPoRoles = new Set(['super_admin', 'tenant_admin', 'branch_manager', 'warehouse']);
+    if (!allowedPoRoles.has(caller.role) && !(caller.customPermissions || []).includes('purchases.manage')) {
+      res.status(403).json({ success: false, message: 'ليست لديك صلاحية إدارة أوامر الشراء.' });
+      return;
+    }
+    const incoming = req.body?.purchaseOrders;
+    if (!Array.isArray(incoming)) {
+      res.status(422).json({ success: false, message: 'قائمة أوامر الشراء مطلوبة.' });
+      return;
+    }
+    const others = (db.purchaseOrders || []).filter((po) => po.tenantId !== tenantId);
+    db.purchaseOrders = [...others, ...(incoming as PurchaseOrder[]).map((po) => ({ ...po, tenantId }))];
+    const nextRev = bumpTenantRevision(tenantId);
+    saveStore();
+    broadcastTenantEvent(tenantId, 'state.updated', {
+      revision: nextRev,
+      keys: ['purchaseOrders'],
+      actorId: caller.id,
+    });
+    res.json({ success: true, revision: nextRev, count: incoming.length });
+  });
+
+  app.get('/api/v1/inventory-pro', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    res.json({
+      success: true,
+      productBatches: (db.productBatches || []).filter((b) => b.tenantId === tenantId),
+      serialRecords: (db.serialRecords || []).filter((sr) => sr.tenantId === tenantId),
+    });
+  });
+
+  app.put('/api/v1/inventory-pro', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const { productBatches, serialRecords } = req.body as {
+      productBatches?: ProductBatch[];
+      serialRecords?: SerialNumberRecord[];
+    };
+    const updatedKeys: string[] = [];
+    if (Array.isArray(productBatches)) {
+      const others = (db.productBatches || []).filter((b) => b.tenantId !== tenantId);
+      db.productBatches = [...others, ...productBatches.map((b) => ({ ...b, tenantId }))];
+      updatedKeys.push('productBatches');
+    }
+    if (Array.isArray(serialRecords)) {
+      const others = (db.serialRecords || []).filter((sr) => sr.tenantId !== tenantId);
+      db.serialRecords = [...others, ...serialRecords.map((sr) => ({ ...sr, tenantId }))];
+      updatedKeys.push('serialRecords');
+    }
+    const nextRev = bumpTenantRevision(tenantId);
+    saveStore();
+    broadcastTenantEvent(tenantId, 'state.updated', {
+      revision: nextRev,
+      keys: updatedKeys,
+      actorId: caller.id,
+    });
+    res.json({ success: true, revision: nextRev });
   });
 
   // =========================================================================
@@ -2252,10 +3503,11 @@ async function startServer() {
       })
       .filter((p): p is NonNullable<typeof p> => p !== null);
 
-    // Compute real best-seller counts per productId from completed POS & online invoices (safe aggregate only)
+    // Compute real best-seller counts per productId from completed & financially paid POS/online invoices
     const soldCounts: Record<string, number> = {};
     for (const inv of db.invoices) {
       if (inv.tenantId !== tenant.id || inv.status !== 'completed' || inv.type !== 'sale') continue;
+      if (inv.isOnlineOrder && inv.onlinePaymentStatus !== 'paid') continue;
       for (const it of inv.items || []) {
         soldCounts[it.productId] = (soldCounts[it.productId] || 0) + Number(it.qty || 0);
       }
@@ -2747,9 +3999,10 @@ async function startServer() {
         ? roundMoney((afterOfferSubtotal * settings.cartDiscountPercent) / 100)
         : 0;
 
-    // Coupon discount
+    // Coupon discount (validated here; usage increment happens ONLY after payment validation passes)
     let couponCode: string | undefined;
     let couponDiscount = 0;
+    let appliedCouponObj: StoreCoupon | undefined;
     if (body.couponCode) {
       const cleanCode = String(body.couponCode).trim().toUpperCase();
       const coupon = (db.storeCoupons || []).find(
@@ -2759,7 +4012,7 @@ async function startServer() {
       if (check.valid && coupon) {
         couponCode = coupon.code;
         couponDiscount = roundMoney(check.discount);
-        coupon.usedCount = Number(coupon.usedCount || 0) + 1;
+        appliedCouponObj = coupon;
       }
     }
 
@@ -2831,6 +4084,10 @@ async function startServer() {
       paymentMethodLabel = STORE_PAYMENT_METHOD_LABELS[paymentMethod];
       paymentStatus =
         paymentMethod === 'knet' ? 'paid' : paymentMethod === 'bank_transfer' ? 'pending' : 'cod';
+    }
+
+    if (appliedCouponObj) {
+      appliedCouponObj.usedCount = Number(appliedCouponObj.usedCount || 0) + 1;
     }
 
     db.storeOrders = db.storeOrders || [];
@@ -2961,17 +4218,35 @@ async function startServer() {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const reqUserId = req.headers['x-user-id'] as string | undefined;
     const reqSessionId = req.headers['x-session-id'] as string | undefined;
-    if (reqUserId && reqSessionId) {
+    const callerUser = reqUserId
+      ? db.users.find((u) => u.id === reqUserId && u.tenantId === tenantId)
+      : undefined;
+    if (reqUserId) {
+      if (!callerUser || callerUser.active === false) {
+        res.status(403).json({
+          success: false,
+          code: 'USER_FORBIDDEN',
+          message: 'الحساب غير مصرح له بإصدار الفواتير في هذه الشركة.',
+        });
+        return;
+      }
       const active = db.activeSessions[reqUserId];
-      if (!active || active.sessionId !== reqSessionId) {
+      if (!reqSessionId || !active || active.sessionId !== reqSessionId) {
         res.status(401).json({
           success: false,
           code: 'SESSION_REPLACED',
-          message: 'تم تسجيل الدخول بحسابك من جهاز آخر، تم إنهاء هذه الجلسة تلقائياً.',
+          message: 'تم تسجيل الدخول بحسابك من جهاز آخر أو انتهت الجلسة، تم إنهاء هذه الجلسة تلقائياً.',
           activeDeviceLabel: active?.deviceLabel,
         });
         return;
       }
+    } else if (db.users.some((u) => u.tenantId === tenantId)) {
+      res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED',
+        message: 'يلزم تسجيل الدخول بجلسة فعّالة لإصدار الفواتير.',
+      });
+      return;
     }
 
     const idemKey = (req.headers['idempotency-key'] as string) || req.body?.uuid;
@@ -3058,9 +4333,12 @@ async function startServer() {
 
       // 2) Update shift totals & expected cash idempotently
       const tenantPms = db.paymentMethods.filter((m) => m.tenantId === tenantId);
-      const cashPaid = savedInvoice.payments
-        .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, tenantPms) === 'cash')
-        .reduce((sum, p) => sum + p.amount, 0);
+      const cashPaid =
+        savedInvoice.invoiceCategory === 'credit' || savedInvoice.invoiceCategory === 'cash_under_collection'
+          ? 0
+          : savedInvoice.payments
+              .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, tenantPms) === 'cash')
+              .reduce((sum, p) => sum + p.amount, 0);
       const eventId = `ev_${savedInvoice.uuid || savedInvoice.id}`;
       if (!shift.events.some((ev) => ev.id === eventId)) {
         const isRet = savedInvoice.type === 'return';
@@ -3095,6 +4373,42 @@ async function startServer() {
             : c
         );
       }
+
+      // 4) Atomically deduct/restore FEFO batch quantities & mark Serial/IMEI status
+      const batchDeltas = new Map<string, number>();
+      const serialUpdates = new Map<string, 'sold' | 'returned'>();
+      for (const it of savedInvoice.items) {
+        if (it.batchId) {
+          const prev = batchDeltas.get(it.batchId) || 0;
+          batchDeltas.set(it.batchId, prev + (savedInvoice.type === 'return' ? it.qty : -it.qty));
+        }
+        if (Array.isArray(it.serialIds) && it.serialIds.length > 0) {
+          for (const sid of it.serialIds) {
+            serialUpdates.set(sid, savedInvoice.type === 'return' ? 'returned' : 'sold');
+          }
+        }
+      }
+      if (batchDeltas.size > 0 && Array.isArray(db.productBatches)) {
+        db.productBatches = db.productBatches.map((b) => {
+          if (b.tenantId !== tenantId) return b;
+          const delta = batchDeltas.get(b.id);
+          if (!delta) return b;
+          return { ...b, qty: Math.max(0, Number((b.qty + delta).toFixed(3))) };
+        });
+      }
+      if (serialUpdates.size > 0 && Array.isArray(db.serialRecords)) {
+        db.serialRecords = db.serialRecords.map((sr) => {
+          if (sr.tenantId !== tenantId) return sr;
+          const nextStatus = serialUpdates.get(sr.id);
+          if (!nextStatus) return sr;
+          return {
+            ...sr,
+            status: nextStatus === 'returned' ? 'in_stock' : 'sold',
+            invoiceRef: savedInvoice.invoiceNumber,
+            customerName: savedInvoice.customerName || sr.customerName,
+          };
+        });
+      }
     }
 
     if (idemKey) {
@@ -3107,6 +4421,44 @@ async function startServer() {
   // Offline Sync Queue Endpoint with Conflict Detection ("Server is Final Source of Truth")
   app.post('/api/v1/sync', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const reqUserId = req.headers['x-user-id'] as string | undefined;
+    const reqSessionId = req.headers['x-session-id'] as string | undefined;
+    const callerUser = reqUserId
+      ? db.users.find((u) => u.id === reqUserId && u.tenantId === tenantId)
+      : undefined;
+    if (reqUserId) {
+      if (!callerUser || callerUser.active === false) {
+        res.status(403).json({
+          success: false,
+          code: 'USER_FORBIDDEN',
+          message: 'الحساب غير مصرح له بمزامنة بيانات هذه الشركة.',
+        });
+        return;
+      }
+      const active = db.activeSessions[reqUserId];
+      if (!reqSessionId || !active || active.sessionId !== reqSessionId) {
+        res.status(401).json({
+          success: false,
+          code: 'SESSION_REPLACED',
+          message: 'تم تسجيل الدخول بحسابك من جهاز آخر أو انتهت الجلسة، تم إنهاء هذه الجلسة تلقائياً.',
+          activeDeviceLabel: active?.deviceLabel,
+        });
+        return;
+      }
+    } else if (db.users.some((u) => u.tenantId === tenantId)) {
+      res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED',
+        message: 'يلزم تسجيل الدخول بجلسة فعّالة لإتمام المزامنة.',
+      });
+      return;
+    }
+    const isPrivileged =
+      Boolean(callerUser) &&
+      (callerUser!.role === 'super_admin' ||
+        callerUser!.role === 'tenant_admin' ||
+        callerUser!.role === 'branch_manager');
+
     const tenant = db.tenants.find((t) => t.id === tenantId);
     const singleInvoiceNumberMode = Boolean(tenant?.settings?.offlineSingleInvoiceNumber);
     const allowNegativeStock = Boolean(tenant?.settings?.allowNegativeStock);
@@ -3114,7 +4466,7 @@ async function startServer() {
     const { items } = req.body as {
       items: Array<{
         uuid: string;
-        entityType: 'invoice' | 'shift' | 'expense';
+        entityType: 'invoice' | 'shift' | 'expense' | 'state_patch';
         deviceId: string;
         createdAt: string;
         payload: unknown;
@@ -3131,7 +4483,6 @@ async function startServer() {
       const branchPrefix = (branch?.code || 'BR').split('-')[0];
       const prefix = inv.type === 'return' ? `RET-INV-${branchPrefix}-` : `INV-${branchPrefix}-`;
       const existingNums = new Set(db.invoices.filter((i) => i.tenantId === tenantId).map((i) => i.invoiceNumber));
-      // Pick next sequential 4+ digit number above existing ones for this prefix
       let maxNum = 1000;
       for (const numStr of existingNums) {
         if (numStr.startsWith(prefix)) {
@@ -3149,9 +4500,32 @@ async function startServer() {
       return candidate;
     };
 
+    const mergeByIdForTenant = <T extends { id: string; tenantId: string }>(
+      existing: T[],
+      incoming?: T[],
+      deletedIds?: string[]
+    ): T[] => {
+      if (!Array.isArray(incoming)) return existing;
+      const otherTenants = existing.filter((x) => x.tenantId !== tenantId);
+      const delSet = new Set(deletedIds || []);
+      const map = new Map<string, T>();
+      for (const row of existing) {
+        if (row.tenantId === tenantId && !delSet.has(row.id)) {
+          map.set(row.id, row);
+        }
+      }
+      for (const row of incoming) {
+        if (!delSet.has(row.id)) {
+          map.set(row.id, { ...row, tenantId });
+        }
+      }
+      return [...otherTenants, ...Array.from(map.values())];
+    };
+
     const results: Array<{ uuid: string; status: 'synced' | 'duplicate' | 'conflict'; message: string }> = [];
     const syncedInvoices: Invoice[] = [];
     const updatedShiftsMap = new Map<string, Shift>();
+    let touchedState = false;
 
     for (const item of items) {
       if (db.processedIdempotencyKeys[item.uuid]) {
@@ -3166,13 +4540,11 @@ async function startServer() {
           const newServerShift: Shift = {
             ...shift,
             tenantId,
-            // If opened offline with initial 0 totals, keep clean base so queued invoices/expenses add accurately
             createdOffline: true,
           };
           db.shifts.unshift(newServerShift);
           updatedShiftsMap.set(newServerShift.id, newServerShift);
         } else {
-          // Preserve accumulated totals/events on server, only close if offline closed a previously open shift
           if (shift.status === 'closed' && existingShift.status === 'open') {
             existingShift.status = 'closed';
             existingShift.closingCash = shift.closingCash;
@@ -3184,6 +4556,7 @@ async function startServer() {
           }
           updatedShiftsMap.set(existingShift.id, existingShift);
         }
+        touchedState = true;
         db.processedIdempotencyKeys[item.uuid] = { invoiceId: shift.id, createdAt: new Date().toISOString() };
         results.push({ uuid: item.uuid, status: 'synced', message: 'تم ترحيل الوردية المحلية بنجاح' });
       } else if (item.entityType === 'expense') {
@@ -3212,8 +4585,152 @@ async function startServer() {
           }
           updatedShiftsMap.set(serverShift.id, serverShift);
         }
+        touchedState = true;
         db.processedIdempotencyKeys[item.uuid] = { invoiceId: savedExp.id, createdAt: new Date().toISOString() };
         results.push({ uuid: item.uuid, status: 'synced', message: 'تمت مزامنة المصروف وربطه بالوردية بنجاح' });
+      } else if (item.entityType === 'state_patch') {
+        const wrapper = (item.payload || {}) as {
+          patch?: Record<string, unknown>;
+          expectedRevision?: number;
+          deletedIds?: Record<string, string[]>;
+          actionLabel?: string;
+        };
+        const patch = (wrapper.patch || {}) as Partial<AppSeedBundle> & {
+          installmentPlans?: InstallmentPlan[];
+          quotations?: Array<Record<string, unknown>>;
+          loyaltyTxs?: Array<Record<string, unknown>>;
+          salesRepCommissionSchemes?: SalesRepCommissionScheme[];
+          driverSettlements?: DriverSettlement[];
+          conflicts?: ConflictRecord[];
+        };
+        const delMap = wrapper.deletedIds || {};
+        const currentRev = getTenantRevision(tenantId);
+        const expectedRev = Number(wrapper.expectedRevision || 0);
+        const hasConcurrentDrift = expectedRev > 0 && expectedRev < currentRev;
+
+        if (isPrivileged && Array.isArray(patch.tenants)) {
+          const updated = patch.tenants.find((t) => t.id === tenantId);
+          if (updated) {
+            const protectedCoa = Array.isArray(updated.settings?.chartOfAccounts)
+              ? updated.settings.chartOfAccounts.map((acc) =>
+                  acc.id === 'coa_320104_del' || acc.systemKey === 'delivery_revenue'
+                    ? {
+                        ...acc,
+                        id: 'coa_320104_del',
+                        code: '320104',
+                        parentId: 'coa_3201',
+                        type: 'revenue' as const,
+                        normalBalance: 'credit' as const,
+                        isGroup: false,
+                        systemKey: 'delivery_revenue' as const,
+                        closingSection: 'profit_loss' as const,
+                        isSystem: true,
+                        active: true,
+                      }
+                    : acc
+                )
+              : updated.settings?.chartOfAccounts;
+            const safeUpdated = {
+              ...updated,
+              settings: {
+                ...updated.settings,
+                ...(protectedCoa ? { chartOfAccounts: protectedCoa } : {}),
+              },
+            };
+            db.tenants = db.tenants.map((t) => (t.id === tenantId ? safeUpdated : t));
+          }
+        }
+        if (isPrivileged) {
+          if (Array.isArray(patch.branches)) db.branches = mergeByIdForTenant(db.branches, patch.branches, delMap.branches);
+          if (Array.isArray(patch.warehouses)) db.warehouses = mergeByIdForTenant(db.warehouses || [], patch.warehouses, delMap.warehouses);
+          if (Array.isArray(patch.paymentMethods)) db.paymentMethods = mergeByIdForTenant(db.paymentMethods, patch.paymentMethods, delMap.paymentMethods);
+          if (Array.isArray(patch.storeSlides)) db.storeSlides = mergeByIdForTenant(db.storeSlides || [], patch.storeSlides, delMap.storeSlides);
+          if (Array.isArray(patch.storeOffers)) db.storeOffers = mergeByIdForTenant(db.storeOffers || [], patch.storeOffers, delMap.storeOffers);
+          if (Array.isArray(patch.storeCoupons)) db.storeCoupons = mergeByIdForTenant(db.storeCoupons || [], patch.storeCoupons, delMap.storeCoupons);
+          if (Array.isArray(patch.storeDrivers)) db.storeDrivers = mergeByIdForTenant(db.storeDrivers || [], patch.storeDrivers, delMap.storeDrivers);
+          if (Array.isArray(patch.storeDeliveryZones)) {
+            const enforceProtectedAccount = (z: StoreDeliveryZone): StoreDeliveryZone => ({
+              ...z,
+              tenantId,
+              accountId: 'coa_320104_del',
+              accountCode: '320104',
+              accountName: z.accountName || 'إيرادات التوصيل والشحن (المتجر الإلكتروني)',
+            });
+            const callerBranchScope =
+              callerUser && callerUser.role !== 'super_admin' && callerUser.branchId && callerUser.branchId !== 'all'
+                ? callerUser.branchId
+                : null;
+            const filteredIncoming = callerBranchScope
+              ? patch.storeDeliveryZones.filter((z) => z.branchId === callerBranchScope)
+              : patch.storeDeliveryZones;
+            db.storeDeliveryZones = mergeByIdForTenant(
+              db.storeDeliveryZones || [],
+              filteredIncoming.map(enforceProtectedAccount),
+              delMap.storeDeliveryZones
+            );
+          }
+          if (Array.isArray(patch.users)) {
+            const existingUsersMap = new Map(db.users.filter((u) => u.tenantId === tenantId).map((u) => [u.id, u]));
+            const delUserSet = new Set(delMap.users || []);
+            const otherTenants = db.users.filter((u) => u.tenantId !== tenantId);
+            const userMap = new Map<string, ServerUser>();
+            for (const u of db.users) {
+              if (u.tenantId === tenantId && !delUserSet.has(u.id)) userMap.set(u.id, u);
+            }
+            for (const u of patch.users) {
+              if (delUserSet.has(u.id)) continue;
+              userMap.set(u.id, mergeServerUserCredentials(u as ServerUser, existingUsersMap.get(u.id), tenantId));
+            }
+            db.users = [...otherTenants, ...Array.from(userMap.values())];
+          }
+        }
+
+        if (Array.isArray(patch.categories)) db.categories = mergeByIdForTenant(db.categories, patch.categories, delMap.categories);
+        if (Array.isArray(patch.units)) db.units = mergeByIdForTenant(db.units, patch.units, delMap.units);
+        if (Array.isArray(patch.products)) db.products = mergeByIdForTenant(db.products, patch.products, delMap.products);
+        if (Array.isArray(patch.salesReps)) db.salesReps = mergeByIdForTenant(db.salesReps || [], patch.salesReps, delMap.salesReps);
+        if (Array.isArray(patch.customers)) db.customers = mergeByIdForTenant(db.customers, patch.customers, delMap.customers);
+        if (Array.isArray(patch.suppliers)) db.suppliers = mergeByIdForTenant(db.suppliers, patch.suppliers, delMap.suppliers);
+        if (Array.isArray(patch.purchases)) db.purchases = mergeByIdForTenant(db.purchases, patch.purchases, delMap.purchases);
+        if (Array.isArray(patch.purchaseOrders)) db.purchaseOrders = mergeByIdForTenant(db.purchaseOrders || [], patch.purchaseOrders, delMap.purchaseOrders);
+        if (Array.isArray(patch.warehouseInvoices)) db.warehouseInvoices = mergeByIdForTenant(db.warehouseInvoices, patch.warehouseInvoices, delMap.warehouseInvoices);
+        if (Array.isArray(patch.productBatches)) db.productBatches = mergeByIdForTenant(db.productBatches || [], patch.productBatches, delMap.productBatches);
+        if (Array.isArray(patch.serialRecords)) db.serialRecords = mergeByIdForTenant(db.serialRecords || [], patch.serialRecords, delMap.serialRecords);
+        if (Array.isArray(patch.expenses)) db.expenses = mergeByIdForTenant(db.expenses, patch.expenses, delMap.expenses);
+        if (Array.isArray(patch.accountingVouchers)) db.accountingVouchers = mergeByIdForTenant(db.accountingVouchers, patch.accountingVouchers, delMap.accountingVouchers);
+        if (Array.isArray(patch.installmentPlans)) db.installmentPlans = mergeByIdForTenant(db.installmentPlans || [], patch.installmentPlans, delMap.installmentPlans);
+        if (Array.isArray(patch.shifts)) db.shifts = mergeByIdForTenant(db.shifts, patch.shifts, delMap.shifts);
+        if (Array.isArray(patch.invoices)) db.invoices = mergeByIdForTenant(db.invoices, patch.invoices, delMap.invoices);
+        if (Array.isArray(patch.storeOrders)) db.storeOrders = mergeByIdForTenant(db.storeOrders || [], patch.storeOrders, delMap.storeOrders);
+        if (Array.isArray(patch.driverSettlements)) db.driverSettlements = mergeByIdForTenant(db.driverSettlements || [], patch.driverSettlements, delMap.driverSettlements);
+        if (Array.isArray(patch.labelTemplates)) db.labelTemplates = mergeByIdForTenant(db.labelTemplates, patch.labelTemplates, delMap.labelTemplates);
+        if (Array.isArray(patch.notifications)) db.notifications = mergeByIdForTenant(db.notifications, patch.notifications, delMap.notifications);
+        if (Array.isArray(patch.conflicts)) db.conflicts = mergeByIdForTenant(db.conflicts, patch.conflicts, delMap.conflicts);
+
+        const sensitiveKeys = ['products', 'tenants', 'shifts', 'invoices', 'purchases', 'warehouseInvoices'];
+        const touchedSensitive = Object.keys(patch).some((k) => sensitiveKeys.includes(k));
+        if (hasConcurrentDrift && touchedSensitive) {
+          const conflict: ConflictRecord = {
+            id: `cnf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            tenantId,
+            uuid: item.uuid,
+            entityType: 'state_patch',
+            reason: `تعديل متزامن من جهاز آخر قبل وصول التحديث المحلي (${wrapper.actionLabel || Object.keys(patch).join('، ')})`,
+            localSummary: `عملية أوفلاين من جهاز ${item.deviceId} (النسخة المتوقعة ${expectedRev} مقابل ${currentRev})`,
+            serverResolution: 'تم دمج السجلات الجديدة بالمعرّف دون حذف بيانات الأجهزة الأخرى مع اعتماد الخادم كمرجع نهائي.',
+            resolved: false,
+            createdAt: new Date().toISOString(),
+          };
+          db.conflicts.unshift(conflict);
+          db.processedIdempotencyKeys[item.uuid] = { invoiceId: item.uuid, createdAt: new Date().toISOString() };
+          touchedState = true;
+          results.push({ uuid: item.uuid, status: 'conflict', message: conflict.reason });
+          continue;
+        }
+
+        touchedState = true;
+        db.processedIdempotencyKeys[item.uuid] = { invoiceId: item.uuid, createdAt: new Date().toISOString() };
+        results.push({ uuid: item.uuid, status: 'synced', message: 'تمت مزامنة التعديلات المحلية بنجاح.' });
       } else if (item.entityType === 'invoice') {
         const inv = item.payload as Invoice;
         const alreadyExistingInv = db.invoices.find(
@@ -3246,6 +4763,7 @@ async function startServer() {
             offlineInvoiceNumber: singleInvoiceNumberMode ? undefined : offlineNum,
             syncStatus: 'conflict',
           });
+          touchedState = true;
           db.processedIdempotencyKeys[item.uuid] = { invoiceId: inv.id, createdAt: new Date().toISOString() };
           results.push({ uuid: item.uuid, status: 'conflict', message: conflict.reason });
           continue;
@@ -3256,7 +4774,6 @@ async function startServer() {
         let finalOfflineNumber: string | undefined = undefined;
 
         if (!singleInvoiceNumberMode) {
-          // Linked numbering: assign a dedicated online INV-... number while preserving offlineInvoiceNumber
           finalOfflineNumber = offlineNum;
           finalInvoiceNumber = generateUniqueOnlineInvoiceNumber(inv);
         }
@@ -3273,9 +4790,10 @@ async function startServer() {
         db.invoices.unshift(syncedInv);
         syncedInvoices.push(syncedInv);
 
-        // Reconcile server stock for this offline invoice (warehouse-scoped + synced branch total)
+        // Reconcile server stock + batches + serials for this offline invoice
         if (syncedInv.status === 'completed') {
           const tenantWarehouses = (db.warehouses || []).filter((w) => w.tenantId === tenantId);
+          const stockShortages: string[] = [];
           db.products = db.products.map((prod) => {
             if (prod.tenantId !== tenantId) return prod;
             const matching = syncedInv.items.filter((it) => it.productId === prod.id);
@@ -3286,17 +4804,88 @@ async function startServer() {
                 const qtyTotal = matching.filter((it) => it.variantId === v.id).reduce((s, it) => s + it.qty, 0);
                 if (!qtyTotal) return v;
                 const delta = syncedInv.type === 'return' ? qtyTotal : -qtyTotal;
-                return applyWarehouseStockChange(
+                const resStock = applyWarehouseStockChange(
                   v,
                   tenantWarehouses,
                   syncedInv.branchId,
                   syncedInv.warehouseId,
                   delta,
-                  { allowNegative: syncedInv.type === 'return' || allowNegativeStock }
-                ).variant;
+                  { allowNegative: true }
+                );
+                if (syncedInv.type === 'sale' && !allowNegativeStock && resStock.newQty < -0.0001) {
+                  stockShortages.push(`${prod.name} (${v.name}): المتاح كان ${resStock.previousQty} والمباع ${qtyTotal}`);
+                }
+                return resStock.variant;
               }),
             };
           });
+
+          if (stockShortages.length > 0) {
+            db.conflicts.unshift({
+              id: `cnf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              tenantId,
+              uuid: `${item.uuid}_stock`,
+              entityType: 'stock',
+              reason: `تعارض رصيد مخزون عند مزامنة فاتورة أوفلاين ${finalInvoiceNumber}`,
+              localSummary: stockShortages.join(' | '),
+              serverResolution: 'تم اعتماد الفاتورة لحفظ العملية المالية، وتسجيل العجز بالسالب للمراجعة والتسوية المخزنية.',
+              resolved: false,
+              createdAt: new Date().toISOString(),
+            });
+          }
+
+          // Reconcile FEFO batches & serial numbers
+          const batchDeltas = new Map<string, number>();
+          const serialUpdates = new Map<string, 'sold' | 'returned'>();
+          for (const it of syncedInv.items) {
+            if (it.batchId) {
+              const prev = batchDeltas.get(it.batchId) || 0;
+              batchDeltas.set(it.batchId, prev + (syncedInv.type === 'return' ? it.qty : -it.qty));
+            }
+            if (Array.isArray(it.serialIds) && it.serialIds.length > 0) {
+              for (const sid of it.serialIds) {
+                serialUpdates.set(sid, syncedInv.type === 'return' ? 'returned' : 'sold');
+              }
+            }
+          }
+          if (batchDeltas.size > 0 && Array.isArray(db.productBatches)) {
+            db.productBatches = db.productBatches.map((b) => {
+              if (b.tenantId !== tenantId) return b;
+              const delta = batchDeltas.get(b.id);
+              if (!delta) return b;
+              return { ...b, qty: Math.max(0, Number((b.qty + delta).toFixed(3))) };
+            });
+          }
+          if (serialUpdates.size > 0 && Array.isArray(db.serialRecords)) {
+            const serialConflicts: string[] = [];
+            db.serialRecords = db.serialRecords.map((sr) => {
+              if (sr.tenantId !== tenantId) return sr;
+              const nextStatus = serialUpdates.get(sr.id);
+              if (!nextStatus) return sr;
+              if (nextStatus === 'sold' && sr.status === 'sold' && sr.invoiceRef && sr.invoiceRef !== finalInvoiceNumber) {
+                serialConflicts.push(`${sr.serialNumber} (مسجل مسبقاً على ${sr.invoiceRef})`);
+              }
+              return {
+                ...sr,
+                status: nextStatus === 'returned' ? 'in_stock' : 'sold',
+                invoiceRef: finalInvoiceNumber,
+                customerName: syncedInv.customerName || sr.customerName,
+              };
+            });
+            if (serialConflicts.length > 0) {
+              db.conflicts.unshift({
+                id: `cnf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                tenantId,
+                uuid: `${item.uuid}_serial`,
+                entityType: 'stock',
+                reason: `ازدواج بيع أرقام تسلسلية أوفلاين في الفاتورة ${finalInvoiceNumber}`,
+                localSummary: serialConflicts.join(' | '),
+                serverResolution: 'تم ربط السيريال بآخر فاتورة وصلت للخادم وتوثيق التنبيه للمراجعة.',
+                resolved: false,
+                createdAt: new Date().toISOString(),
+              });
+            }
+          }
         }
 
         // Reconcile Shift details (totals, expectedCash, invoiceCount, events) idempotently
@@ -3306,9 +4895,12 @@ async function startServer() {
           if (!alreadyCounted) {
             const isRet = syncedInv.type === 'return';
             const tenantPms = db.paymentMethods.filter((m) => m.tenantId === tenantId);
-            const cashPaid = syncedInv.payments
-              .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, tenantPms) === 'cash')
-              .reduce((sum, p) => sum + p.amount, 0);
+            const cashPaid =
+              syncedInv.invoiceCategory === 'credit' || syncedInv.invoiceCategory === 'cash_under_collection'
+                ? 0
+                : syncedInv.payments
+                    .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, tenantPms) === 'cash')
+                    .reduce((sum, p) => sum + p.amount, 0);
 
             if (isRet) {
               serverShift.totalReturns = Number((serverShift.totalReturns + syncedInv.netTotal).toFixed(3));
@@ -3346,17 +4938,53 @@ async function startServer() {
           updatedShiftsMap.set(serverShift.id, serverShift);
         }
 
+        touchedState = true;
         db.processedIdempotencyKeys[item.uuid] = { invoiceId: syncedInv.id, createdAt: new Date().toISOString() };
         results.push({ uuid: item.uuid, status: 'synced', message: 'تمت مزامنة الفاتورة وربطها بالوردية بنجاح' });
       }
     }
 
+    const nextRev = touchedState ? bumpTenantRevision(tenantId) : getTenantRevision(tenantId);
     saveStore();
+    if (touchedState) {
+      broadcastTenantEvent(tenantId, 'state.updated', {
+        revision: nextRev,
+        keys: ['sync'],
+        actorId: callerUser?.id || 'sync',
+      });
+    }
     res.json({
       success: true,
+      revision: nextRev,
       results,
       syncedInvoices,
       updatedShifts: Array.from(updatedShiftsMap.values()),
+      conflicts: db.conflicts.filter((c) => c.tenantId === tenantId),
+    });
+  });
+
+  app.post('/api/v1/conflicts/:conflictId/resolve', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const { conflictId } = req.params;
+    const idx = db.conflicts.findIndex((c) => c.id === conflictId && c.tenantId === tenantId);
+    if (idx === -1) {
+      res.status(404).json({ success: false, message: 'سجل التعارض غير موجود.' });
+      return;
+    }
+    db.conflicts[idx] = { ...db.conflicts[idx], resolved: true };
+    const nextRev = bumpTenantRevision(tenantId);
+    saveStore();
+    broadcastTenantEvent(tenantId, 'state.updated', {
+      revision: nextRev,
+      keys: ['conflicts'],
+      actorId: caller.id,
+    });
+    res.json({
+      success: true,
+      revision: nextRev,
+      data: db.conflicts[idx],
       conflicts: db.conflicts.filter((c) => c.tenantId === tenantId),
     });
   });
@@ -4036,7 +5664,8 @@ async function startServer() {
       zip.file('server.js', bundledServerCode);
       zip.file('app.js', "if (!process.env.NODE_ENV) process.env.NODE_ENV = 'production';\nimport './server.js';\n");
 
-      // Include complete 27-table MySQL DDL SQL file for Hostinger phpMyAdmin reference or manual import
+      // Include complete MySQL DDL SQL file for Hostinger phpMyAdmin reference or manual import
+      const mysqlTableCount = getMysqlTableCount('a33_');
       zip.file('database/a33maly_mysql_schema.sql', generateMysqlSchemaSql('a33_'));
 
       // Hostinger-friendly .env.example
@@ -4094,7 +5723,7 @@ async function startServer() {
    - **Host:** \`localhost\` (أو \`127.0.0.1\`)
    - **Port:** \`3306\`
    - **Database / Username / Password**
-   - ملاحظة: مرفق أيضاً ملف \`database/a33maly_mysql_schema.sql\` في الحزمة للاستعراض أو الاستيراد اليدوي عبر phpMyAdmin إذا رغبت، علماً بأن معالج التنصيب ينشئ جميع الجداول (27 جدولاً) تلقائياً.
+   - ملاحظة: مرفق أيضاً ملف \`database/a33maly_mysql_schema.sql\` في الحزمة للاستعراض أو الاستيراد اليدوي عبر phpMyAdmin إذا رغبت، علماً بأن معالج التنصيب ينشئ جميع الجداول (${mysqlTableCount} جدولاً) تلقائياً.
 
 ## 2. رفع الحزمة وتشغيل Node.js في هوستنجر
 1. من **hPanel** ← **Websites** ← **Node.js Web App** (أو **File Manager**):
@@ -4110,7 +5739,7 @@ async function startServer() {
 ## 3. معالج التنصيب التلقائي
 عند فتح رابط موقعك لأول مرة، سيظهر **معالج تنصيب A33maly** تلقائياً:
 1. يفحص صلاحيات السيرفر وبيئة التشغيل على هوستنجر.
-2. يختبر الاتصال بقاعدة بيانات MySQL على هوستنجر وينشئ جميع الجداول الـ 27 الكاملة تلقائياً لكل أقسام النظام (الفروع، المخازن، المستخدمين، الأصناف والمنتجات، الورديات، الفواتير، المشتريات، فواتير المخزون، المصروفات، شجرة الحسابات، السندات المحاسبية، العملاء، الموردين، الملصقات، الإشعارات، مفاتيح API وسجل التدقيق).
+2. يختبر الاتصال بقاعدة بيانات MySQL على هوستنجر وينشئ جميع الجداول الـ ${mysqlTableCount} الكاملة تلقائياً لكل أقسام النظام (الفروع، المخازن، المستخدمين، الأصناف والمنتجات، الورديات، الفواتير، الأقساط، المشتريات، فواتير المخزون، المصروفات، شجرة الحسابات، السندات المحاسبية، العملاء، الموردين، المناديب والعمولات، المتجر الإلكتروني، الطلبات والتجهيز، مناطق التوصيل، السائقين وتصفية العهد اليومية، الملصقات، الإشعارات، مفاتيح API وسجل التدقيق).
 3. يحفظ بيانات الشركة والشعار وحساب السوبر أدمن وملف \`.env\` مباشرة.
 `;
       zip.file('HOSTINGER_SHARED_GUIDE_AR.md', deployGuide);

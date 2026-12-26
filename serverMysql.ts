@@ -10,6 +10,7 @@ import type {
   ChartAccountNode,
   ConflictRecord,
   Customer,
+  DriverSettlement,
   Expense,
   InstallmentPlan,
   Invoice,
@@ -17,11 +18,14 @@ import type {
   PaymentMethod,
   PrintJob,
   Product,
+  ProductBatch,
   PurchaseInvoice,
+  PurchaseOrder,
   PushRule,
   PushSubscriptionRecord,
   SalesRep,
   SalesRepCommissionScheme,
+  SerialNumberRecord,
   Shift,
   StoreCoupon,
   StoreDeliveryZone,
@@ -62,6 +66,7 @@ export interface MysqlChartAccountRow extends ChartAccountNode {
 
 export interface MysqlUserRow extends User {
   pinHash?: string;
+  passwordHash?: string;
 }
 
 export interface MysqlStoreSnapshot {
@@ -103,8 +108,12 @@ export interface MysqlStoreSnapshot {
   storeCoupons?: StoreCoupon[];
   storeDeliveryZones?: StoreDeliveryZone[];
   storeDrivers?: StoreDriver[];
+  driverSettlements?: DriverSettlement[];
   storeCustomers?: Array<Record<string, unknown>>;
   storeOrders?: StoreOrder[];
+  purchaseOrders?: PurchaseOrder[];
+  productBatches?: ProductBatch[];
+  serialRecords?: SerialNumberRecord[];
   processedIdempotencyKeys: Record<string, { invoiceId: string; createdAt: string }>;
   activeSessions: Record<string, MysqlActiveSessionRow>;
   installLockJson?: string;
@@ -292,8 +301,10 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       name VARCHAR(255) NOT NULL,
       email VARCHAR(255) NOT NULL,
       role VARCHAR(64) NOT NULL,
+      auth_mode VARCHAR(16) NOT NULL DEFAULT 'pin',
       pin_code VARCHAR(16) NOT NULL DEFAULT '',
       pin_hash VARCHAR(255) NULL,
+      password_hash VARCHAR(255) NULL,
       password_sha256 VARCHAR(128) NULL,
       custom_permissions_json TEXT NULL,
       sales_rep_id VARCHAR(80) NULL,
@@ -752,11 +763,16 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       tenant_id VARCHAR(80) NOT NULL,
       branch_id VARCHAR(80) NOT NULL DEFAULT '',
       customer_id VARCHAR(100) NULL,
+      driver_id VARCHAR(100) NULL,
+      linked_invoice_id VARCHAR(100) NULL,
+      linked_shift_id VARCHAR(100) NULL,
+      driver_settled_at VARCHAR(40) NULL,
       status VARCHAR(32) NOT NULL DEFAULT 'new',
       payment_status VARCHAR(24) NOT NULL DEFAULT 'pending',
       order_json LONGTEXT NOT NULL,
       created_at VARCHAR(40) NOT NULL,
-      INDEX idx_store_orders_tenant_status (tenant_id, status, created_at)
+      INDEX idx_store_orders_tenant_status (tenant_id, status, created_at),
+      INDEX idx_store_orders_driver_custody (tenant_id, driver_id, driver_settled_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
     `CREATE TABLE IF NOT EXISTS \`${p}store_delivery_zones\` (
@@ -764,6 +780,9 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       tenant_id VARCHAR(80) NOT NULL,
       branch_id VARCHAR(80) NOT NULL,
       code VARCHAR(40) NULL,
+      governorate VARCHAR(120) NULL,
+      district VARCHAR(120) NULL,
+      village VARCHAR(120) NULL,
       name VARCHAR(255) NOT NULL,
       fee DECIMAL(14,3) NOT NULL DEFAULT 0,
       estimated_minutes INT NOT NULL DEFAULT 45,
@@ -775,7 +794,67 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       updated_at VARCHAR(40) NOT NULL,
       INDEX idx_delivery_zones_tenant_branch (tenant_id, branch_id, active)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}driver_settlements\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      driver_id VARCHAR(100) NOT NULL,
+      shift_id VARCHAR(100) NOT NULL,
+      cashier_user_id VARCHAR(100) NOT NULL,
+      order_count INT NOT NULL DEFAULT 0,
+      total_order_value DECIMAL(14,3) NOT NULL DEFAULT 0,
+      cash_collected DECIMAL(14,3) NOT NULL DEFAULT 0,
+      electronic_collected DECIMAL(14,3) NOT NULL DEFAULT 0,
+      settled_amount DECIMAL(14,3) NOT NULL DEFAULT 0,
+      settlement_json LONGTEXT NOT NULL,
+      settled_at VARCHAR(40) NOT NULL,
+      INDEX idx_driver_settlements_tenant_shift (tenant_id, branch_id, shift_id),
+      INDEX idx_driver_settlements_driver (tenant_id, driver_id, settled_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}purchase_orders\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      order_number VARCHAR(64) NOT NULL,
+      supplier_id VARCHAR(100) NOT NULL DEFAULT '',
+      status VARCHAR(32) NOT NULL DEFAULT 'draft',
+      po_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      INDEX idx_purchase_orders_tenant_branch (tenant_id, branch_id, status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}product_batches\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      variant_id VARCHAR(100) NOT NULL,
+      batch_number VARCHAR(100) NOT NULL,
+      expiry_date VARCHAR(40) NOT NULL,
+      qty DECIMAL(14,3) NOT NULL DEFAULT 0,
+      batch_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      INDEX idx_product_batches_tenant_variant (tenant_id, branch_id, variant_id, expiry_date)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}serial_records\` (
+      id VARCHAR(100) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NOT NULL,
+      variant_id VARCHAR(100) NOT NULL,
+      serial_number VARCHAR(120) NOT NULL,
+      status VARCHAR(32) NOT NULL DEFAULT 'in_stock',
+      serial_json LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      INDEX idx_serial_records_tenant_variant (tenant_id, branch_id, variant_id, status),
+      INDEX idx_serial_records_lookup (tenant_id, serial_number)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   ];
+}
+
+export function getMysqlTableCount(rawPrefix = 'a33_'): number {
+  return getCreateTableStatements(sanitizePrefix(rawPrefix)).length;
 }
 
 export function generateMysqlSchemaSql(rawPrefix = 'a33_'): string {
@@ -874,7 +953,9 @@ export async function ensureMysqlSchema(
   await ensureColumn(connOrPool, `${p}customers`, 'sales_rep_id', 'sales_rep_id VARCHAR(80) NULL');
   await ensureColumn(connOrPool, `${p}customers`, 'sales_rep_name', 'sales_rep_name VARCHAR(255) NULL');
   await ensureColumn(connOrPool, `${p}users`, 'sales_rep_id', 'sales_rep_id VARCHAR(80) NULL');
+  await ensureColumn(connOrPool, `${p}users`, 'auth_mode', "auth_mode VARCHAR(16) NOT NULL DEFAULT 'pin'");
   await ensureColumn(connOrPool, `${p}users`, 'pin_hash', 'pin_hash VARCHAR(255) NULL');
+  await ensureColumn(connOrPool, `${p}users`, 'password_hash', 'password_hash VARCHAR(255) NULL');
 
   await ensureColumn(connOrPool, `${p}invoices`, 'due_date', 'due_date VARCHAR(40) NULL');
   await ensureColumn(connOrPool, `${p}invoices`, 'invoice_date', 'invoice_date VARCHAR(40) NULL');
@@ -909,6 +990,15 @@ export async function ensureMysqlSchema(
   await ensureColumn(connOrPool, `${p}warehouse_invoices`, 'target_branch_id', 'target_branch_id VARCHAR(80) NULL');
   await ensureColumn(connOrPool, `${p}warehouse_invoices`, 'target_warehouse_id', 'target_warehouse_id VARCHAR(80) NULL');
   await ensureColumn(connOrPool, `${p}warehouse_invoices`, 'target_warehouse_name', 'target_warehouse_name VARCHAR(255) NULL');
+
+  // Latest updates: driver custody & settlement tracking + 3-level delivery zone hierarchy
+  await ensureColumn(connOrPool, `${p}store_orders`, 'driver_id', 'driver_id VARCHAR(100) NULL');
+  await ensureColumn(connOrPool, `${p}store_orders`, 'linked_invoice_id', 'linked_invoice_id VARCHAR(100) NULL');
+  await ensureColumn(connOrPool, `${p}store_orders`, 'linked_shift_id', 'linked_shift_id VARCHAR(100) NULL');
+  await ensureColumn(connOrPool, `${p}store_orders`, 'driver_settled_at', 'driver_settled_at VARCHAR(40) NULL');
+  await ensureColumn(connOrPool, `${p}store_delivery_zones`, 'governorate', 'governorate VARCHAR(120) NULL');
+  await ensureColumn(connOrPool, `${p}store_delivery_zones`, 'district', 'district VARCHAR(120) NULL');
+  await ensureColumn(connOrPool, `${p}store_delivery_zones`, 'village', 'village VARCHAR(120) NULL');
 
   migratedSchemaPrefixes.add(cacheId);
 }
@@ -1052,6 +1142,10 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       storeCustRows,
       storeOrderRows,
       storeDeliveryZoneRows,
+      driverSettlementRows,
+      purchaseOrderRows,
+      productBatchRows,
+      serialRecordRows,
     ] = await Promise.all([
       queryRows('branches'),
       queryRows('warehouses'),
@@ -1089,6 +1183,10 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       queryRows('store_customers'),
       queryRows('store_orders'),
       queryRows('store_delivery_zones'),
+      queryRows('driver_settlements'),
+      queryRows('purchase_orders'),
+      queryRows('product_batches'),
+      queryRows('serial_records'),
     ]);
 
     const coaByTenant = new Map<string, ChartAccountNode[]>();
@@ -1185,8 +1283,17 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
         name: String(u.name),
         email: String(u.email),
         role: String(u.role),
+        authMode:
+          u.auth_mode === 'password' || u.auth_mode === 'both' || u.auth_mode === 'pin'
+            ? u.auth_mode
+            : u.password_hash && !u.pin_hash && !u.pin_code
+            ? 'password'
+            : u.password_hash && (u.pin_hash || u.pin_code)
+            ? 'both'
+            : 'pin',
         pinCode: String(u.pin_code || ''),
         pinHash: u.pin_hash ? String(u.pin_hash) : undefined,
+        passwordHash: u.password_hash ? String(u.password_hash) : undefined,
         customPermissions: u.custom_permissions_json
           ? safeParseJson(String(u.custom_permissions_json), undefined)
           : undefined,
@@ -1550,8 +1657,14 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       storeDrivers: storeCfgRows
         .filter((r) => String(r.config_key) === 'drivers')
         .flatMap((r) => safeParseJson<unknown[]>(String(r.config_json || '[]'), [])),
+      driverSettlements: driverSettlementRows.map((r) =>
+        safeParseJson(String(r.settlement_json || '{}'), {})
+      ),
       storeCustomers: storeCustRows.map((r) => safeParseJson(String(r.customer_json || '{}'), {})),
       storeOrders: storeOrderRows.map((r) => safeParseJson(String(r.order_json || '{}'), {})),
+      purchaseOrders: purchaseOrderRows.map((r) => safeParseJson(String(r.po_json || '{}'), {})),
+      productBatches: productBatchRows.map((r) => safeParseJson(String(r.batch_json || '{}'), {})),
+      serialRecords: serialRecordRows.map((r) => safeParseJson(String(r.serial_json || '{}'), {})),
       processedIdempotencyKeys: idemRow ? safeParseJson(String(idemRow.payload), {}) : {},
       activeSessions,
     };
@@ -1727,7 +1840,7 @@ export async function saveStateToMysql(
     await upsertChunks(
       conn,
       `${p}users`,
-      ['id', 'tenant_id', 'branch_id', 'name', 'email', 'role', 'pin_code', 'pin_hash', 'password_sha256', 'custom_permissions_json', 'sales_rep_id', 'active'],
+      ['id', 'tenant_id', 'branch_id', 'name', 'email', 'role', 'auth_mode', 'pin_code', 'pin_hash', 'password_hash', 'password_sha256', 'custom_permissions_json', 'sales_rep_id', 'active'],
       snapshot.users.map((u) => [
         u.id,
         u.tenantId,
@@ -1735,8 +1848,10 @@ export async function saveStateToMysql(
         u.name,
         u.email,
         u.role,
+        u.authMode || (u.passwordHash && !u.pinHash && !u.pinCode ? 'password' : u.passwordHash && (u.pinHash || u.pinCode) ? 'both' : 'pin'),
         u.pinHash ? '' : u.pinCode || '',
         u.pinHash ?? null,
+        u.passwordHash ?? null,
         u.role === 'super_admin' && snapshot.adminPasswordSha256 ? snapshot.adminPasswordSha256 : null,
         u.customPermissions ? JSON.stringify(u.customPermissions) : null,
         u.salesRepId || null,
@@ -1748,8 +1863,10 @@ export async function saveStateToMysql(
         'name = VALUES(name)',
         'email = VALUES(email)',
         'role = VALUES(role)',
+        'auth_mode = VALUES(auth_mode)',
         'pin_code = VALUES(pin_code)',
-        'pin_hash = COALESCE(VALUES(pin_hash), pin_hash)',
+        'pin_hash = VALUES(pin_hash)',
+        'password_hash = VALUES(password_hash)',
         'password_sha256 = COALESCE(VALUES(password_sha256), password_sha256)',
         'custom_permissions_json = VALUES(custom_permissions_json)',
         'sales_rep_id = VALUES(sales_rep_id)',
@@ -2784,7 +2901,7 @@ export async function saveStateToMysql(
       );
     }
 
-    // 32b. Normalized Branch-Scoped Store Delivery Zones
+    // 32b. Normalized Branch-Scoped Store Delivery Zones (Canonical source: التعريفات الأساسية)
     const deliveryZones = snapshot.storeDeliveryZones || [];
     await upsertChunks(
       conn,
@@ -2794,6 +2911,9 @@ export async function saveStateToMysql(
         'tenant_id',
         'branch_id',
         'code',
+        'governorate',
+        'district',
+        'village',
         'name',
         'fee',
         'estimated_minutes',
@@ -2811,6 +2931,9 @@ export async function saveStateToMysql(
           String(z.tenantId || ''),
           String(z.branchId || ''),
           z.code ? String(z.code) : null,
+          z.governorate ? String(z.governorate) : null,
+          z.district ? String(z.district) : null,
+          z.village ? String(z.village) : null,
           String(z.name || ''),
           Number(z.fee || 0),
           Math.max(5, Number(z.estimatedMinutes || 45)),
@@ -2826,6 +2949,9 @@ export async function saveStateToMysql(
       [
         'branch_id = VALUES(branch_id)',
         'code = VALUES(code)',
+        'governorate = VALUES(governorate)',
+        'district = VALUES(district)',
+        'village = VALUES(village)',
         'name = VALUES(name)',
         'fee = VALUES(fee)',
         'estimated_minutes = VALUES(estimated_minutes)',
@@ -2868,17 +2994,34 @@ export async function saveStateToMysql(
       storeCustomers.filter((c) => Boolean(c && c.id)).map((c) => String(c.id))
     );
 
-    // 34. Store Orders
+    // 34. Store Orders (with indexed driver custody & invoice/shift linkage)
     const storeOrders = snapshot.storeOrders || [];
     await upsertChunks(
       conn,
       `${p}store_orders`,
-      ['id', 'tenant_id', 'branch_id', 'customer_id', 'status', 'payment_status', 'order_json', 'created_at'],
+      [
+        'id',
+        'tenant_id',
+        'branch_id',
+        'customer_id',
+        'driver_id',
+        'linked_invoice_id',
+        'linked_shift_id',
+        'driver_settled_at',
+        'status',
+        'payment_status',
+        'order_json',
+        'created_at',
+      ],
       storeOrders.map((o) => [
         o.id,
         o.tenantId,
         o.branchId || '',
         o.customerId ?? null,
+        o.driverId ?? null,
+        o.linkedInvoiceId ?? null,
+        o.linkedShiftId ?? null,
+        o.driverSettledAt ?? null,
         o.status || 'new',
         o.paymentStatus || 'pending',
         JSON.stringify(o),
@@ -2887,12 +3030,178 @@ export async function saveStateToMysql(
       [
         'branch_id = VALUES(branch_id)',
         'customer_id = VALUES(customer_id)',
+        'driver_id = VALUES(driver_id)',
+        'linked_invoice_id = VALUES(linked_invoice_id)',
+        'linked_shift_id = VALUES(linked_shift_id)',
+        'driver_settled_at = VALUES(driver_settled_at)',
         'status = VALUES(status)',
         'payment_status = VALUES(payment_status)',
         'order_json = VALUES(order_json)',
       ]
     );
     await pruneMissingBySinglePk(conn, `${p}store_orders`, 'id', storeOrders.map((o) => o.id));
+
+    // 35. Driver Custody Settlements
+    const driverSettlements = snapshot.driverSettlements || [];
+    await upsertChunks(
+      conn,
+      `${p}driver_settlements`,
+      [
+        'id',
+        'tenant_id',
+        'branch_id',
+        'driver_id',
+        'shift_id',
+        'cashier_user_id',
+        'order_count',
+        'total_order_value',
+        'cash_collected',
+        'electronic_collected',
+        'settled_amount',
+        'settlement_json',
+        'settled_at',
+      ],
+      driverSettlements
+        .filter((s) => Boolean(s && s.id))
+        .map((s) => [
+          String(s.id),
+          String(s.tenantId || ''),
+          String(s.branchId || ''),
+          String(s.driverId || ''),
+          String(s.shiftId || ''),
+          String(s.cashierUserId || ''),
+          Number(s.orderCount || 0),
+          Number(s.totalOrderValue || 0),
+          Number(s.cashCollected || 0),
+          Number(s.electronicCollected || 0),
+          Number(s.settledAmount || 0),
+          JSON.stringify(s),
+          String(s.settledAt || nowIso),
+        ]),
+      [
+        'branch_id = VALUES(branch_id)',
+        'driver_id = VALUES(driver_id)',
+        'shift_id = VALUES(shift_id)',
+        'cashier_user_id = VALUES(cashier_user_id)',
+        'order_count = VALUES(order_count)',
+        'total_order_value = VALUES(total_order_value)',
+        'cash_collected = VALUES(cash_collected)',
+        'electronic_collected = VALUES(electronic_collected)',
+        'settled_amount = VALUES(settled_amount)',
+        'settlement_json = VALUES(settlement_json)',
+        'settled_at = VALUES(settled_at)',
+      ]
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}driver_settlements`,
+      'id',
+      driverSettlements.filter((s) => Boolean(s && s.id)).map((s) => String(s.id))
+    );
+
+    // 36. Purchase Orders
+    const purchaseOrders = snapshot.purchaseOrders || [];
+    await upsertChunks(
+      conn,
+      `${p}purchase_orders`,
+      ['id', 'tenant_id', 'branch_id', 'order_number', 'supplier_id', 'status', 'po_json', 'updated_at'],
+      purchaseOrders
+        .filter((po) => Boolean(po && po.id))
+        .map((po) => [
+          String(po.id),
+          String(po.tenantId || ''),
+          String(po.branchId || ''),
+          String(po.poNumber || ''),
+          String(po.supplierId || ''),
+          String(po.status || 'ordered'),
+          JSON.stringify(po),
+          String(po.updatedAt || nowIso),
+        ]),
+      [
+        'branch_id = VALUES(branch_id)',
+        'order_number = VALUES(order_number)',
+        'supplier_id = VALUES(supplier_id)',
+        'status = VALUES(status)',
+        'po_json = VALUES(po_json)',
+        'updated_at = VALUES(updated_at)',
+      ]
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}purchase_orders`,
+      'id',
+      purchaseOrders.filter((po) => Boolean(po && po.id)).map((po) => String(po.id))
+    );
+
+    // 37. Product Batches
+    const productBatches = snapshot.productBatches || [];
+    await upsertChunks(
+      conn,
+      `${p}product_batches`,
+      ['id', 'tenant_id', 'branch_id', 'variant_id', 'batch_number', 'expiry_date', 'qty', 'batch_json', 'updated_at'],
+      productBatches
+        .filter((b) => Boolean(b && b.id))
+        .map((b) => [
+          String(b.id),
+          String(b.tenantId || ''),
+          String(b.branchId || ''),
+          String(b.variantId || ''),
+          String(b.batchNumber || ''),
+          String(b.expiryDate || ''),
+          Number(b.qty || 0),
+          JSON.stringify(b),
+          nowIso,
+        ]),
+      [
+        'branch_id = VALUES(branch_id)',
+        'variant_id = VALUES(variant_id)',
+        'batch_number = VALUES(batch_number)',
+        'expiry_date = VALUES(expiry_date)',
+        'qty = VALUES(qty)',
+        'batch_json = VALUES(batch_json)',
+        'updated_at = VALUES(updated_at)',
+      ]
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}product_batches`,
+      'id',
+      productBatches.filter((b) => Boolean(b && b.id)).map((b) => String(b.id))
+    );
+
+    // 38. Serial / IMEI Records
+    const serialRecords = snapshot.serialRecords || [];
+    await upsertChunks(
+      conn,
+      `${p}serial_records`,
+      ['id', 'tenant_id', 'branch_id', 'variant_id', 'serial_number', 'status', 'serial_json', 'updated_at'],
+      serialRecords
+        .filter((sr) => Boolean(sr && sr.id))
+        .map((sr) => [
+          String(sr.id),
+          String(sr.tenantId || ''),
+          String(sr.branchId || ''),
+          String(sr.variantId || ''),
+          String(sr.serialNumber || ''),
+          String(sr.status || 'in_stock'),
+          JSON.stringify(sr),
+          nowIso,
+        ]),
+      [
+        'branch_id = VALUES(branch_id)',
+        'variant_id = VALUES(variant_id)',
+        'serial_number = VALUES(serial_number)',
+        'status = VALUES(status)',
+        'serial_json = VALUES(serial_json)',
+        'updated_at = VALUES(updated_at)',
+      ]
+    );
+    await pruneMissingBySinglePk(
+      conn,
+      `${p}serial_records`,
+      'id',
+      serialRecords.filter((sr) => Boolean(sr && sr.id)).map((sr) => String(sr.id))
+    );
 
     await conn.commit();
   } catch (err) {

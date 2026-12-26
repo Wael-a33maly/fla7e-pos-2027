@@ -174,7 +174,7 @@ export const AccountSearchPicker: React.FC<AccountSearchPickerProps> = ({
   };
 
   return (
-    <div ref={containerRef} className="relative text-xs">
+    <div ref={containerRef} data-dropdown-open={open ? 'true' : undefined} className={`relative text-xs ${open ? 'z-[60]' : ''}`}>
       {(label || (selectedAccount && !hideBalanceLabel)) && (
         <div className="flex items-center justify-between gap-2 mb-1">
           {label ? <label className="font-semibold text-slate-700 dark:text-slate-300">{label}</label> : <span />}
@@ -209,11 +209,15 @@ export const AccountSearchPicker: React.FC<AccountSearchPickerProps> = ({
               <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
                 {selectedAccount.name}
               </span>
-              {selectedAccount.isGroup && (
-                <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
-                  تجميعي
+              {selectedAccount.accountKind === 'aggregate' ? (
+                <span className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shrink-0 font-semibold">
+                  تجميعي موحّد
                 </span>
-              )}
+              ) : selectedAccount.isGroup ? (
+                <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
+                  مجموعة رئيسية
+                </span>
+              ) : null}
               <span
                 className={`text-[11px] px-1.5 py-0.5 rounded border shrink-0 ${TYPE_META[selectedAccount.type].chipClass}`}
               >
@@ -245,7 +249,7 @@ export const AccountSearchPicker: React.FC<AccountSearchPickerProps> = ({
 
       {/* Dropdown Search & Quick-Add Panel */}
       {open && (
-        <div className="absolute z-40 left-0 right-0 mt-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+        <div className="absolute z-[60] left-0 right-0 mt-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
           {!showQuickAdd ? (
             <>
               {/* Search Bar */}
@@ -357,11 +361,15 @@ export const AccountSearchPicker: React.FC<AccountSearchPickerProps> = ({
                           <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
                             {acc.name}
                           </span>
-                          {acc.isGroup && (
-                            <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 shrink-0">
-                              تجميعي
+                          {acc.accountKind === 'aggregate' ? (
+                            <span className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shrink-0 font-semibold">
+                              تجميعي موحّد
                             </span>
-                          )}
+                          ) : acc.isGroup ? (
+                            <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 shrink-0">
+                              مجموعة رئيسية
+                            </span>
+                          ) : null}
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <span className="text-[11px] tabular-nums text-slate-500">

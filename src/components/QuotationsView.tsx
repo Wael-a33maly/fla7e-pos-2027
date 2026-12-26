@@ -1,13 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
+  CalendarClock,
   Copy,
   FileText,
-  MessageCircle,
   Plus,
   Printer,
+  ShoppingCart,
   Trash2,
   X,
+  MessageCircle,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { Quotation, QuotationItem, QuotationStatus } from '../types/pos';
@@ -16,12 +18,25 @@ import { getNextSequentialDocNumber } from '../utils/businessAnalytics';
 import { getNextSequentialInvoiceNumber } from '../utils/safeMath';
 import { sanitizeWhatsAppDigits } from '../utils/storeHelpers';
 import {
+  getVariantWarehouseStock,
+  resolveDefaultWarehouseForBranch,
+} from '../utils/warehouseHelpers';
+import {
   buildScopedStorageKey,
   readStorageJson,
   writeStorageJson,
 } from '../utils/storage';
+import { CameraBarcodeModal } from './CameraBarcodeModal';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { printDocument } from '../utils/print';
+import { ProductScanInput, ProductScanOption } from './ui/ProductScanInput';
+import { SearchableOption, SearchablePicker } from './ui/SearchablePicker';
+import { PdfShareMenu } from './ui/PdfShareMenu';
+
+const getTodayIso = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 const STATUS_META: Record<QuotationStatus, { label: string; cls: string }> = {
   draft: { label: 'مسودة', cls: 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300' },
@@ -36,6 +51,8 @@ export const QuotationsView: React.FC = () => {
     currentTenant,
     currentBranch,
     currentUser,
+    warehouses,
+    salesReps,
     products,
     customers,
     paymentMethods,
@@ -47,6 +64,7 @@ export const QuotationsView: React.FC = () => {
     can,
     isSalesRep,
     linkedSalesRepId,
+    navigateTo,
     getAuthHeaders,
     isOnline,
   } = usePos();
@@ -63,8 +81,23 @@ export const QuotationsView: React.FC = () => {
   );
   const [creating, setCreating] = useState(false);
   const [previewQuote, setPreviewQuote] = useState<Quotation | null>(null);
+  const quotePrintRef = useRef<HTMLDivElement>(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
 
+  const branchWhs = useMemo(
+    () => warehouses.filter((w) => w.branchId === currentBranch.id && w.active),
+    [currentBranch.id, warehouses]
+  );
+  const defaultWh = useMemo(
+    () => resolveDefaultWarehouseForBranch(warehouses, currentBranch.id, 'pos') || branchWhs[0],
+    [branchWhs, currentBranch.id, warehouses]
+  );
+
+  const [quoteNumberInput, setQuoteNumberInput] = useState('');
+  const [quoteDate, setQuoteDate] = useState(() => getTodayIso());
+  const [warehouseId, setWarehouseId] = useState(() => defaultWh?.id || '');
   const [customerId, setCustomerId] = useState('');
+  const [salesRepId, setSalesRepId] = useState(() => linkedSalesRepId || '');
   const [customName, setCustomName] = useState('');
   const [customPhone, setCustomPhone] = useState('');
   const [validUntil, setValidUntil] = useState(() => {
@@ -77,6 +110,12 @@ export const QuotationsView: React.FC = () => {
 
   const decimals = currentTenant.settings.decimals ?? 3;
   const taxRate = getEffectiveTaxRate(currentTenant.settings);
+
+  useEffect(() => {
+    if (!branchWhs.some((w) => w.id === warehouseId)) {
+      setWarehouseId(defaultWh?.id || '');
+    }
+  }, [branchWhs, defaultWh?.id, warehouseId]);
 
   useEffect(() => {
     if (!isOnline) return;
@@ -118,20 +157,113 @@ export const QuotationsView: React.FC = () => {
     }
   };
 
-  const addItemRow = () => {
-    const firstP = products.find((p) => p.active && p.variants.length > 0);
-    if (!firstP) return;
-    const v = firstP.variants[0];
-    setItems((prev) => [
-      ...prev,
-      {
-        key: `qi_${Date.now()}_${prev.length}`,
-        productId: firstP.id,
-        variantId: v.id,
-        qty: 1,
-        unitPrice: Number(v.price || 0),
-      },
-    ]);
+  const effectiveWarehouseId = warehouseId || defaultWh?.id || '';
+
+  const branchVariantCatalog = useMemo(() => {
+    const out: Array<{
+      productId: string;
+      variantId: string;
+      productName: string;
+      variantName: string;
+      barcode: string;
+      sku: string;
+      pluCode: string;
+      unitPrice: number;
+      stock: number;
+    }> = [];
+    for (const p of products) {
+      if (!p.active || (p.branchIds?.length && !p.branchIds.includes(currentBranch.id))) continue;
+      for (const v of p.variants) {
+        out.push({
+          productId: p.id,
+          variantId: v.id,
+          productName: p.name,
+          variantName: v.name,
+          barcode: v.barcode || '',
+          sku: v.sku || '',
+          pluCode: v.pluCode || '',
+          unitPrice: Number(v.price || 0),
+          stock: getVariantWarehouseStock(v, effectiveWarehouseId, currentBranch.id, warehouses),
+        });
+      }
+    }
+    return out;
+  }, [currentBranch.id, effectiveWarehouseId, products, warehouses]);
+
+  const scanOptions = useMemo<ProductScanOption[]>(
+    () =>
+      branchVariantCatalog.map((it) => ({
+        productId: it.productId,
+        variantId: it.variantId,
+        productName: it.productName,
+        variantName: it.variantName,
+        barcode: it.barcode,
+        sku: it.sku,
+        pluCode: it.pluCode,
+        priceLabel: formatMoney(it.unitPrice),
+        stockLabel: `متاح: ${it.stock}`,
+      })),
+    [branchVariantCatalog, formatMoney]
+  );
+
+  const customerPickerOptions = useMemo<SearchableOption[]>(
+    () =>
+      customers.map((c) => ({
+        value: c.id,
+        label: `${c.name}${c.accountNumber ? ` (#${c.accountNumber})` : ''}`,
+        sublabel: c.phone || undefined,
+        keywords: `${c.name} ${c.phone || ''} ${c.accountNumber || ''}`,
+      })),
+    [customers]
+  );
+
+  const salesRepPickerOptions = useMemo<SearchableOption[]>(
+    () =>
+      salesReps
+        .filter((r) => r.active !== false)
+        .map((r) => ({
+          value: r.id,
+          label: r.name,
+          sublabel: r.phone || undefined,
+          keywords: `${r.name} ${r.phone || ''}`,
+        })),
+    [salesReps]
+  );
+
+  const addOrIncrementVariant = (productId: string, variantId: string, unitPrice: number) => {
+    setItems((prev) => {
+      const idx = prev.findIndex((r) => r.productId === productId && r.variantId === variantId);
+      if (idx >= 0) {
+        return prev.map((r, i) => (i === idx ? { ...r, qty: Number((r.qty + 1).toFixed(3)) } : r));
+      }
+      return [
+        ...prev,
+        {
+          key: `qi_${Date.now()}_${prev.length}`,
+          productId,
+          variantId,
+          qty: 1,
+          unitPrice,
+        },
+      ];
+    });
+  };
+
+  const handleCameraScan = (code: string): boolean => {
+    const clean = code.trim().toLowerCase();
+    const matched = branchVariantCatalog.find(
+      (it) =>
+        it.barcode.toLowerCase() === clean ||
+        it.sku.toLowerCase() === clean ||
+        it.pluCode.toLowerCase() === clean
+    );
+    if (!matched) {
+      notifyToast('warning', `لم يتم العثور على صنف بالباركود "${code}" في هذا الفرع.`);
+      return false;
+    }
+    addOrIncrementVariant(matched.productId, matched.variantId, matched.unitPrice);
+    notifyToast('success', `تمت إضافة: ${matched.productName}`);
+    return true;
   };
 
   const subtotal = useMemo(
@@ -152,6 +284,8 @@ export const QuotationsView: React.FC = () => {
     const cust = customers.find((c) => c.id === customerId);
     const resolvedName = cust?.name || customName.trim() || 'عميل محتمل';
     const resolvedPhone = cust?.phone || customPhone.trim() || undefined;
+    const resolvedWh = warehouses.find((w) => w.id === effectiveWarehouseId);
+    const resolvedRep = salesReps.find((r) => r.id === (salesRepId || cust?.salesRepId || ''));
     const qItems: QuotationItem[] = items.map((row) => {
       const p = products.find((x) => x.id === row.productId);
       const v = p?.variants.find((x) => x.id === row.variantId);
@@ -161,25 +295,32 @@ export const QuotationsView: React.FC = () => {
         productName: p?.name || 'صنف',
         variantName: v?.name || '',
         sku: v?.sku,
-        qty: Math.max(1, Number(row.qty) || 1),
+        qty: Math.max(0.01, Number(row.qty) || 1),
         unitPrice: Number(row.unitPrice) || 0,
         discount: 0,
-        lineTotal: Number((Math.max(1, Number(row.qty) || 1) * (Number(row.unitPrice) || 0)).toFixed(decimals)),
+        lineTotal: Number((Math.max(0.01, Number(row.qty) || 1) * (Number(row.unitPrice) || 0)).toFixed(decimals)),
       };
     });
-    const quoteNumber = getNextSequentialDocNumber(
-      'QTN',
-      quotes.map((q) => q.quoteNumber)
-    );
+    const quoteNumber =
+      quoteNumberInput.trim() ||
+      getNextSequentialDocNumber(
+        'QTN',
+        quotes.map((q) => q.quoteNumber)
+      );
     const nowIso = new Date().toISOString();
     const record: Quotation = {
       id: `qtn_${Date.now().toString(36)}`,
       tenantId: currentTenant.id,
       branchId: currentBranch.id,
+      warehouseId: resolvedWh?.id,
+      warehouseName: resolvedWh?.name,
       quoteNumber,
+      quoteDate: quoteDate || getTodayIso(),
       customerId: cust?.id || null,
       customerName: resolvedName,
       customerPhone: resolvedPhone,
+      salesRepId: resolvedRep?.id || null,
+      salesRepName: resolvedRep?.name || null,
       validUntil,
       status: 'sent',
       items: qItems,
@@ -195,6 +336,7 @@ export const QuotationsView: React.FC = () => {
     saveQuotes([record, ...quotes]);
     setCreating(false);
     setItems([]);
+    setQuoteNumberInput('');
     setCustomName('');
     setCustomPhone('');
     setDiscountInput('0');
@@ -217,11 +359,15 @@ export const QuotationsView: React.FC = () => {
     );
     const created = await completeInvoice({
       branchId: currentBranch.id,
+      warehouseId: quote.warehouseId || defaultWh?.id,
+      warehouseName: quote.warehouseName || defaultWh?.name,
       shiftId: openShift.id,
       userId: currentUser.id,
       userName: currentUser.name,
       customerId: quote.customerId,
       customerName: quote.customerName,
+      salesRepId: quote.salesRepId || null,
+      salesRepName: quote.salesRepName || null,
       invoiceNumber,
       type: 'sale',
       status: 'completed',
@@ -268,6 +414,31 @@ export const QuotationsView: React.FC = () => {
     }
   };
 
+  const handleSendToPos = (quote: Quotation, openInstallment = false) => {
+    if (quote.status === 'converted') return;
+    const draftKey = buildScopedStorageKey('pos_pending_quote_draft', currentTenant.id, currentBranch.id);
+    writeStorageJson(draftKey, {
+      quoteId: quote.id,
+      quoteNumber: quote.quoteNumber,
+      customerId: quote.customerId || '',
+      discount: Number(quote.discount || 0),
+      notes: quote.notes || '',
+      openInstallment,
+      items: quote.items.map((it) => ({
+        productId: it.productId,
+        variantId: it.variantId,
+        qty: Number(it.qty || 1),
+      })),
+    });
+    notifyToast(
+      'info',
+      openInstallment
+        ? `تم إرسال عرض السعر ${quote.quoteNumber} لشاشة البيع مع فتح خطة التقسيط.`
+        : `تم إرسال عرض السعر ${quote.quoteNumber} إلى سلة البيع (POS).`
+    );
+    navigateTo('pos');
+  };
+
   const buildWhatsAppQuoteUrl = (q: Quotation) => {
     const digits = sanitizeWhatsAppDigits(q.customerPhone || '');
     if (!digits) return '';
@@ -310,8 +481,13 @@ export const QuotationsView: React.FC = () => {
           <button
             type="button"
             onClick={() => {
-              setCreating((v) => !v);
-              if (!creating && items.length === 0) addItemRow();
+              const nextOpen = !creating;
+              setCreating(nextOpen);
+              if (nextOpen && !quoteNumberInput) {
+                setQuoteNumberInput(
+                  getNextSequentialDocNumber('QTN', quotes.map((q) => q.quoteNumber))
+                );
+              }
             }}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold"
           >
@@ -327,142 +503,229 @@ export const QuotationsView: React.FC = () => {
           onSubmit={handleSaveQuote}
           className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-4 no-print"
         >
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <div>
-              <label className="block mb-1 text-slate-500">عميل مسجّل (اختياري)</label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
+            <div className="lg:col-span-2">
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">رقم العرض *</label>
+              <input
+                type="text"
+                value={quoteNumberInput}
+                onChange={(e) => setQuoteNumberInput(e.target.value)}
+                placeholder="تلقائي"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular font-semibold"
+              />
+            </div>
+            <div className="lg:col-span-2">
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">تاريخ العرض *</label>
+              <input
+                type="date"
+                value={quoteDate}
+                onChange={(e) => setQuoteDate(e.target.value)}
+                required
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+              />
+            </div>
+            <div className="lg:col-span-2">
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">صالح حتى *</label>
+              <input
+                type="date"
+                value={validUntil}
+                onChange={(e) => setValidUntil(e.target.value)}
+                required
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+              />
+            </div>
+            <div className="lg:col-span-3">
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">الفرع والمخزن</label>
               <select
-                value={customerId}
-                onChange={(e) => setCustomerId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2"
+                value={effectiveWarehouseId}
+                onChange={(e) => setWarehouseId(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               >
-                <option value="">— عميل غير مسجّل —</option>
-                {customers.map((c) => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
+                {branchWhs.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {currentBranch.name} — {w.name}
+                  </option>
                 ))}
               </select>
             </div>
-            <div>
-              <label className="block mb-1 text-slate-500">اسم العميل</label>
+            <div className="lg:col-span-3">
+              <SearchablePicker
+                label="المندوب المسؤول (اختياري)"
+                options={salesRepPickerOptions}
+                value={salesRepId}
+                onChange={setSalesRepId}
+                placeholder="بدون مندوب محدد"
+                searchPlaceholder="ابحث باسم المندوب..."
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="sm:col-span-5">
+              <SearchablePicker
+                label="عميل مسجّل (اختياري)"
+                options={customerPickerOptions}
+                value={customerId}
+                onChange={(id) => {
+                  setCustomerId(id);
+                  const found = customers.find((c) => c.id === id);
+                  if (found?.salesRepId) setSalesRepId(found.salesRepId);
+                }}
+                placeholder="عميل غير مسجّل (أدخل الاسم أدناه)..."
+                searchPlaceholder="الاسم / الهاتف / رقم الحساب..."
+              />
+            </div>
+            <div className="sm:col-span-4">
+              <label className="block mb-1 text-[11px] font-bold text-slate-600 dark:text-slate-300">اسم العميل (للعميل المحتمل)</label>
               <input
                 type="text"
                 value={customName}
                 disabled={Boolean(customerId)}
                 onChange={(e) => setCustomName(e.target.value)}
-                placeholder="مثال: شركة الأفق"
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 disabled:opacity-50"
+                placeholder="مثال: شركة الأفق للتجارة"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 disabled:opacity-50"
               />
             </div>
-            <div>
-              <label className="block mb-1 text-slate-500">هاتف العميل (لواتساب)</label>
+            <div className="sm:col-span-3">
+              <label className="block mb-1 text-[11px] font-bold text-slate-600 dark:text-slate-300">هاتف العميل (لواتساب)</label>
               <input
                 type="tel"
                 value={customPhone}
                 disabled={Boolean(customerId)}
                 onChange={(e) => setCustomPhone(e.target.value)}
                 placeholder="+965..."
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 disabled:opacity-50"
-              />
-            </div>
-            <div>
-              <label className="block mb-1 text-slate-500">صالح حتى</label>
-              <input
-                type="date"
-                value={validUntil}
-                onChange={(e) => setValidUntil(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular disabled:opacity-50"
               />
             </div>
           </div>
 
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-bold">الأصناف</span>
-              <button
-                type="button"
-                onClick={addItemRow}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold hover:bg-slate-200 dark:hover:bg-slate-700"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>إضافة صنف</span>
-              </button>
-            </div>
-            {items.map((row) => {
-              const p = products.find((x) => x.id === row.productId);
-              return (
-                <div key={row.key} className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
-                  <select
-                    value={row.productId}
-                    onChange={(e) => {
-                      const nextP = products.find((x) => x.id === e.target.value);
-                      const nextV = nextP?.variants[0];
-                      setItems((prev) =>
-                        prev.map((r) =>
-                          r.key === row.key
-                            ? { ...r, productId: e.target.value, variantId: nextV?.id || '', unitPrice: Number(nextV?.price || 0) }
-                            : r
-                        )
-                      );
-                    }}
-                    className="md:col-span-5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2"
-                  >
-                    {products.filter((x) => x.active).map((x) => (
-                      <option key={x.id} value={x.id}>{x.name}</option>
-                    ))}
-                  </select>
-                  <select
-                    value={row.variantId}
-                    onChange={(e) => {
-                      const nextV = p?.variants.find((x) => x.id === e.target.value);
-                      setItems((prev) =>
-                        prev.map((r) =>
-                          r.key === row.key
-                            ? { ...r, variantId: e.target.value, unitPrice: Number(nextV?.price || 0) }
-                            : r
-                        )
-                      );
-                    }}
-                    className="md:col-span-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-2"
-                  >
-                    {(p?.variants || []).map((v) => (
-                      <option key={v.id} value={v.id}>{v.name || 'أساسي'}</option>
-                    ))}
-                  </select>
-                  <input
-                    type="number"
-                    min="1"
-                    step="any"
-                    value={row.qty}
-                    onChange={(e) =>
-                      setItems((prev) =>
-                        prev.map((r) => (r.key === row.key ? { ...r, qty: Math.max(1, Number(e.target.value) || 1) } : r))
-                      )
-                    }
-                    className="md:col-span-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-2 tabular-nums"
-                    placeholder="الكمية"
-                  />
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
-                    value={row.unitPrice}
-                    onChange={(e) =>
-                      setItems((prev) =>
-                        prev.map((r) => (r.key === row.key ? { ...r, unitPrice: Math.max(0, Number(e.target.value) || 0) } : r))
-                      )
-                    }
-                    className="md:col-span-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-2 tabular-nums"
-                    placeholder="السعر"
-                  />
+          {/* Single-Field Product Search / Barcode Add + Table (No List Underneath) */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-950/40">
+              <div className="flex items-center gap-2">
+                <span className="font-bold text-sm">أصناف العرض ({items.length})</span>
+                {items.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setItems((prev) => prev.filter((r) => r.key !== row.key))}
-                    className="md:col-span-1 p-2 text-slate-400 hover:text-rose-600 flex justify-center"
+                    onClick={() => setItems([])}
+                    className="text-xs text-rose-600 hover:underline"
                   >
-                    <Trash2 className="w-4 h-4" />
+                    تفريغ
                   </button>
-                </div>
-              );
-            })}
+                )}
+              </div>
+              <div className="flex-1 min-w-[260px] max-w-xl">
+                <ProductScanInput
+                  options={scanOptions}
+                  onSelect={(opt) => {
+                    const found = branchVariantCatalog.find(
+                      (x) => x.productId === opt.productId && x.variantId === opt.variantId
+                    );
+                    if (found) addOrIncrementVariant(found.productId, found.variantId, found.unitPrice);
+                  }}
+                  onNotFound={(q) =>
+                    notifyToast('warning', `لم يتم العثور على صنف مطابق لـ "${q}".`)
+                  }
+                  onOpenCamera={() => setCameraOpen(true)}
+                />
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-2.5 px-3">الصنف والتباين</th>
+                    <th className="py-2.5 px-3 text-center">المتاح بالمخزن</th>
+                    <th className="py-2.5 px-3 w-28">الكمية</th>
+                    <th className="py-2.5 px-3 w-32">سعر الوحدة</th>
+                    <th className="py-2.5 px-3">الإجمالي</th>
+                    <th className="py-2.5 px-3 text-left">حذف</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {items.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-400">
+                        امسح الباركود أو ابحث من الحقل أعلاه لإضافة الأصناف لعرض السعر.
+                      </td>
+                    </tr>
+                  ) : (
+                    items.map((row) => {
+                      const cat = branchVariantCatalog.find(
+                        (x) => x.productId === row.productId && x.variantId === row.variantId
+                      );
+                      const lineTotal = Number((row.qty * row.unitPrice).toFixed(decimals));
+                      return (
+                        <tr key={row.key}>
+                          <td className="py-2.5 px-3">
+                            <div className="font-bold text-slate-900 dark:text-slate-100">
+                              {cat?.productName || 'صنف'}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono-tabular">
+                              {cat?.variantName}
+                              {cat?.barcode ? ` · ${cat.barcode}` : ''}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-center tabular-nums font-semibold text-slate-600 dark:text-slate-300">
+                            {cat ? cat.stock : '—'}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <input
+                              type="number"
+                              min="0.01"
+                              step="any"
+                              value={row.qty}
+                              onChange={(e) =>
+                                setItems((prev) =>
+                                  prev.map((r) =>
+                                    r.key === row.key
+                                      ? { ...r, qty: Math.max(0.01, Number(e.target.value) || 1) }
+                                      : r
+                                  )
+                                )
+                              }
+                              className="w-24 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums font-bold"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <input
+                              type="number"
+                              min="0"
+                              step="any"
+                              value={row.unitPrice}
+                              onChange={(e) =>
+                                setItems((prev) =>
+                                  prev.map((r) =>
+                                    r.key === row.key
+                                      ? { ...r, unitPrice: Math.max(0, Number(e.target.value) || 0) }
+                                      : r
+                                  )
+                                )
+                              }
+                              className="w-28 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3 tabular-nums font-bold text-teal-700 dark:text-teal-400">
+                            {formatMoney(lineTotal)}
+                          </td>
+                          <td className="py-2.5 px-3 text-left">
+                            <button
+                              type="button"
+                              onClick={() => setItems((prev) => prev.filter((r) => r.key !== row.key))}
+                              className="text-slate-400 hover:text-rose-600 p-1"
+                              title="حذف الصنف"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end pt-2 border-t border-slate-200 dark:border-slate-800">
@@ -474,7 +737,7 @@ export const QuotationsView: React.FC = () => {
                 step="any"
                 value={discountInput}
                 onChange={(e) => setDiscountInput(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
               />
             </div>
             <div>
@@ -484,11 +747,13 @@ export const QuotationsView: React.FC = () => {
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="التسليم خلال 3 أيام عمل..."
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               />
             </div>
             <div className="rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 p-3 flex items-center justify-between">
-              <span className="font-bold text-teal-900 dark:text-teal-200">الإجمالي الصافي</span>
+              <span className="font-bold text-teal-900 dark:text-teal-200">
+                الإجمالي الصافي{tax > 0 ? ` (شامل الضريبة ${formatMoney(tax)})` : ''}
+              </span>
               <span className="text-lg font-extrabold tabular-nums text-teal-700 dark:text-teal-300">
                 {formatMoney(netTotal)}
               </span>
@@ -558,14 +823,36 @@ export const QuotationsView: React.FC = () => {
                             معاينة
                           </button>
                           {q.status !== 'converted' && (
-                            <button
-                              type="button"
-                              onClick={() => void handleConvertToInvoice(q)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold"
-                            >
-                              <ArrowLeftRight className="w-3 h-3" />
-                              <span>تحويل لفاتورة</span>
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleSendToPos(q, false)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-teal-600 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 font-semibold"
+                                title="إرسال إلى شاشة البيع (POS)"
+                              >
+                                <ShoppingCart className="w-3 h-3" />
+                                <span>للـ POS</span>
+                              </button>
+                              {currentTenant.settings.installmentsEnabled && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSendToPos(q, true)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-indigo-500 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 font-semibold"
+                                  title="بيع عرض السعر بالتقسيط في شاشة البيع"
+                                >
+                                  <CalendarClock className="w-3 h-3" />
+                                  <span>تقسيط</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void handleConvertToInvoice(q)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold"
+                              >
+                                <ArrowLeftRight className="w-3 h-3" />
+                                <span>تحويل لفاتورة</span>
+                              </button>
+                            </>
                           )}
                           {waUrl && (
                             <a
@@ -644,10 +931,19 @@ export const QuotationsView: React.FC = () => {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-6 space-y-4 bg-white text-slate-900">
+            <div ref={quotePrintRef} className="p-6 space-y-4 bg-white text-slate-900">
               <CompanyDocumentHeader tenant={currentTenant} subtitle={`عرض سعر رسمي رقم ${previewQuote.quoteNumber}`} />
-              <div className="flex justify-between text-xs border-y border-slate-200 py-2">
+              <div className="grid grid-cols-2 gap-2 text-xs border-y border-slate-200 py-2">
                 <div><strong>العميل:</strong> {previewQuote.customerName}</div>
+                <div className="text-left tabular-nums">
+                  <strong>تاريخ الإصدار:</strong> {previewQuote.quoteDate || previewQuote.createdAt.slice(0, 10)}
+                </div>
+                {previewQuote.warehouseName && (
+                  <div><strong>المخزن:</strong> {previewQuote.warehouseName}</div>
+                )}
+                {previewQuote.salesRepName && (
+                  <div><strong>المندوب:</strong> {previewQuote.salesRepName}</div>
+                )}
                 <div className="tabular-nums"><strong>صالح حتى:</strong> {previewQuote.validUntil}</div>
               </div>
               <table className="w-full text-xs">
@@ -678,7 +974,21 @@ export const QuotationsView: React.FC = () => {
               </div>
               {previewQuote.notes && <div className="text-[11px] text-slate-600 border-t border-slate-200 pt-2">ملاحظات: {previewQuote.notes}</div>}
             </div>
-            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2 no-print">
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap justify-end gap-2 no-print">
+              <PdfShareMenu
+                targetRef={quotePrintRef}
+                filename={`quotation-${previewQuote.quoteNumber}`}
+                title={`عرض سعر ${previewQuote.quoteNumber}`}
+                shareText={[
+                  `${currentTenant.name} — عرض سعر رقم ${previewQuote.quoteNumber}`,
+                  `العميل: ${previewQuote.customerName}`,
+                  `صالح حتى: ${previewQuote.validUntil}`,
+                  `الصافي النهائي: ${formatMoney(previewQuote.netTotal)}`,
+                ].join('\n')}
+                phone={previewQuote.customerPhone}
+                format="a4"
+                notify={notifyToast}
+              />
               <button
                 type="button"
                 onClick={() => printDocument()}
@@ -697,6 +1007,13 @@ export const QuotationsView: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {cameraOpen && (
+        <CameraBarcodeModal
+          onClose={() => setCameraOpen(false)}
+          onScan={handleCameraScan}
+        />
       )}
     </div>
   );

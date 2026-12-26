@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   CheckCircle2,
   Clock,
   Download,
+  Edit3,
   Eye,
   FileSpreadsheet,
   Lock,
@@ -24,9 +25,13 @@ import {
 import { Invoice, InvoiceCategory, InvoicePrintFormat, Shift } from '../types/pos';
 import { InvoicePrintDocument } from './InvoicePrintDocument';
 import { ZReportModal } from './ZReportModal';
+import { ZReportPrintPreviewModal } from './ZReportPrintPreviewModal';
+import { EditOpenShiftInvoiceModal } from './invoices/EditOpenShiftInvoiceModal';
+import { PdfShareMenu } from './ui/PdfShareMenu';
+import { buildInvoiceShareText } from '../utils/shareDocument';
 import { formatDateEn, formatDateTimeEn, formatTimeEn } from '../utils/formatters';
-import { classifyPaymentMethodType } from '../utils/accountingEngine';
-import { isOnlineInvoicePaid } from '../utils/storeHelpers';
+import { getShiftCloseBlockers } from '../utils/driverHelpers';
+import { computeShiftZReportStats } from '../utils/zReportStats';
 import { printDocument } from '../utils/print';
 
 type InvoicesShiftsTab = 'invoices' | 'shifts' | 'zreports';
@@ -39,6 +44,7 @@ export const InvoicesShiftsView: React.FC = () => {
     invoices,
     shifts,
     expenses,
+    storeOrders,
     paymentMethods,
     customers,
     salesReps,
@@ -54,6 +60,7 @@ export const InvoicesShiftsView: React.FC = () => {
     deleteOrVoidInvoice,
     collectInvoice,
     closeShift,
+    notifyToast,
     activeSubTab,
     setActiveSubTab,
     navigateTo,
@@ -90,7 +97,10 @@ export const InvoicesShiftsView: React.FC = () => {
   // Modals & confirmations
   const [confirmVoidId, setConfirmVoidId] = useState<string | null>(null);
   const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
+  const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
+  const invoicePrintRef = useRef<HTMLDivElement>(null);
   const [previewPrintFormat, setPreviewPrintFormat] = useState<InvoicePrintFormat>('thermal');
+  const [zPrintPreview, setZPrintPreview] = useState<{ shift: Shift; mode: 'view' | 'close'; closingCash?: number } | null>(null);
   const [inspectShift, setInspectShift] = useState<{ shift: Shift; mode: 'view' | 'close' } | null>(null);
   const [collectingInvoice, setCollectingInvoice] = useState<Invoice | null>(null);
   const [collectChannel, setCollectChannel] = useState<'cash' | 'bank'>('cash');
@@ -267,96 +277,17 @@ export const InvoicesShiftsView: React.FC = () => {
 
   const zReportData = useMemo(() => {
     if (!selectedZShift) return null;
-    const shiftInvoices = invoices.filter(
-      (i) => i.shiftId === selectedZShift.id && i.branchId === selectedZShift.branchId && i.status === 'completed'
+    return computeShiftZReportStats(
+      selectedZShift.id,
+      selectedZShift.branchId,
+      invoices,
+      paymentMethods,
+      expenses,
+      currentTenant.settings
     );
-    const saleInvoices = shiftInvoices.filter((i) => i.type === 'sale');
-    const financialSaleInvoices = saleInvoices.filter(isOnlineInvoicePaid);
-    const returnInvoices = shiftInvoices.filter((i) => i.type === 'return');
-    const financialInvoices = [...financialSaleInvoices, ...returnInvoices];
+  }, [currentTenant.settings, expenses, invoices, paymentMethods, selectedZShift]);
 
-    const grossSales = financialSaleInvoices.reduce((s, i) => s + i.subtotal, 0);
-    const totalDiscounts = financialSaleInvoices.reduce((s, i) => s + i.discount, 0);
-    const totalTax = financialSaleInvoices.reduce((s, i) => s + i.tax, 0);
-    const netSales = financialSaleInvoices.reduce((s, i) => s + i.netTotal, 0);
-    const totalReturns = returnInvoices.reduce((s, i) => s + i.netTotal, 0);
-    const netAfterReturns = netSales - totalReturns;
-    const avgTicket = financialSaleInvoices.length > 0 ? netSales / financialSaleInvoices.length : 0;
-
-    const pmMap = new Map<string, { name: string; sales: number; returns: number; count: number }>();
-    for (const pm of paymentMethods) {
-      pmMap.set(pm.id, { name: pm.name, sales: 0, returns: 0, count: 0 });
-    }
-    for (const inv of financialInvoices) {
-      for (const p of inv.payments) {
-        const entry = pmMap.get(p.paymentMethodId) || { name: p.methodName, sales: 0, returns: 0, count: 0 };
-        if (inv.type === 'sale') entry.sales += p.amount;
-        else entry.returns += p.amount;
-        entry.count += 1;
-        pmMap.set(p.paymentMethodId, entry);
-      }
-    }
-
-    const shiftExpenses = expenses.filter((e) => e.shiftId === selectedZShift.id && e.branchId === selectedZShift.branchId);
-    const cashSales = Array.from(pmMap.entries())
-      .filter(([pmId, v]) => classifyPaymentMethodType(pmId, v.name, paymentMethods) === 'cash')
-      .reduce((s, [, v]) => s + v.sales - v.returns, 0);
-    const creditSales = Array.from(pmMap.entries())
-      .filter(([pmId, v]) => classifyPaymentMethodType(pmId, v.name, paymentMethods) === 'credit')
-      .reduce((s, [, v]) => s + v.sales - v.returns, 0);
-    const underCollectionSales = Array.from(pmMap.entries())
-      .filter(([pmId, v]) => classifyPaymentMethodType(pmId, v.name, paymentMethods) === 'under_collection')
-      .reduce((s, [, v]) => s + v.sales - v.returns, 0);
-
-    const onlineInvoices = saleInvoices.filter((i) => i.isOnlineOrder);
-    const onlineTotal = onlineInvoices.reduce((s, i) => s + i.netTotal, 0);
-    const onlinePaidTotal = onlineInvoices
-      .filter((i) => i.onlinePaymentStatus === 'paid')
-      .reduce((s, i) => s + i.netTotal, 0);
-    const onlineUnpaidTotal = onlineTotal - onlinePaidTotal;
-    const onlineByStatus: Record<'paid' | 'pending' | 'cod', { count: number; total: number }> = {
-      paid: { count: 0, total: 0 },
-      pending: { count: 0, total: 0 },
-      cod: { count: 0, total: 0 },
-    };
-    const onlineByMethod = new Map<string, { name: string; count: number; total: number }>();
-    for (const inv of onlineInvoices) {
-      const st = inv.onlinePaymentStatus || 'cod';
-      onlineByStatus[st].count += 1;
-      onlineByStatus[st].total += inv.netTotal;
-      const mKey = inv.onlinePaymentMethod || inv.payments[0]?.methodName || 'أونلاين';
-      const entry = onlineByMethod.get(mKey) || { name: mKey, count: 0, total: 0 };
-      entry.count += 1;
-      entry.total += inv.netTotal;
-      onlineByMethod.set(mKey, entry);
-    }
-
-    return {
-      saleCount: financialSaleInvoices.length,
-      returnCount: returnInvoices.length,
-      grossSales,
-      totalDiscounts,
-      totalTax,
-      netSales,
-      totalReturns,
-      netAfterReturns,
-      avgTicket,
-      cashSales,
-      creditSales,
-      underCollectionSales,
-      shiftExpenses,
-      paymentBreakdown: Array.from(pmMap.values()).filter((v) => v.count > 0 || v.sales > 0),
-      onlineCount: onlineInvoices.length,
-      onlineTotal,
-      onlinePaidTotal,
-      onlineUnpaidTotal,
-      onlineInvoices,
-      onlineByStatus,
-      onlineByMethod: Array.from(onlineByMethod.values()),
-    };
-  }, [expenses, invoices, paymentMethods, selectedZShift]);
-
-  const isAnyModalOpen = Boolean(previewInvoice || inspectShift || collectingInvoice);
+  const isAnyModalOpen = Boolean(previewInvoice || inspectShift || collectingInvoice || zPrintPreview);
 
   return (
     <div className="space-y-5">
@@ -799,6 +730,29 @@ export const InvoicesShiftsView: React.FC = () => {
                                 <Eye className="w-3.5 h-3.5" />
                                 <span>معاينة / طباعة</span>
                               </button>
+                              {can('invoice.edit') && inv.status === 'completed' && (() => {
+                                const linkedShift = shifts.find((s) => s.id === inv.shiftId);
+                                const isShiftOpen = linkedShift?.status === 'open';
+                                return isShiftOpen ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingInvoice(inv)}
+                                    className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-semibold hover:underline"
+                                    title={`تعديل ${inv.type === 'return' ? 'المرتجع' : 'الفاتورة'} (الوردية مفتوحة)`}
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    <span>تعديل</span>
+                                  </button>
+                                ) : (
+                                  <span
+                                    className="inline-flex items-center gap-1 text-slate-400 dark:text-slate-600 cursor-not-allowed"
+                                    title="الوردية مغلقة — لا يمكن التعديل بعد إغلاق الوردية"
+                                  >
+                                    <Lock className="w-3 h-3" />
+                                    <span>مقفل</span>
+                                  </span>
+                                );
+                              })()}
                               {can('invoice.delete') && inv.status === 'completed' && (
                                 confirmVoidId === inv.id ? (
                                   <span className="inline-flex items-center gap-1">
@@ -1121,11 +1075,20 @@ export const InvoicesShiftsView: React.FC = () => {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => printDocument()}
+                  onClick={() =>
+                    setZPrintPreview({
+                      shift: selectedZShift,
+                      mode: selectedZShift.status === 'closed' ? 'close' : 'view',
+                      closingCash:
+                        selectedZShift.status === 'open' && zClosingCashInput.trim() !== ''
+                          ? parseFloat(zClosingCashInput) || 0
+                          : undefined,
+                    })
+                  }
                   className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  <span>طباعة Z-Report</span>
+                  <span>معاينة طباعة Z-Report</span>
                 </button>
                 <button
                   type="button"
@@ -1142,12 +1105,16 @@ export const InvoicesShiftsView: React.FC = () => {
                         ['الرصيد الافتتاحي', selectedZShift.openingCash],
                         ['إجمالي المبيعات', zReportData.grossSales],
                         ['الخصومات', zReportData.totalDiscounts],
-                        ['الضريبة المحصلة', zReportData.totalTax],
+                        ...(zReportData.showTax ? [['الضريبة المحصلة', zReportData.totalTax] as [string, number]] : []),
                         ['المرتجعات', zReportData.totalReturns],
                         ['صافي المبيعات الفعلي', zReportData.netAfterReturns],
+                        ...zReportData.invoiceTypeBreakdown.map((row) => [
+                          `${row.label} (${row.subtitle})`,
+                          row.netTotal,
+                        ] as [string, number]),
                         ['مصروفات الوردية', selectedZShift.totalExpenses],
                         ['النقدية المتوقعة بالدرج', selectedZShift.expectedCash],
-                        ['النقدية الفعلية', selectedZShift.closingCash ?? ''],
+                        ['النقدية الفعلية', selectedZShift.closingCash ?? (zClosingCashInput || '')],
                       ]
                     )
                   }
@@ -1215,22 +1182,26 @@ export const InvoicesShiftsView: React.FC = () => {
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-2.5">
                   <h4 className="font-bold text-sm pb-2 border-b border-slate-100 dark:border-slate-800">
-                    ملخص المبيعات والضرائب
+                    {zReportData.showTax ? 'ملخص المبيعات والضرائب' : 'ملخص المبيعات'}
                   </h4>
                   <div className="flex justify-between">
                     <span className="text-slate-500">إجمالي المبيعات ({zReportData.saleCount} فاتورة)</span>
                     <span className="tabular-nums font-semibold">{formatMoney(zReportData.grossSales)}</span>
                   </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">الخصومات الممنوحة</span>
-                    <span className="tabular-nums text-amber-700 dark:text-amber-400">
-                      -{formatMoney(zReportData.totalDiscounts)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">الضريبة المحصلة</span>
-                    <span className="tabular-nums">{formatMoney(zReportData.totalTax)}</span>
-                  </div>
+                  {zReportData.totalDiscounts > 0.0001 && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">الخصومات الممنوحة</span>
+                      <span className="tabular-nums text-amber-700 dark:text-amber-400">
+                        -{formatMoney(zReportData.totalDiscounts)}
+                      </span>
+                    </div>
+                  )}
+                  {zReportData.showTax && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">الضريبة المحصلة</span>
+                      <span className="tabular-nums">{formatMoney(zReportData.totalTax)}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span className="text-slate-500">المرتجعات ({zReportData.returnCount} فاتورة)</span>
                     <span className="tabular-nums text-rose-600">-{formatMoney(zReportData.totalReturns)}</span>
@@ -1261,6 +1232,14 @@ export const InvoicesShiftsView: React.FC = () => {
                       +{formatMoney(zReportData.cashSales)}
                     </span>
                   </div>
+                  {zReportData.bankSales !== 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">مبيعات شبكة / بنك (خارج الدرج)</span>
+                      <span className="tabular-nums text-indigo-700 dark:text-indigo-400">
+                        {formatMoney(zReportData.bankSales)}
+                      </span>
+                    </div>
+                  )}
                   {zReportData.underCollectionSales !== 0 && (
                     <div className="flex justify-between">
                       <span className="text-slate-500">نقدية تحت التحصيل (خارج الدرج)</span>
@@ -1287,50 +1266,140 @@ export const InvoicesShiftsView: React.FC = () => {
                     <span>النقدية المتوقعة بالدرج</span>
                     <span className="tabular-nums">{formatMoney(selectedZShift.expectedCash)}</span>
                   </div>
-                  <div className="text-[11px] text-slate-400">
-                    المعادلة: الافتتاحي + صافي المبيعات النقدية − المصروفات
-                  </div>
-                  {selectedZShift.closingCash !== null && (
-                    <>
-                      <div className="flex justify-between">
-                        <span className="text-slate-500">النقدية الفعلية المعدودة</span>
-                        <span className="tabular-nums font-bold">{formatMoney(selectedZShift.closingCash)}</span>
-                      </div>
-                      <div className="flex justify-between font-bold">
-                        <span>الفارق (العجز / الزيادة)</span>
-                        {(() => {
-                          const v = selectedZShift.closingCash - selectedZShift.expectedCash;
-                          return (
-                            <span
-                              className={`tabular-nums ${
-                                Math.abs(v) < 0.001
-                                  ? 'text-emerald-700 dark:text-emerald-400'
-                                  : v < 0
-                                    ? 'text-rose-600'
-                                    : 'text-amber-600'
-                              }`}
-                            >
-                              {v > 0 ? '+' : ''}
-                              {formatMoney(v)}
-                            </span>
-                          );
-                        })()}
-                      </div>
-                    </>
+
+                  {selectedZShift.status === 'open' && (
+                    <div className="pt-2 border-t border-dashed border-slate-200 dark:border-slate-700 space-y-1.5 no-print">
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        القيمة الفعلية الموجودة بالدرج ({currentTenant.settings.currency})
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={zClosingCashInput}
+                        onChange={(e) => setZClosingCashInput(e.target.value)}
+                        placeholder={selectedZShift.expectedCash.toFixed(currentTenant.settings.decimals)}
+                        className="w-full rounded-lg border border-teal-300 dark:border-teal-800 bg-white dark:bg-slate-950 px-3 py-1.5 text-sm font-bold tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-600/30"
+                      />
+                    </div>
                   )}
+
+                  {(() => {
+                    const actualVal =
+                      selectedZShift.status === 'open'
+                        ? zClosingCashInput.trim() !== ''
+                          ? parseFloat(zClosingCashInput) || 0
+                          : null
+                        : selectedZShift.closingCash;
+                    if (actualVal === null) return null;
+                    const v = actualVal - selectedZShift.expectedCash;
+                    return (
+                      <div className="space-y-1.5 pt-1">
+                        <div className="flex justify-between">
+                          <span className="text-slate-500">النقدية الفعلية بالدرج</span>
+                          <span className="tabular-nums font-bold">{formatMoney(actualVal)}</span>
+                        </div>
+                        <div
+                          className={`flex items-center justify-between px-3 py-1.5 rounded-lg font-extrabold ${
+                            Math.abs(v) < 0.001
+                              ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                              : v < 0
+                                ? 'bg-rose-50 text-rose-800 dark:bg-rose-950/40 dark:text-rose-300'
+                                : 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+                          }`}
+                        >
+                          <span>
+                            {Math.abs(v) < 0.001
+                              ? 'الحالة: متطابق'
+                              : v < 0
+                                ? 'الفارق: عجز في الدرج'
+                                : 'الفارق: زيادة في الدرج'}
+                          </span>
+                          <span className="tabular-nums">
+                            {v > 0 ? '+' : ''}
+                            {formatMoney(v)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
-              {/* Payment Methods Breakdown */}
+              {/* Sales Breakdown by Invoice Type (Multi-Invoice System + Installments + Online) */}
+              <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 font-bold flex flex-wrap items-center justify-between gap-2">
+                  <span>تفصيل المبيعات حسب نوع الفاتورة (نظام الفواتير المتعدد)</span>
+                  <span className="text-[11px] font-semibold text-slate-500">مفصولة دون دمج</span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-right">
+                    <thead className="text-slate-500 border-b border-slate-100 dark:border-slate-800">
+                      <tr>
+                        <th className="py-2 px-4">نوع الفاتورة</th>
+                        <th className="py-2 px-4 text-center">مبيعات / مرتجعات</th>
+                        <th className="py-2 px-4">الإجمالي</th>
+                        <th className="py-2 px-4">المرتجعات</th>
+                        <th className="py-2 px-4">الصافي</th>
+                        <th className="py-2 px-4">أثر الصندوق</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {zReportData.invoiceTypeBreakdown.map((row) => (
+                        <tr key={row.key}>
+                          <td className="py-2 px-4">
+                            <div className="font-bold text-slate-900 dark:text-slate-100">{row.label}</div>
+                            <div className="text-[10px] text-slate-500">{row.subtitle}</div>
+                          </td>
+                          <td className="py-2 px-4 text-center tabular-nums">
+                            {row.saleCount} / {row.returnCount}
+                          </td>
+                          <td className="py-2 px-4 tabular-nums">{formatMoney(row.salesTotal)}</td>
+                          <td className="py-2 px-4 tabular-nums text-rose-600">{formatMoney(row.returnsTotal)}</td>
+                          <td className="py-2 px-4 tabular-nums font-bold">{formatMoney(row.netTotal)}</td>
+                          <td className="py-2 px-4">
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                row.affectsDrawer === 'outside'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                  : 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
+                              }`}
+                            >
+                              {row.drawerLabel}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot className="bg-slate-50/80 dark:bg-slate-950/40 border-t border-slate-200 dark:border-slate-800 font-extrabold">
+                      <tr>
+                        <td className="py-2 px-4">الإجمالي الكلي المحقق</td>
+                        <td className="py-2 px-4 text-center tabular-nums">
+                          {zReportData.saleCount} / {zReportData.returnCount}
+                        </td>
+                        <td className="py-2 px-4 tabular-nums">{formatMoney(zReportData.netSales)}</td>
+                        <td className="py-2 px-4 tabular-nums text-rose-600">{formatMoney(zReportData.totalReturns)}</td>
+                        <td className="py-2 px-4 tabular-nums text-teal-700 dark:text-teal-400">
+                          {formatMoney(zReportData.netAfterReturns)}
+                        </td>
+                        <td className="py-2 px-4 text-[10px] text-slate-500 font-normal">مطابق لصافي الوردية</td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              </div>
+
+              {/* Payment Methods Breakdown (POS Sales by Method) */}
               <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
                 <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 font-bold">
-                  تفاصيل التحصيل حسب طريقة الدفع
+                  مبيعات شاشة البيع حسب طريقة الدفع
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-right">
                     <thead className="text-slate-500 border-b border-slate-100 dark:border-slate-800">
                       <tr>
                         <th className="py-2 px-4">طريقة الدفع</th>
+                        <th className="py-2 px-4">الموقع</th>
                         <th className="py-2 px-4">عدد العمليات</th>
                         <th className="py-2 px-4">المتحصلات</th>
                         <th className="py-2 px-4">المرتجعات</th>
@@ -1338,16 +1407,19 @@ export const InvoicesShiftsView: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {zReportData.paymentBreakdown.length === 0 ? (
+                      {zReportData.posPaymentBreakdown.length === 0 ? (
                         <tr>
-                          <td colSpan={5} className="py-6 text-center text-slate-400">
-                            لا توجد مدفوعات مسجلة في هذه الوردية بعد.
+                          <td colSpan={6} className="py-6 text-center text-slate-400">
+                            لا توجد مبيعات شاشة بيع مسجلة في هذه الوردية بعد.
                           </td>
                         </tr>
                       ) : (
-                        zReportData.paymentBreakdown.map((pm) => (
-                          <tr key={pm.name}>
+                        zReportData.posPaymentBreakdown.map((pm) => (
+                          <tr key={pm.paymentMethodId}>
                             <td className="py-2 px-4 font-semibold">{pm.name}</td>
+                            <td className="py-2 px-4">
+                              <span className="text-[10px] font-bold text-slate-500">{pm.drawerLabel}</span>
+                            </td>
                             <td className="py-2 px-4 tabular-nums">{pm.count}</td>
                             <td className="py-2 px-4 tabular-nums">{formatMoney(pm.sales)}</td>
                             <td className="py-2 px-4 tabular-nums text-rose-600">{formatMoney(pm.returns)}</td>
@@ -1477,13 +1549,35 @@ export const InvoicesShiftsView: React.FC = () => {
               {/* Close Open Shift Inline Form */}
               {selectedZShift.status === 'open' &&
                 can('shift.close') &&
-                (selectedZShift.userId === currentUser.id || isSuperAdmin || (isBranchManager && selectedZShift.branchId === currentBranch.id)) && (
+                (selectedZShift.userId === currentUser.id || isSuperAdmin || (isBranchManager && selectedZShift.branchId === currentBranch.id)) && (() => {
+                const closeBlockers = getShiftCloseBlockers(
+                  selectedZShift.branchId,
+                  selectedZShift.id,
+                  storeOrders,
+                  invoices,
+                  currentTenant.settings.decimals
+                );
+                return (
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
+                    if (!closeBlockers.canClose) return;
                     setZClosingBusy(true);
-                    await closeShift(selectedZShift.id, parseFloat(zClosingCashInput) || 0);
+                    const countedCash = parseFloat(zClosingCashInput) || 0;
+                    const closedOk = await closeShift(selectedZShift.id, countedCash);
                     setZClosingBusy(false);
+                    if (closedOk) {
+                      setZPrintPreview({
+                        shift: {
+                          ...selectedZShift,
+                          status: 'closed',
+                          closingCash: countedCash,
+                          closedAt: new Date().toISOString(),
+                        },
+                        mode: 'close',
+                        closingCash: countedCash,
+                      });
+                    }
                   }}
                   className="p-4 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 space-y-3 no-print"
                 >
@@ -1493,9 +1587,15 @@ export const InvoicesShiftsView: React.FC = () => {
                     </div>
                     {(() => {
                       const liveDiff = (parseFloat(zClosingCashInput) || 0) - selectedZShift.expectedCash;
+                      const label =
+                        Math.abs(liveDiff) < 0.001
+                          ? 'الحالة: متطابق'
+                          : liveDiff < 0
+                            ? 'عجز في الدرج:'
+                            : 'زيادة في الدرج:';
                       return (
                         <div className="text-xs font-bold tabular-nums">
-                          الفارق المتوقع:{' '}
+                          {label}{' '}
                           <span
                             className={
                               Math.abs(liveDiff) < 0.001
@@ -1512,6 +1612,45 @@ export const InvoicesShiftsView: React.FC = () => {
                       );
                     })()}
                   </div>
+
+                  {!closeBlockers.canClose && (
+                    <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 p-3 space-y-2 text-xs text-amber-900 dark:text-amber-200">
+                      <div className="font-extrabold">
+                        ⚠ لا يمكن إغلاق الوردية حالياً — توجد التزامات معلّقة يجب تسويتها أولاً:
+                      </div>
+                      {closeBlockers.unpaidOnlineOrders.length > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            • طلبات أونلاين غير مدفوعة: <strong>{closeBlockers.unpaidOnlineOrders.length}</strong> طلب بقيمة{' '}
+                            <strong className="tabular-nums">{formatMoney(closeBlockers.unpaidOnlineTotal)}</strong>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => navigateTo('store_admin', 'orders')}
+                            className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-bold"
+                          >
+                            معالجة الطلبات
+                          </button>
+                        </div>
+                      )}
+                      {closeBlockers.unsettledDriverOrders.length > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            • طلبات في ذمة السائقين: <strong>{closeBlockers.unsettledDriverOrders.length}</strong> طلب بقيمة{' '}
+                            <strong className="tabular-nums">{formatMoney(closeBlockers.unsettledDriverTotal)}</strong>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => navigateTo('drivers', 'settlement')}
+                            className="px-2.5 py-1 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-[11px] font-bold"
+                          >
+                            تسوية عهد السائقين
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-end gap-3">
                     <div className="flex-1 min-w-[160px] w-full sm:w-auto">
                       <label className="block mb-1 font-semibold text-slate-700 dark:text-slate-300">
@@ -1529,7 +1668,7 @@ export const InvoicesShiftsView: React.FC = () => {
                     </div>
                     <button
                       type="submit"
-                      disabled={zClosingBusy}
+                      disabled={zClosingBusy || !closeBlockers.canClose}
                       className="px-5 py-2.5 rounded-lg bg-rose-600 text-white font-bold hover:bg-rose-700 flex items-center gap-1.5 disabled:opacity-50"
                     >
                       <Lock className="w-4 h-4" />
@@ -1537,7 +1676,8 @@ export const InvoicesShiftsView: React.FC = () => {
                     </button>
                   </div>
                 </form>
-              )}
+                );
+              })()}
             </div>
           )}
         </div>
@@ -1590,24 +1730,39 @@ export const InvoicesShiftsView: React.FC = () => {
               </button>
             </div>
             <div className="p-4 sm:p-5 bg-slate-100 dark:bg-slate-950 overflow-y-auto print-scroll-area print:bg-white print:p-0">
-              <InvoicePrintDocument
-                invoice={previewInvoice}
-                tenant={currentTenant}
-                branch={branches.find((b) => b.id === previewInvoice.branchId)}
-                customers={customers}
-                salesReps={salesReps}
-                overrideFormat={previewPrintFormat}
-              />
+              <div ref={invoicePrintRef}>
+                <InvoicePrintDocument
+                  invoice={previewInvoice}
+                  tenant={currentTenant}
+                  branch={branches.find((b) => b.id === previewInvoice.branchId)}
+                  customers={customers}
+                  salesReps={salesReps}
+                  overrideFormat={previewPrintFormat}
+                />
+              </div>
             </div>
-            <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 no-print">
+            <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 no-print">
               <button
                 type="button"
                 onClick={() => printDocument()}
-                className="flex-1 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-teal-800"
+                className="flex-1 min-w-[140px] py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-teal-800"
               >
                 <Printer className="w-3.5 h-3.5" />
                 <span>{previewPrintFormat === 'a4' ? 'طباعة الفاتورة (A4)' : 'إعادة طباعة الإيصال'}</span>
               </button>
+              <PdfShareMenu
+                targetRef={invoicePrintRef}
+                filename={`invoice-${previewInvoice.invoiceNumber}`}
+                title={`${previewInvoice.type === 'return' ? 'مرتجع مبيعات' : 'فاتورة مبيعات'} ${previewInvoice.invoiceNumber}`}
+                shareText={buildInvoiceShareText({
+                  companyName: currentTenant.name,
+                  invoice: previewInvoice,
+                  formatMoney,
+                })}
+                phone={customers.find((c) => c.id === previewInvoice.customerId)?.phone}
+                format={previewPrintFormat === 'thermal' ? 'thermal' : 'a4'}
+                notify={notifyToast}
+              />
               <button
                 type="button"
                 onClick={() => setPreviewInvoice(null)}
@@ -1618,6 +1773,18 @@ export const InvoicesShiftsView: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {editingInvoice && (
+        <EditOpenShiftInvoiceModal
+          invoice={editingInvoice}
+          onClose={() => setEditingInvoice(null)}
+          onSaved={() => {
+            if (previewInvoice?.id === editingInvoice.id) {
+              setPreviewInvoice(null);
+            }
+          }}
+        />
       )}
 
       {/* Collect Credit / Under-Collection Invoice Modal (Receipt Voucher) */}
@@ -1748,6 +1915,15 @@ export const InvoicesShiftsView: React.FC = () => {
           shift={inspectShift.shift}
           mode={inspectShift.mode}
           onClose={() => setInspectShift(null)}
+        />
+      )}
+
+      {zPrintPreview && (
+        <ZReportPrintPreviewModal
+          shift={zPrintPreview.shift}
+          mode={zPrintPreview.mode}
+          closingCashOverride={zPrintPreview.closingCash}
+          onClose={() => setZPrintPreview(null)}
         />
       )}
     </div>

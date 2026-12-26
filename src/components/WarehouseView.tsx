@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ArrowDownUp,
   ArrowLeftRight,
-  Barcode,
   Boxes,
   Calendar,
   Check,
@@ -26,12 +25,16 @@ import {
 } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
 import { Product, ProductVariant, WarehouseInvoice, WarehouseInvoiceType } from '../types/pos';
+import { isDateInLockedPeriod } from '../utils/accountingCore';
 import { formatDateEn, formatDateTimeEn, formatTimeEn } from '../utils/formatters';
 import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
 import { BarcodeSvg } from './BarcodeSvg';
+import { CameraBarcodeModal } from './CameraBarcodeModal';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { WarehouseManagementPanel } from './WarehouseManagementPanel';
 import { InventoryProPanel } from './warehouse/InventoryProPanel';
+import { ProductScanInput, ProductScanOption } from './ui/ProductScanInput';
+import { PdfShareMenu } from './ui/PdfShareMenu';
 import { printDocument } from '../utils/print';
 
 type WarehouseSubTab =
@@ -62,6 +65,8 @@ interface DraftWarehouseItem {
   unitCost: number;
   lineTotal: number;
 }
+
+const getTodayIso = () => new Date().toISOString().slice(0, 10);
 
 const generateWhRef = (type: WarehouseInvoiceType) => {
   const prefix =
@@ -257,10 +262,15 @@ export const WarehouseView: React.FC = () => {
       ? 'transfer'
       : 'waste';
   const [refNo, setRefNo] = useState(() => generateWhRef('opening_balance'));
+  const [voucherDate, setVoucherDate] = useState(getTodayIso);
   const [notes, setNotes] = useState('');
   const [draftItems, setDraftItems] = useState<DraftWarehouseItem[]>([]);
-  const [itemQuery, setItemQuery] = useState('');
-  const searchRef = useRef<HTMLInputElement | null>(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
+
+  const isDateLocked = useMemo(
+    () => isDateInLockedPeriod(voucherDate, currentTenant.settings.accountingPeriodLockDate),
+    [currentTenant.settings.accountingPeriodLockDate, voucherDate]
+  );
 
   // Reset form when switching between voucher forms or changing source branch/warehouse
   useEffect(() => {
@@ -279,9 +289,9 @@ export const WarehouseView: React.FC = () => {
           ? 'transfer'
           : 'waste';
       setRefNo(generateWhRef(nextType));
+      setVoucherDate(getTodayIso());
       setNotes('');
       setDraftItems([]);
-      setItemQuery('');
     }
   }, [viewTab, activeBranchId, activeWarehouse?.id]);
 
@@ -291,6 +301,7 @@ export const WarehouseView: React.FC = () => {
   const [historyDateFrom, setHistoryDateFrom] = useState('');
   const [historyDateTo, setHistoryDateTo] = useState('');
   const [previewWh, setPreviewWh] = useState<WarehouseInvoice | null>(null);
+  const whPrintRef = useRef<HTMLDivElement>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Movements Ledger State
@@ -378,20 +389,21 @@ export const WarehouseView: React.FC = () => {
     return { items: filteredStockRows.length, totalQty, totalCost, totalRetail, lowCount };
   }, [filteredStockRows]);
 
-  const matchingVariantOptions = useMemo(() => {
-    const q = itemQuery.trim().toLowerCase();
-    if (!q) return branchVariantOptions.slice(0, 14);
-    return branchVariantOptions
-      .filter(
-        ({ product, variant }) =>
-          product.name.toLowerCase().includes(q) ||
-          variant.name.toLowerCase().includes(q) ||
-          variant.barcode.toLowerCase().includes(q) ||
-          variant.sku.toLowerCase().includes(q) ||
-          (variant.pluCode || '').includes(q)
-      )
-      .slice(0, 18);
-  }, [branchVariantOptions, itemQuery]);
+  const scanOptions: ProductScanOption[] = useMemo(
+    () =>
+      branchVariantOptions.map((opt) => ({
+        productId: opt.product.id,
+        variantId: opt.variant.id,
+        productName: opt.product.name,
+        variantName: opt.variant.name,
+        barcode: opt.variant.barcode,
+        sku: opt.variant.sku,
+        pluCode: opt.variant.pluCode,
+        priceLabel: formatMoney(opt.variant.cost),
+        stockLabel: `رصيد: ${opt.currentStock}`,
+      })),
+    [branchVariantOptions, formatMoney]
+  );
 
   const addDraftVariant = (opt: (typeof branchVariantOptions)[number]) => {
     const { product, variant, currentStock } = opt;
@@ -486,29 +498,29 @@ export const WarehouseView: React.FC = () => {
         ]);
       }
     }
-    setItemQuery('');
-    searchRef.current?.focus();
   };
 
-  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    const q = itemQuery.trim().toLowerCase();
-    if (!q) return;
+  const handleSelectScanOption = (scanOpt: ProductScanOption) => {
+    const match = branchVariantOptions.find((o) => o.variant.id === scanOpt.variantId);
+    if (match) addDraftVariant(match);
+  };
+
+  const handleCameraScan = (code: string): boolean => {
+    const q = code.trim().toLowerCase();
+    if (!q) return false;
     const exact = branchVariantOptions.find(
-      ({ variant }) => variant.barcode.toLowerCase() === q || variant.sku.toLowerCase() === q
+      ({ variant }) =>
+        variant.barcode.toLowerCase() === q ||
+        variant.sku.toLowerCase() === q ||
+        (variant.pluCode || '').toLowerCase() === q
     );
-    if (exact) {
-      addDraftVariant(exact);
-      return;
+    if (!exact) {
+      notifyToast('warning', `لم يتم العثور على صنف مطابق للباركود "${code}" في مخزن هذا الفرع.`);
+      return false;
     }
-    if (matchingVariantOptions.length === 1) {
-      addDraftVariant(matchingVariantOptions[0]);
-      return;
-    }
-    if (matchingVariantOptions.length === 0) {
-      notifyToast('warning', 'لم يتم العثور على صنف مطابق في مخزن هذا الفرع.');
-    }
+    addDraftVariant(exact);
+    setCameraOpen(false);
+    return true;
   };
 
   const handleLoadAllForAdjustment = () => {
@@ -645,6 +657,14 @@ export const WarehouseView: React.FC = () => {
       return;
     }
 
+    if (isDateLocked) {
+      notifyToast(
+        'error',
+        `تاريخ السند (${voucherDate}) يقع ضمن فترة محاسبية مغلقة حتى ${currentTenant.settings.accountingPeriodLockDate}.`
+      );
+      return;
+    }
+
     const totalCostImpact = Number(validItems.reduce((s, it) => s + it.lineTotal, 0).toFixed(decimals));
 
     const created = addWarehouseInvoice({
@@ -655,6 +675,7 @@ export const WarehouseView: React.FC = () => {
       targetWarehouseId: targetWh?.id,
       targetWarehouseName: targetWh?.name,
       referenceNo: refNo.trim() || generateWhRef(voucherType),
+      voucherDate,
       type: voucherType,
       notes: notes.trim() || TYPE_META[voucherType].label,
       totalCostImpact,
@@ -673,6 +694,7 @@ export const WarehouseView: React.FC = () => {
 
     if (created) {
       setRefNo(generateWhRef(voucherType));
+      setVoucherDate(getTodayIso());
       setNotes('');
       setDraftItems([]);
     }
@@ -1728,7 +1750,9 @@ export const WarehouseView: React.FC = () => {
         <form onSubmit={handleSubmitVoucher} className="space-y-4 no-print">
           <div className={`rounded-xl border px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2 ${TYPE_META[voucherType].badgeClass}`}>
             <div>
-              <div className="font-bold text-sm">{TYPE_META[voucherType].label} — مخزن {activeBranch.name}</div>
+              <div className="font-bold text-sm">
+                {TYPE_META[voucherType].label} — {activeBranch.name} / {activeWarehouse?.name || defaultBranchWh?.name || '—'}
+              </div>
               <div className="mt-0.5 opacity-90">{TYPE_META[voucherType].desc}</div>
             </div>
             {voucherType === 'stock_adjustment' && (
@@ -1743,7 +1767,16 @@ export const WarehouseView: React.FC = () => {
             )}
           </div>
 
-          {/* Voucher Metadata */}
+          {isDateLocked && (
+            <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2 font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700 dark:text-amber-400" />
+              <span>
+                التاريخ المحدد ({voucherDate}) يقع ضمن الفترة المحاسبية المغلقة حتى {currentTenant.settings.accountingPeriodLockDate}. يرجى اختيار تاريخ لاحق للاعتماد.
+              </span>
+            </div>
+          )}
+
+          {/* Voucher Header Metadata */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
             <div>
               <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">رقم السند / المرجع</label>
@@ -1755,17 +1788,62 @@ export const WarehouseView: React.FC = () => {
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
               />
             </div>
+
             <div>
-              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
-                {voucherType === 'transfer' ? 'الفرع والمخزن المصدر' : 'الفرع والمخزن المستهدف'}
-              </label>
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">تاريخ السند *</label>
               <input
-                type="text"
-                readOnly
-                value={`${activeBranch.name} — ${activeWarehouse?.name || defaultBranchWh?.name || '—'}`}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-semibold"
+                type="date"
+                value={voucherDate}
+                onChange={(e) => setVoucherDate(e.target.value)}
+                required
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
               />
             </div>
+
+            <div>
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
+                {voucherType === 'transfer' ? 'الفرع المصدر' : 'الفرع'}
+              </label>
+              {isSuperAdmin ? (
+                <select
+                  value={activeBranchId}
+                  onChange={(e) => setSelectedBranchId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
+                >
+                  {branches.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} ({b.code})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  readOnly
+                  value={`${activeBranch.name} (${activeBranch.code})`}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-semibold"
+                />
+              )}
+            </div>
+
+            <div>
+              <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
+                {voucherType === 'transfer' ? 'المخزن المصدر *' : 'المخزن *'}
+              </label>
+              <select
+                value={activeWarehouse?.id || ''}
+                onChange={(e) => setSelectedWarehouseId(e.target.value)}
+                required
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
+              >
+                {branchWarehouses.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name} ({w.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+
             {voucherType === 'transfer' && (
               <>
                 <div>
@@ -1810,7 +1888,8 @@ export const WarehouseView: React.FC = () => {
                 </div>
               </>
             )}
-            <div className={voucherType === 'transfer' ? 'sm:col-span-2 lg:col-span-4' : 'sm:col-span-2'}>
+
+            <div className={voucherType === 'transfer' ? 'sm:col-span-2' : 'sm:col-span-2 lg:col-span-4'}>
               <label className="block mb-1 font-semibold text-slate-600 dark:text-slate-400">
                 {voucherType === 'waste' ? 'سبب التلف / الملاحظات *' : 'ملاحظات السند'}
               </label>
@@ -1833,57 +1912,10 @@ export const WarehouseView: React.FC = () => {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            {/* Barcode / Item Picker */}
-            <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="font-bold text-sm flex items-center gap-2">
-                  <Barcode className="w-4 h-4 text-teal-700 dark:text-teal-400" />
-                  <span>إضافة أصناف بالباركود أو الاسم</span>
-                </h3>
-                <span className="text-[11px] text-slate-400">Enter للإضافة</span>
-              </div>
-
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-                <input
-                  ref={searchRef}
-                  type="text"
-                  value={itemQuery}
-                  onChange={(e) => setItemQuery(e.target.value)}
-                  onKeyDown={handleSearchKeyDown}
-                  placeholder="امسح الباركود أو اكتب اسم الصنف / PLU..."
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-9 pl-3 py-2 text-xs"
-                />
-              </div>
-
-              <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
-                {matchingVariantOptions.map((opt) => (
-                  <button
-                    key={opt.variant.id}
-                    type="button"
-                    onClick={() => addDraftVariant(opt)}
-                    className="w-full px-3 py-2 text-right hover:bg-teal-50/70 dark:hover:bg-teal-950/30 flex items-center justify-between gap-2 text-xs transition-colors"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
-                        {opt.product.name} — {opt.variant.name}
-                      </div>
-                      <div className="text-[11px] text-slate-500 font-mono-tabular">
-                        {opt.variant.barcode} · تكلفة: {formatMoney(opt.variant.cost)}
-                      </div>
-                    </div>
-                    <span className="shrink-0 text-[11px] font-bold tabular-nums text-teal-700 dark:text-teal-400">
-                      رصيد: {opt.currentStock}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Draft Voucher Table */}
-            <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-              <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          {/* Full-Width Draft Voucher Items Table with Unified Single-Field Product Input */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex items-center justify-between gap-3 shrink-0">
                 <span className="font-bold text-sm">بنود السند ({draftItems.length})</span>
                 {draftItems.length > 0 && (
                   <button
@@ -1896,141 +1928,155 @@ export const WarehouseView: React.FC = () => {
                 )}
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-right">
-                  <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex-1 max-w-2xl">
+                <ProductScanInput
+                  options={scanOptions}
+                  onSelect={handleSelectScanOption}
+                  onNotFound={(q) => notifyToast('warning', `لم يتم العثور على صنف مطابق لـ "${q}" في هذا المخزن.`)}
+                  onOpenCamera={() => setCameraOpen(true)}
+                  placeholder="امسح الباركود أو ابحث بالاسم / SKU / PLU للإضافة مباشرة..."
+                />
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-2.5 px-3">الصنف</th>
+                    <th className="py-2.5 px-3">الرصيد الحالي</th>
+                    <th className="py-2.5 px-3">
+                      {voucherType === 'opening_balance'
+                        ? 'كمية أول المدة (+)'
+                        : voucherType === 'stock_adjustment'
+                        ? 'الرصيد الفعلي (الجرد)'
+                        : voucherType === 'transfer'
+                        ? 'الكمية المحوّلة'
+                        : 'كمية التالف (-)'}
+                    </th>
+                    <th className="py-2.5 px-3">
+                      {voucherType === 'stock_adjustment' ? 'الفرق (+/-)' : 'الرصيد بعد السند'}
+                    </th>
+                    <th className="py-2.5 px-3">التكلفة</th>
+                    <th className="py-2.5 px-3">الأثر المالي</th>
+                    <th className="py-2.5 px-3 text-left">حذف</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {draftItems.length === 0 ? (
                     <tr>
-                      <th className="py-2.5 px-3">الصنف</th>
-                      <th className="py-2.5 px-3">الرصيد الحالي</th>
-                      <th className="py-2.5 px-3">
-                        {voucherType === 'opening_balance'
-                          ? 'كمية أول المدة (+)'
-                          : voucherType === 'stock_adjustment'
-                          ? 'الرصيد الفعلي (الجرد)'
-                          : voucherType === 'transfer'
-                          ? 'الكمية المحوّلة'
-                          : 'كمية التالف (-)'}
-                      </th>
-                      <th className="py-2.5 px-3">
-                        {voucherType === 'stock_adjustment' ? 'الفرق (+/-)' : 'الرصيد بعد السند'}
-                      </th>
-                      <th className="py-2.5 px-3">التكلفة</th>
-                      <th className="py-2.5 px-3">الأثر المالي</th>
-                      <th className="py-2.5 px-3 text-left">حذف</th>
+                      <td colSpan={7} className="py-10 text-center text-slate-400">
+                        استخدم حقل البحث أو مسح الباركود أعلاه لإضافة الأصناف إلى {TYPE_META[voucherType].label}.
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {draftItems.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="py-10 text-center text-slate-400">
-                          أضف الأصناف من القائمة الجانبية لإعداد {TYPE_META[voucherType].label}.
+                  ) : (
+                    draftItems.map((it, idx) => (
+                      <tr key={it.variantId}>
+                        <td className="py-2 px-3">
+                          <div className="font-bold">{it.productName}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {it.variantName}
+                            {it.barcode ? ` · ${it.barcode}` : ''}
+                          </div>
+                        </td>
+                        <td className="py-2 px-3 tabular-nums font-semibold">
+                          <span className={it.previousQty < 0 ? 'text-rose-600 font-bold' : ''}>{it.previousQty}</span>
+                          {it.previousQty < 0 && voucherType !== 'waste' && (
+                            <div className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold">
+                              عجز سالب — يُسوّى تلقائياً
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-3">
+                          <input
+                            type="number"
+                            step="any"
+                            min="0"
+                            value={voucherType === 'stock_adjustment' ? it.newQty : it.qty}
+                            onChange={(e) => updateDraftQty(idx, e.target.value)}
+                            className="w-24 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums font-bold"
+                          />
+                        </td>
+                        <td className="py-2 px-3 tabular-nums font-bold">
+                          {voucherType === 'stock_adjustment' ? (
+                            <span
+                              className={
+                                it.qty > 0
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : it.qty < 0
+                                  ? 'text-rose-600'
+                                  : 'text-slate-400'
+                              }
+                            >
+                              {it.qty > 0 ? `+${it.qty}` : it.qty}
+                            </span>
+                          ) : (
+                            <span className="text-teal-700 dark:text-teal-400">{it.newQty}</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3">
+                          <input
+                            type="number"
+                            step="any"
+                            min="0"
+                            value={it.unitCost}
+                            onChange={(e) => updateDraftCost(idx, e.target.value)}
+                            className="w-20 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
+                          />
+                        </td>
+                        <td
+                          className={`py-2 px-3 tabular-nums font-bold ${
+                            it.lineTotal < 0
+                              ? 'text-rose-600'
+                              : it.lineTotal > 0
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {formatMoney(it.lineTotal)}
+                        </td>
+                        <td className="py-2 px-3 text-left">
+                          <button
+                            type="button"
+                            onClick={() => setDraftItems((prev) => prev.filter((_, i) => i !== idx))}
+                            className="text-rose-600 hover:underline"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </td>
                       </tr>
-                    ) : (
-                      draftItems.map((it, idx) => (
-                        <tr key={it.variantId}>
-                          <td className="py-2 px-3">
-                            <div className="font-bold">{it.productName}</div>
-                            <div className="text-[11px] text-slate-500">{it.variantName}</div>
-                          </td>
-                          <td className="py-2 px-3 tabular-nums font-semibold">
-                            <span className={it.previousQty < 0 ? 'text-rose-600 font-bold' : ''}>{it.previousQty}</span>
-                            {it.previousQty < 0 && voucherType !== 'waste' && (
-                              <div className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold">
-                                عجز سالب — يُسوّى تلقائياً
-                              </div>
-                            )}
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="number"
-                              step="any"
-                              min="0"
-                              value={voucherType === 'stock_adjustment' ? it.newQty : it.qty}
-                              onChange={(e) => updateDraftQty(idx, e.target.value)}
-                              className="w-24 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums font-bold"
-                            />
-                          </td>
-                          <td className="py-2 px-3 tabular-nums font-bold">
-                            {voucherType === 'stock_adjustment' ? (
-                              <span
-                                className={
-                                  it.qty > 0
-                                    ? 'text-emerald-700 dark:text-emerald-400'
-                                    : it.qty < 0
-                                    ? 'text-rose-600'
-                                    : 'text-slate-400'
-                                }
-                              >
-                                {it.qty > 0 ? `+${it.qty}` : it.qty}
-                              </span>
-                            ) : (
-                              <span className="text-teal-700 dark:text-teal-400">{it.newQty}</span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="number"
-                              step="any"
-                              min="0"
-                              value={it.unitCost}
-                              onChange={(e) => updateDraftCost(idx, e.target.value)}
-                              className="w-20 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
-                            />
-                          </td>
-                          <td
-                            className={`py-2 px-3 tabular-nums font-bold ${
-                              it.lineTotal < 0
-                                ? 'text-rose-600'
-                                : it.lineTotal > 0
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-slate-400'
-                            }`}
-                          >
-                            {formatMoney(it.lineTotal)}
-                          </td>
-                          <td className="py-2 px-3 text-left">
-                            <button
-                              type="button"
-                              onClick={() => setDraftItems((prev) => prev.filter((_, i) => i !== idx))}
-                              className="text-rose-600 hover:underline"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
 
-              <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="space-y-0.5">
-                  <div className="text-slate-500">
-                    صافي الأثر المخزني المالي:{' '}
-                    <strong
-                      className={`text-sm tabular-nums ${
-                        draftSummary.totalValue < 0 ? 'text-rose-600' : 'text-teal-700 dark:text-teal-400'
-                      }`}
-                    >
-                      {formatMoney(draftSummary.totalValue)}
-                    </strong>
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    {voucherType === 'transfer'
-                      ? `سيتم الخصم من (${activeWarehouse?.name || defaultBranchWh?.name || '—'}) والإضافة فوراً إلى (${warehouses.find((w) => w.id === targetWarehouseId)?.name || '—'}).`
-                      : `سيتم تحديث أرصدة مخزن (${activeWarehouse?.name || defaultBranchWh?.name || activeBranch.name}) وربط الحركة مالياً فور الاعتماد.`}
-                  </div>
+            <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5">
+                <div className="text-slate-500">
+                  صافي الأثر المخزني المالي:{' '}
+                  <strong
+                    className={`text-sm tabular-nums ${
+                      draftSummary.totalValue < 0 ? 'text-rose-600' : 'text-teal-700 dark:text-teal-400'
+                    }`}
+                  >
+                    {formatMoney(draftSummary.totalValue)}
+                  </strong>
                 </div>
-                <button
-                  type="submit"
-                  className="px-5 py-2.5 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 inline-flex items-center gap-1.5"
-                >
-                  <Check className="w-4 h-4" />
-                  <span>اعتماد وحفظ {TYPE_META[voucherType].shortLabel}</span>
-                </button>
+                <div className="text-[11px] text-slate-400">
+                  {voucherType === 'transfer'
+                    ? `سيتم الخصم من (${activeWarehouse?.name || defaultBranchWh?.name || '—'}) والإضافة فوراً إلى (${warehouses.find((w) => w.id === targetWarehouseId)?.name || '—'}).`
+                    : `سيتم تحديث أرصدة مخزن (${activeWarehouse?.name || defaultBranchWh?.name || activeBranch.name}) وربط الحركة مالياً فور الاعتماد.`}
+                </div>
               </div>
+              <button
+                type="submit"
+                disabled={isDateLocked}
+                className="px-5 py-2.5 rounded-lg bg-teal-700 text-white font-semibold hover:bg-teal-800 disabled:opacity-45 inline-flex items-center gap-1.5"
+              >
+                <Check className="w-4 h-4" />
+                <span>اعتماد وحفظ {TYPE_META[voucherType].shortLabel}</span>
+              </button>
             </div>
           </div>
         </form>
@@ -2201,7 +2247,7 @@ export const WarehouseView: React.FC = () => {
                           </div>
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap tabular-nums">
-                          <div>{formatDateEn(w.createdAt)}</div>
+                          <div>{w.voucherDate || formatDateEn(w.createdAt)}</div>
                           <div className="text-[11px] text-slate-400">{formatTimeEn(w.createdAt)}</div>
                         </td>
                         <td className="py-2.5 px-3 font-semibold">{w.userName}</td>
@@ -2399,7 +2445,7 @@ export const WarehouseView: React.FC = () => {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 bg-white text-slate-900 text-xs space-y-4 overflow-y-auto">
+            <div ref={whPrintRef} className="p-5 bg-white text-slate-900 text-xs space-y-4 overflow-y-auto">
               <CompanyDocumentHeader
                 tenant={currentTenant}
                 subtitle={TYPE_META[previewWh.type].label}
@@ -2408,7 +2454,11 @@ export const WarehouseView: React.FC = () => {
                 <div>
                   المرجع: <strong className="font-mono-tabular">{previewWh.referenceNo}</strong>
                 </div>
-                <div className="text-left tabular-nums">{formatDateTimeEn(previewWh.createdAt)}</div>
+                <div className="text-left tabular-nums">
+                  {previewWh.voucherDate
+                    ? `${previewWh.voucherDate} · ${formatTimeEn(previewWh.createdAt)}`
+                    : formatDateTimeEn(previewWh.createdAt)}
+                </div>
                 <div>
                   الفرع: <strong>{branches.find((b) => b.id === previewWh.branchId)?.name}</strong>
                 </div>
@@ -2466,15 +2516,29 @@ export const WarehouseView: React.FC = () => {
                 <BarcodeSvg value={previewWh.referenceNo} height={32} width={1.4} fontSize={10} />
               </div>
             </div>
-            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 no-print">
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 no-print">
               <button
                 type="button"
                 onClick={() => printDocument()}
-                className="flex-1 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                className="flex-1 min-w-[120px] py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
               >
                 <Printer className="w-3.5 h-3.5" />
                 <span>طباعة السند</span>
               </button>
+              <PdfShareMenu
+                targetRef={whPrintRef}
+                filename={`warehouse-${previewWh.referenceNo}`}
+                title={`${TYPE_META[previewWh.type].label} — ${previewWh.referenceNo}`}
+                shareText={[
+                  `${currentTenant.name} — ${TYPE_META[previewWh.type].label}`,
+                  `المرجع: ${previewWh.referenceNo}`,
+                  `الفرع: ${branches.find((b) => b.id === previewWh.branchId)?.name || ''}`,
+                  `المخزن: ${previewWh.warehouseName || '—'}`,
+                  `صافي الأثر المالي: ${formatMoney(previewWh.totalCostImpact)}`,
+                ].join('\n')}
+                format="a4"
+                notify={notifyToast}
+              />
               <button
                 type="button"
                 onClick={() => setPreviewWh(null)}
@@ -2485,6 +2549,13 @@ export const WarehouseView: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {cameraOpen && (
+        <CameraBarcodeModal
+          onClose={() => setCameraOpen(false)}
+          onScan={handleCameraScan}
+        />
       )}
     </div>
   );

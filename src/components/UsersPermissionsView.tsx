@@ -14,10 +14,14 @@ import {
   Shield,
   Users as UsersIcon,
   Sparkles,
+  Eye,
+  EyeOff,
+  KeyRound,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { resolveEffectiveUserAuthMode } from '../services/offlineAuth';
 import { ALL_PERMISSIONS, ROLE_LABELS, ROLE_PERMISSIONS } from '../services/permissions';
-import { PermissionKey, RoleKey, RoleTemplate, User } from '../types/pos';
+import { PermissionKey, RoleKey, RoleTemplate, User, UserAuthMode } from '../types/pos';
 
 export const UsersPermissionsView: React.FC = () => {
   const {
@@ -40,6 +44,8 @@ export const UsersPermissionsView: React.FC = () => {
     notifyToast,
     activeSubTab,
     salesReps,
+    storeDrivers,
+    upsertStoreDriver,
   } = usePos();
 
   const canManageUsers = isSuperAdmin || can('users.manage');
@@ -60,7 +66,11 @@ export const UsersPermissionsView: React.FC = () => {
   }, [activeSubTab, isSuperAdmin]);
   const [showModal, setShowModal] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
+  const [showEditPassword, setShowEditPassword] = useState(false);
+  const [selectedDriverId, setSelectedDriverId] = useState<string>('');
   const [permSearch, setPermSearch] = useState('');
+  const [permGroupFilter, setPermGroupFilter] = useState<string>('all');
+  const [roleFilter, setRoleFilter] = useState<string>('all');
 
   // Template Modal State
   const [showTemplateModal, setShowTemplateModal] = useState(false);
@@ -146,9 +156,17 @@ export const UsersPermissionsView: React.FC = () => {
       email: '',
       role: 'cashier',
       customPermissions: [...ROLE_PERMISSIONS.cashier],
+      authMode: 'pin',
       pinCode: String(Math.floor(1000 + Math.random() * 9000)),
+      password: '',
+      hasPin: false,
+      hasPassword: false,
       active: true,
     });
+    setShowEditPassword(false);
+    setSelectedDriverId('');
+    setPermGroupFilter('all');
+    setPermSearch('');
     setShowModal(true);
   };
 
@@ -163,8 +181,16 @@ export const UsersPermissionsView: React.FC = () => {
     }
     setEditingUser({
       ...structuredClone(u),
+      authMode: resolveEffectiveUserAuthMode(u),
+      pinCode: '',
+      password: '',
       customPermissions: Array.isArray(u.customPermissions) ? [...u.customPermissions] : [...ROLE_PERMISSIONS[u.role]],
     });
+    setShowEditPassword(false);
+    const linkedDriver = storeDrivers.find((d) => d.tenantId === currentTenant.id && d.userId === u.id);
+    setSelectedDriverId(linkedDriver?.id || '');
+    setPermGroupFilter('all');
+    setPermSearch('');
     setShowModal(true);
   };
 
@@ -258,8 +284,36 @@ export const UsersPermissionsView: React.FC = () => {
       {/* TAB 1: USERS LIST */}
       {activeTab === 'users' && (
         <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-bold text-slate-600 dark:text-slate-300">تصفية حسب الدور:</span>
+              <select
+                aria-label="تصفية المستخدمين حسب الدور"
+                value={roleFilter}
+                onChange={(e) => setRoleFilter(e.target.value)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 font-semibold"
+              >
+                <option value="all">جميع الأدوار ({visibleUsers.length})</option>
+                {(Object.keys(ROLE_LABELS) as RoleKey[]).map((rk) => {
+                  const count = visibleUsers.filter((u) => u.role === rk).length;
+                  if (count === 0) return null;
+                  return (
+                    <option key={rk} value={rk}>
+                      {ROLE_LABELS[rk]} ({count})
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              إجمالي الصلاحيات المتاحة بالنظام: <strong className="text-teal-700 dark:text-teal-400 tabular-nums">{ALL_PERMISSIONS.length}</strong> صلاحية
+            </span>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {visibleUsers.map((u) => {
+            {visibleUsers
+              .filter((u) => roleFilter === 'all' || u.role === roleFilter)
+              .map((u) => {
               const branch = u.branchId === 'all' ? null : branches.find((b) => b.id === u.branchId);
               const permCount = Array.isArray(u.customPermissions)
                 ? u.customPermissions.length
@@ -311,6 +365,21 @@ export const UsersPermissionsView: React.FC = () => {
                           })()}
                         </div>
                       )}
+                      {(u.role === 'driver' || storeDrivers.some((d) => d.userId === u.id)) && (
+                        <div className="flex items-center justify-between">
+                          <span>بطاقة السائق المرتبطة:</span>
+                          {(() => {
+                            const linkedDrv = storeDrivers.find((d) => d.tenantId === currentTenant.id && d.userId === u.id);
+                            return linkedDrv ? (
+                              <strong className="text-sky-700 dark:text-sky-400">
+                                {linkedDrv.name} ({linkedDrv.phone})
+                              </strong>
+                            ) : (
+                              <strong className="text-amber-600 dark:text-amber-400">غير مرتبط ببطاقة سائق</strong>
+                            );
+                          })()}
+                        </div>
+                      )}
                       <div className="flex items-center justify-between">
                         <span>نطاق الفرع:</span>
                         <strong className="flex items-center gap-1 text-slate-900 dark:text-slate-100">
@@ -324,11 +393,39 @@ export const UsersPermissionsView: React.FC = () => {
                           {permCount} من {ALL_PERMISSIONS.length}
                         </span>
                       </div>
-                      <div className="flex items-center justify-between">
-                        <span>رمز الدخول السريع:</span>
-                        <strong className="font-mono-tabular bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded tracking-widest text-slate-500">
-                          {u.pinCode ? '••••' : 'غير محدد'}
-                        </strong>
+                      <div className="flex items-center justify-between gap-2">
+                        <span>طريقة الدخول:</span>
+                        {(() => {
+                          const mode = resolveEffectiveUserAuthMode(u);
+                          const hasPinReady = Boolean(u.hasPin || (u.pinCode && u.pinCode.trim()));
+                          const hasPwdReady = Boolean(u.hasPassword || (typeof u.password === 'string' && u.password.length > 0));
+                          const label =
+                            mode === 'both'
+                              ? 'PIN + كلمة مرور'
+                              : mode === 'password'
+                              ? 'كلمة مرور فقط'
+                              : 'رمز PIN فقط';
+                          const ready =
+                            mode === 'both'
+                              ? hasPinReady && hasPwdReady
+                              : mode === 'password'
+                              ? hasPwdReady
+                              : hasPinReady;
+                          return (
+                            <span className="inline-flex items-center gap-1.5">
+                              <strong className="bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded text-slate-700 dark:text-slate-200">
+                                {label}
+                              </strong>
+                              <span
+                                className={`text-[10px] font-bold ${
+                                  ready ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+                                }`}
+                              >
+                                {ready ? 'مفعّل' : 'غير مكتمل'}
+                              </span>
+                            </span>
+                          );
+                        })()}
                       </div>
                     </div>
                   </div>
@@ -739,41 +836,175 @@ export const UsersPermissionsView: React.FC = () => {
                     )}
                   </div>
                 )}
-                <div>
-                  <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
-                    رمز الدخول السريع (PIN — 4 إلى 8 أرقام)
-                  </label>
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={8}
-                    value={editingUser.pinCode}
-                    onChange={(e) => setEditingUser({ ...editingUser, pinCode: e.target.value.replace(/\D/g, '') })}
-                    placeholder={editingUser.hasPin ? 'اتركه فارغاً للإبقاء على الرمز الحالي' : 'أدخل رمزاً فريداً'}
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular tracking-widest"
-                  />
-                  {editingUser.hasPin && !editingUser.pinCode && (
-                    <p className="text-[11px] text-teal-700 dark:text-teal-400 mt-1 font-semibold">
-                      الرمز الحالي محفوظ ومشفّر على الخادم — أدخل رمزاً جديداً فقط إذا أردت تغييره.
-                    </p>
-                  )}
-                  {editingUser.pinCode &&
-                    users.some((u) => u.id !== editingUser.id && u.pinCode === editingUser.pinCode) && (
-                      <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1 font-semibold">
-                        تنبيه: هذا الرمز مستخدم لموظف آخر؛ يُفضّل اختيار رمز فريد لكل مستخدم.
+                {(editingUser.role === 'driver' || selectedDriverId || editingUser.customPermissions?.includes('driver.portal')) && (
+                  <div className="sm:col-span-2">
+                    <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                      ربط الحساب ببطاقة السائق (لبوابة السائق المستقلة وعهد التوصيل)
+                    </label>
+                    <select
+                      aria-label="ربط الحساب ببطاقة السائق"
+                      value={selectedDriverId}
+                      onChange={(e) => setSelectedDriverId(e.target.value)}
+                      className={`w-full rounded-lg border bg-white dark:bg-slate-950 px-3 py-2 ${
+                        editingUser.role === 'driver' && !selectedDriverId
+                          ? 'border-amber-400 dark:border-amber-600'
+                          : 'border-slate-300 dark:border-slate-700'
+                      }`}
+                    >
+                      <option value="">-- اختر بطاقة السائق المرتبط بهذا المستخدم --</option>
+                      {storeDrivers
+                        .filter((d) => d.tenantId === currentTenant.id)
+                        .map((d) => {
+                          const br = branches.find((b) => b.id === d.branchId);
+                          return (
+                            <option key={d.id} value={d.id}>
+                              {d.name} — {d.phone}{br ? ` (${br.name})` : ''}
+                            </option>
+                          );
+                        })}
+                    </select>
+                    {editingUser.role === 'driver' && !selectedDriverId && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-1 font-semibold">
+                        يُنصح بربط حساب السائق ببطاقة سائق مسجلة حتى تظهر له الطلبات المسندة له فقط وتُحسب عهدته وعمولاته تلقائياً.
                       </p>
                     )}
-                </div>
-                <div className="flex items-end pb-2">
-                  <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-800 dark:text-slate-200">
-                    <input
-                      type="checkbox"
-                      checked={editingUser.active}
-                      onChange={(e) => setEditingUser({ ...editingUser, active: e.target.checked })}
-                      className="w-4 h-4 accent-teal-700"
-                    />
-                    <span>حساب نشط ومسموح له بالدخول</span>
-                  </label>
+                    {editingUser.role === 'driver' && selectedDriverId && (
+                      <p className="text-[11px] text-sky-700 dark:text-sky-400 mt-1 font-semibold">
+                        عند تسجيل الدخول بهذا الحساب، سيُوجّه مباشرةً إلى «بوابة السائق المستقلة» لعرض طلباته وعهدته اليومية وعمولاته فقط.
+                      </p>
+                    )}
+                  </div>
+                )}
+                {/* Credential Mode Selector + Flexible PIN / Password */}
+                <div className="sm:col-span-2 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                      <KeyRound className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                      <span>طريقة تسجيل الدخول في بطاقة المستخدم</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-800 dark:text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={editingUser.active}
+                        onChange={(e) => setEditingUser({ ...editingUser, active: e.target.checked })}
+                        className="w-4 h-4 accent-teal-700"
+                      />
+                      <span>حساب نشط ومسموح له بالدخول</span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        { key: 'pin' as UserAuthMode, title: 'رمز PIN فقط', desc: '4 إلى 10 أرقام سريعة' },
+                        { key: 'password' as UserAuthMode, title: 'كلمة مرور فقط', desc: 'أي طول أو رموز أو لغة' },
+                        { key: 'both' as UserAuthMode, title: 'الاثنين معاً', desc: 'الدخول بـ PIN أو كلمة المرور' },
+                      ]
+                    ).map((opt) => {
+                      const activeMode = resolveEffectiveUserAuthMode(editingUser);
+                      const selected = activeMode === opt.key;
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => setEditingUser({ ...editingUser, authMode: opt.key })}
+                          className={`p-2.5 rounded-lg border text-right transition-colors ${
+                            selected
+                              ? 'border-teal-600 bg-teal-50 dark:bg-teal-950/40 text-teal-900 dark:text-teal-200 shadow-sm'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100/70 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-bold text-xs">{opt.title}</span>
+                            {selected && <Check className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 shrink-0" />}
+                          </div>
+                          <div className="text-[11px] opacity-75 mt-0.5">{opt.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {(resolveEffectiveUserAuthMode(editingUser) === 'pin' ||
+                      resolveEffectiveUserAuthMode(editingUser) === 'both') && (
+                      <div
+                        className={
+                          resolveEffectiveUserAuthMode(editingUser) === 'pin' ? 'sm:col-span-2' : ''
+                        }
+                      >
+                        <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                          رمز الدخول السريع (PIN — 4 إلى 10 أرقام)
+                        </label>
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          maxLength={10}
+                          value={editingUser.pinCode}
+                          onChange={(e) =>
+                            setEditingUser({ ...editingUser, pinCode: e.target.value.replace(/\D/g, '').slice(0, 10) })
+                          }
+                          placeholder={editingUser.hasPin ? 'اتركه فارغاً للإبقاء على الرمز الحالي' : 'أدخل 4 إلى 10 أرقام'}
+                          className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular tracking-widest"
+                        />
+                        {editingUser.hasPin && !editingUser.pinCode && (
+                          <p className="text-[11px] text-teal-700 dark:text-teal-400 mt-1 font-semibold">
+                            رمز PIN الحالي محفوظ ومشفّر على الخادم — أدخل رمزاً جديداً فقط إذا أردت تغييره.
+                          </p>
+                        )}
+                        {editingUser.pinCode &&
+                          users.some((u) => u.id !== editingUser.id && u.pinCode === editingUser.pinCode) && (
+                            <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1 font-semibold">
+                              تنبيه: هذا الرمز مستخدم لموظف آخر؛ يُفضّل اختيار رمز فريد لكل مستخدم.
+                            </p>
+                          )}
+                      </div>
+                    )}
+
+                    {(resolveEffectiveUserAuthMode(editingUser) === 'password' ||
+                      resolveEffectiveUserAuthMode(editingUser) === 'both') && (
+                      <div
+                        className={
+                          resolveEffectiveUserAuthMode(editingUser) === 'password' ? 'sm:col-span-2' : ''
+                        }
+                      >
+                        <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">
+                          كلمة المرور (حرة — أي طول وأي حروف أو رموز أو لغة)
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showEditPassword ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            dir="auto"
+                            value={editingUser.password || ''}
+                            onChange={(e) => setEditingUser({ ...editingUser, password: e.target.value })}
+                            placeholder={
+                              editingUser.hasPassword
+                                ? 'اتركها فارغة للإبقاء على كلمة المرور الحالية'
+                                : 'أدخل كلمة المرور التي تريدها...'
+                            }
+                            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-9 pr-3 py-2 text-slate-900 dark:text-slate-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowEditPassword((v) => !v)}
+                            aria-label={showEditPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                            className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-1"
+                          >
+                            {showEditPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                        {editingUser.hasPassword && !editingUser.password ? (
+                          <p className="text-[11px] text-teal-700 dark:text-teal-400 mt-1 font-semibold">
+                            كلمة المرور الحالية محفوظة ومشفّرة على الخادم — أدخل كلمة جديدة فقط إذا أردت تغييرها.
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                            مسموح بأي طول وبأي حروف (عربي/إنجليزي/أي لغة) وأرقام ورموز ومسافات دون قيود.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -849,16 +1080,57 @@ export const UsersPermissionsView: React.FC = () => {
                   </div>
                 </div>
 
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPermGroupFilter('all')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                      permGroupFilter === 'all'
+                        ? 'bg-teal-700 text-white border-teal-700'
+                        : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    الكل ({ALL_PERMISSIONS.filter((p) => isSuperAdmin || p.key !== 'tenant.super_admin').length})
+                  </button>
+                  {permissionGroups.map((group) => {
+                    const currentPerms = editingUser.customPermissions || ROLE_PERMISSIONS[editingUser.role];
+                    const totalInGroup = ALL_PERMISSIONS.filter(
+                      (p) => p.group === group && (isSuperAdmin || p.key !== 'tenant.super_admin')
+                    );
+                    if (totalInGroup.length === 0) return null;
+                    const enabledInGroup = totalInGroup.filter((p) => currentPerms.includes(p.key)).length;
+                    const activeChip = permGroupFilter === group;
+                    return (
+                      <button
+                        key={group}
+                        type="button"
+                        onClick={() => setPermGroupFilter(activeChip ? 'all' : group)}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          activeChip
+                            ? 'bg-teal-700 text-white border-teal-700'
+                            : enabledInGroup > 0
+                            ? 'bg-teal-50/70 dark:bg-teal-950/30 text-teal-800 dark:text-teal-300 border-teal-200 dark:border-teal-800'
+                            : 'bg-white dark:bg-slate-950 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {group} <span className="tabular-nums opacity-80">({enabledInGroup}/{totalInGroup.length})</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
                 <input
                   type="search"
                   value={permSearch}
                   onChange={(e) => setPermSearch(e.target.value)}
-                  placeholder="ابحث داخل الصلاحيات (مثال: حذف، تقارير، هوامش، استضافة، مناديب)..."
+                  placeholder="ابحث داخل الصلاحيات (مثال: سائق، عهدة، حذف، تقارير، ثيم، استضافة، مناديب)..."
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
                 />
 
                 <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
-                  {permissionGroups.map((group) => {
+                  {permissionGroups
+                    .filter((g) => permGroupFilter === 'all' || g === permGroupFilter)
+                    .map((group) => {
                     const q = permSearch.trim().toLowerCase();
                     const groupPerms = ALL_PERMISSIONS.filter(
                       (p) =>
@@ -869,11 +1141,14 @@ export const UsersPermissionsView: React.FC = () => {
                     if (groupPerms.length === 0) return null;
                     const currentPerms = editingUser.customPermissions || ROLE_PERMISSIONS[editingUser.role];
                     const allGroupChecked = groupPerms.every((p) => currentPerms.includes(p.key));
+                    const enabledCount = groupPerms.filter((p) => currentPerms.includes(p.key)).length;
 
                     return (
                       <div key={group} className="space-y-1.5">
                         <div className="flex items-center justify-between bg-slate-100 dark:bg-slate-800/60 px-3 py-1 rounded-md">
-                          <span className="font-bold text-[11px] text-slate-700 dark:text-slate-300">{group}</span>
+                          <span className="font-bold text-[11px] text-slate-700 dark:text-slate-300">
+                            {group} <span className="tabular-nums text-slate-500">({enabledCount}/{groupPerms.length})</span>
+                          </span>
                           <button
                             type="button"
                             onClick={() => {
@@ -938,7 +1213,36 @@ export const UsersPermissionsView: React.FC = () => {
                     notifyToast('error', 'الاسم والبريد الإلكتروني مطلوبان.');
                     return;
                   }
-                  upsertUser(editingUser);
+                  const mode = resolveEffectiveUserAuthMode(editingUser);
+                  const cleanPin = String(editingUser.pinCode || '').trim();
+                  const rawPwd = typeof editingUser.password === 'string' ? editingUser.password : '';
+                  if (mode === 'pin' || mode === 'both') {
+                    if (cleanPin && !/^\d{4,10}$/.test(cleanPin)) {
+                      notifyToast('error', 'رمز PIN يجب أن يتكون من 4 إلى 10 أرقام فقط.');
+                      return;
+                    }
+                    if (!cleanPin && !editingUser.hasPin) {
+                      notifyToast('error', 'يرجى إدخال رمز PIN (من 4 إلى 10 أرقام).');
+                      return;
+                    }
+                  }
+                  if (mode === 'password' || mode === 'both') {
+                    if (rawPwd.length === 0 && !editingUser.hasPassword) {
+                      notifyToast('error', 'يرجى إدخال كلمة المرور المختارة.');
+                      return;
+                    }
+                  }
+                  upsertUser({ ...editingUser, authMode: mode });
+                  // Keep driver card linkage synchronized with user account
+                  storeDrivers
+                    .filter((d) => d.tenantId === currentTenant.id)
+                    .forEach((d) => {
+                      if (d.id === selectedDriverId && d.userId !== editingUser.id) {
+                        upsertStoreDriver({ ...d, userId: editingUser.id });
+                      } else if (d.id !== selectedDriverId && d.userId === editingUser.id) {
+                        upsertStoreDriver({ ...d, userId: undefined });
+                      }
+                    });
                   setShowModal(false);
                 }}
                 className="px-5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 shadow-sm"

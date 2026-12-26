@@ -6,6 +6,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  MoreHorizontal,
   RefreshCw,
   Search,
   Sun,
@@ -60,6 +61,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showNotifs, setShowNotifs] = useState(false);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const [audioReady, setAudioReady] = useState(() => isOrderAlertAudioReady());
 
   useEffect(() => {
@@ -90,7 +92,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
         </div>
       )}
 
-      <header className="sticky top-0 z-30 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-4 lg:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4 no-print">
+      <header className="ui-glass-topbar sticky top-0 z-40 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-4 lg:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4 no-print">
         <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           {activeTab !== 'pos' && (
             <button
@@ -132,7 +134,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
               type="button"
               onClick={onOpenCommandPalette}
               title="بحث سريع في التطبيق (Ctrl+K)"
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:bg-teal-50 hover:border-teal-300 hover:text-teal-800 dark:hover:bg-teal-950/40 dark:hover:text-teal-300 transition-colors whitespace-nowrap shrink-0"
+              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:bg-teal-50 hover:border-teal-300 hover:text-teal-800 dark:hover:bg-teal-950/40 dark:hover:text-teal-300 transition-colors whitespace-nowrap shrink-0"
             >
               <Search className="w-3.5 h-3.5" />
               <span className="hidden md:inline">بحث سريع</span>
@@ -146,7 +148,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
           <button
             onClick={() => setSimulatedOffline(!simulatedOffline)}
             title={isOnline ? 'انقر لمحاكاة انقطاع الإنترنت واختبار وضع Offline' : 'انقر لإعادة الاتصال والمزامنة'}
-            className={`flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+            className={`hidden sm:flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
               isOnline
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300'
                 : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300'
@@ -228,7 +230,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
               <div
                 role="dialog"
                 aria-label="مركز الإشعارات"
-                className="fixed inset-x-3 top-16 sm:absolute sm:inset-x-auto sm:left-0 sm:top-auto sm:mt-2 w-auto sm:w-96 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-lg z-50 overflow-hidden"
+                className="ui-glass-popover fixed inset-x-3 top-16 sm:absolute sm:inset-x-auto sm:left-0 sm:top-auto sm:mt-2 w-auto sm:w-96 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-lg z-50 overflow-hidden"
               >
                 <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
                   <span className="text-sm font-bold text-slate-900 dark:text-slate-100">مركز الإشعارات</span>
@@ -295,8 +297,8 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
             )}
           </div>
 
-          {/* User Profile & Logout */}
-          <div className="flex items-center gap-1.5 pl-1 border-l border-slate-200 dark:border-slate-800">
+          {/* User Profile & Logout (desktop) */}
+          <div className="hidden sm:flex items-center gap-1.5 pl-1 border-l border-slate-200 dark:border-slate-800">
             <button
               onClick={logout}
               title="تسجيل الخروج أو تبديل الحساب"
@@ -307,16 +309,109 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
             </button>
           </div>
 
-          {/* Dark/Light Theme Toggle */}
+          {/* Dark/Light Theme Toggle (desktop) */}
           <button
             onClick={toggleDarkMode}
             aria-label="تبديل المظهر الداكن"
-            className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="hidden sm:inline-flex p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
           >
             {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
+
+          {/* Mobile Collapsible Header Icons Toggle */}
+          <button
+            type="button"
+            onClick={() => setMobileActionsOpen((v) => !v)}
+            aria-label={mobileActionsOpen ? 'إخفاء أيقونات الشريط' : 'إظهار أيقونات الشريط'}
+            aria-expanded={mobileActionsOpen}
+            className={`sm:hidden relative p-2 rounded-lg border transition-colors ${
+              mobileActionsOpen
+                ? 'border-teal-600 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300'
+                : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {mobileActionsOpen ? <X className="w-4 h-4" /> : <MoreHorizontal className="w-4 h-4" />}
+            {!isOnline && !mobileActionsOpen && (
+              <span className="absolute -top-0.5 -left-0.5 w-2.5 h-2.5 rounded-full bg-amber-500 ring-2 ring-white dark:ring-slate-900" />
+            )}
+          </button>
         </div>
       </header>
+
+      {/* Mobile Collapsible Quick Actions Drawer under Top Header */}
+      {mobileActionsOpen && (
+        <div className="sm:hidden bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 py-2 flex flex-wrap items-center gap-1.5 no-print">
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              onClick={() => {
+                setMobileActionsOpen(false);
+                onOpenCommandPalette();
+              }}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>بحث</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setSimulatedOffline(!simulatedOffline)}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border ${
+              isOnline
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+                : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300'
+            }`}
+          >
+            {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
+            <span>{isOnline ? 'متصل' : 'أوفلاين'}</span>
+          </button>
+          {storeSettings.soundAlertEnabled && (
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await unlockOrderAlertAudio(storeSettings.customAlertSoundDataUrl);
+                setAudioReady(ok || isOrderAlertAudioReady());
+                if (ok) notifyToast('success', 'تم تفعيل واختبار صوت تنبيهات طلبات المتجر بنجاح.');
+              }}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border ${
+                audioReady
+                  ? 'border-teal-200 bg-teal-50 text-teal-800 dark:border-teal-800/60 dark:bg-teal-950/40 dark:text-teal-300'
+                  : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+            >
+              {audioReady ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              <span>{audioReady ? 'الصوت جاهز' : 'الصوت'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={toggleDarkMode}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200"
+          >
+            {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            <span>{darkMode ? 'نهاري' : 'داكن'}</span>
+          </button>
+          {!isInstalled && isInstallable && (
+            <button
+              type="button"
+              onClick={install}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-teal-700 text-white"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>تثبيت</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={logout}
+            className="mr-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-300 text-xs font-semibold"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>خروج</span>
+          </button>
+        </div>
+      )}
 
       <Modal
         open={showIOSGuide}

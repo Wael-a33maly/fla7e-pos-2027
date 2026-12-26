@@ -4,7 +4,8 @@ export type RoleKey =
   | 'branch_manager'
   | 'cashier'
   | 'warehouse'
-  | 'sales_rep';
+  | 'sales_rep'
+  | 'driver';
 
 export type PermissionKey =
   | 'dashboard.view'
@@ -99,6 +100,11 @@ export type PermissionKey =
   | 'loyalty.manage'
   | 'analytics.view'
   | 'audit_log.view'
+  | 'drivers.view'
+  | 'drivers.manage'
+  | 'drivers.settle'
+  | 'drivers.reports'
+  | 'driver.portal'
   | 'tenant.super_admin';
 
 export interface RoleTemplate {
@@ -166,6 +172,7 @@ export interface TenantSettings {
   taxEnabled?: boolean;
   taxRate: number;
   accountingPeriodLockDate?: string;
+  fiscalArchives?: FiscalYearArchiveMeta[];
   fiscalYearStartMonth?: number;
   bankStatementClosingBalance?: number;
   bankReconciledLineIds?: string[];
@@ -209,6 +216,37 @@ export interface TenantSettings {
   autoBackupSchedule?: 'off' | 'daily' | 'weekly';
   lastAutoBackupAt?: string;
   deliveryHierarchy?: DeliveryHierarchyConfig;
+  uiTheme?: UiThemeConfig;
+  posFavoriteVariantIdsByBranch?: Record<string, string[]>;
+  posShowQuickShortcuts?: boolean;
+}
+
+export type UiThemeStyle = 'ios27_glass' | 'sharp_erp';
+export type UiSidebarStyle = 'glass' | 'light' | 'dark' | 'brand';
+export type UiDensity = 'compact' | 'balanced' | 'comfortable';
+export type UiRadiusScale = 'sharp' | 'balanced' | 'rounded';
+export type UiGlassStrength = 'subtle' | 'medium' | 'strong';
+export type UiColorMode = 'light' | 'dark' | 'system';
+export type UiFontFamily =
+  | 'ibm_plex'
+  | 'alexandria'
+  | 'readex_pro'
+  | 'cairo'
+  | 'tajawal'
+  | 'almarai'
+  | 'rubik'
+  | 'noto_sans_arabic'
+  | 'changa';
+
+export interface UiThemeConfig {
+  style: UiThemeStyle;
+  primaryHex: string;
+  sidebarStyle: UiSidebarStyle;
+  density: UiDensity;
+  radiusScale: UiRadiusScale;
+  glassStrength: UiGlassStrength;
+  colorMode: UiColorMode;
+  fontFamily: UiFontFamily;
 }
 
 export interface DeliveryGovernorate {
@@ -274,6 +312,8 @@ export interface Warehouse {
   createdAt: string;
 }
 
+export type UserAuthMode = 'pin' | 'password' | 'both';
+
 export interface User {
   id: string;
   tenantId: string;
@@ -283,8 +323,11 @@ export interface User {
   role: RoleKey;
   customPermissions?: PermissionKey[];
   salesRepId?: string;
+  authMode?: UserAuthMode;
   pinCode: string;
   hasPin?: boolean;
+  password?: string;
+  hasPassword?: boolean;
   active: boolean;
 }
 
@@ -470,6 +513,10 @@ export interface InvoiceItem {
   cost: number;
   salesRepCommission?: number; // Snapshot of fixed per-unit sales rep commission at sale time
   lineTotal: number;
+  batchId?: string;
+  batchNumber?: string;
+  serialIds?: string[];
+  serialNumbers?: string[];
 }
 
 export interface InvoicePayment {
@@ -554,8 +601,10 @@ export interface PurchaseInvoice {
   supplierId: string;
   supplierName: string;
   referenceNo: string;
+  supplierInvoiceNo?: string;
   type: 'purchase' | 'purchase_return';
   invoiceDate?: string;
+  paymentMethodName?: string;
   notes?: string;
   totalAmount: number;
   paidAmount: number;
@@ -602,6 +651,7 @@ export interface WarehouseInvoice {
   targetWarehouseName?: string;
   referenceNo: string;
   type: WarehouseInvoiceType;
+  voucherDate?: string;
   notes: string;
   totalCostImpact: number;
   items: WarehouseInvoiceItem[];
@@ -623,7 +673,56 @@ export interface Expense {
   createdAt: string;
 }
 
-export type AccountingVoucherType = 'receipt' | 'payment' | 'journal';
+export type AccountingVoucherType = 'receipt' | 'payment' | 'journal' | 'opening';
+
+export interface FiscalYearArchiveMeta {
+  id: string;
+  tenantId: string;
+  fiscalYearLabel: string;
+  closedUpToDate: string;
+  newYearStartDate: string;
+  createdAt: string;
+  createdByName: string;
+  openingVoucherNumber: string;
+  fileName: string;
+  lastEditedAt?: string;
+  lastEditedByName?: string;
+  counts: {
+    invoices: number;
+    shifts: number;
+    purchases: number;
+    expenses: number;
+    warehouseInvoices: number;
+    vouchers: number;
+    quotations?: number;
+    loyaltyTxs?: number;
+    driverSettlements?: number;
+    installmentPlansArchived?: number;
+    installmentPlansCarried?: number;
+    purchaseOrdersArchived?: number;
+    purchaseOrdersCarried?: number;
+    storeOrdersArchived?: number;
+    storeOrdersCarried?: number;
+    batchesArchived?: number;
+    batchesCarried?: number;
+    serialsArchived?: number;
+    serialsCarried?: number;
+    productsCount?: number;
+    warehousesCount?: number;
+    customersCount?: number;
+    suppliersCount?: number;
+  };
+  totals: {
+    netSales: number;
+    cogs: number;
+    grossProfit: number;
+    expenses: number;
+    netProfit: number;
+    totalAssets: number;
+    totalLiabilities: number;
+    totalEquity: number;
+  };
+}
 export type AccountingChannel = 'cash' | 'bank';
 export type AccountingPartyType = 'customer' | 'supplier' | 'employee' | 'owner' | 'other';
 
@@ -684,6 +783,17 @@ export interface ChartAccountNode {
   closingSection?: 'trading' | 'profit_loss' | 'balance_sheet';
   isSystem?: boolean;
   active: boolean;
+  nameEn?: string;
+  notes?: string;
+  branchId?: string;
+  accountKind?: 'normal' | 'closing' | 'group' | 'aggregate';
+  aggregateAccountIds?: string[];
+  securityLevel?: 'low' | 'medium' | 'high';
+  defaultCurrency?: string;
+  maxLimit?: number;
+  maxLimitSide?: 'none' | 'debit' | 'credit';
+  requireCostCenter?: boolean;
+  accountSide?: 'both' | 'debit' | 'credit';
 }
 
 export interface AccountingVoucherLine {
@@ -883,7 +993,7 @@ export interface SyncQueueItem {
   id?: number;
   uuid: string;
   tenantId: string;
-  entityType: 'invoice' | 'shift' | 'expense';
+  entityType: 'invoice' | 'shift' | 'expense' | 'state_patch';
   payload: unknown;
   deviceId: string;
   createdAt: string;
@@ -896,7 +1006,7 @@ export interface ConflictRecord {
   id: string;
   tenantId: string;
   uuid: string;
-  entityType: 'invoice' | 'shift';
+  entityType: 'invoice' | 'shift' | 'state_patch' | 'stock';
   reason: string;
   localSummary: string;
   serverResolution: string;
@@ -1065,9 +1175,41 @@ export interface StoreDriver {
   name: string;
   phone: string;
   vehicleInfo?: string;
+  /** Independent login user account (role: 'driver') linked to this driver card */
+  userId?: string;
+  /** Base commission earned per completed order */
+  commissionPerOrder?: number;
+  /** Daily completed order count threshold required to earn dailyBonusAmount */
+  dailyTargetOrders?: number;
+  /** Bonus paid for each day where completed orders >= dailyTargetOrders */
+  dailyBonusAmount?: number;
+  /** Monthly completed order count threshold required to earn monthlyBonusAmount */
+  monthlyTargetOrders?: number;
+  /** Bonus paid for each month where completed orders >= monthlyTargetOrders */
+  monthlyBonusAmount?: number;
+  notes?: string;
   active: boolean;
   totalDelivered: number;
   createdAt: string;
+}
+
+export interface DriverSettlement {
+  id: string;
+  tenantId: string;
+  branchId: string;
+  driverId: string;
+  driverName: string;
+  shiftId: string;
+  cashierUserId: string;
+  cashierUserName: string;
+  orderIds: string[];
+  orderCount: number;
+  totalOrderValue: number;
+  cashCollected: number;
+  electronicCollected: number;
+  settledAmount: number;
+  notes?: string;
+  settledAt: string;
 }
 
 export interface StoreCustomerAddress {
@@ -1153,6 +1295,15 @@ export interface StoreOrder {
   linkedShiftId?: string;
   acceptedByUserId?: string;
   acceptedByUserName?: string;
+  assignedToDriverAt?: string;
+  pickedUpAt?: string;
+  completedAt?: string;
+  paidAt?: string;
+  driverSettledAt?: string;
+  driverSettledShiftId?: string;
+  driverSettledByUserId?: string;
+  driverSettledByUserName?: string;
+  driverSettlementId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -1179,10 +1330,15 @@ export interface Quotation {
   id: string;
   tenantId: string;
   branchId: string;
+  warehouseId?: string;
+  warehouseName?: string;
   quoteNumber: string;
+  quoteDate?: string;
   customerId: string | null;
   customerName: string;
   customerPhone?: string;
+  salesRepId?: string | null;
+  salesRepName?: string | null;
   validUntil: string;
   status: QuotationStatus;
   items: QuotationItem[];
@@ -1217,6 +1373,7 @@ export interface PurchaseOrder {
   warehouseId?: string;
   warehouseName?: string;
   poNumber: string;
+  orderDate?: string;
   supplierId: string;
   supplierName: string;
   expectedDate?: string;

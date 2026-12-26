@@ -197,6 +197,18 @@ export function mergeChartOfAccounts(customAccounts?: ChartAccountNode[]): Chart
           ...existingDefault,
           name: acc.name?.trim() ? acc.name.trim() : existingDefault.name,
           active: existingDefault.isSystem ? true : (acc.active ?? existingDefault.active),
+          nameEn: acc.nameEn ?? existingDefault.nameEn,
+          notes: acc.notes ?? existingDefault.notes,
+          branchId: acc.branchId ?? existingDefault.branchId,
+          accountKind: acc.accountKind ?? existingDefault.accountKind,
+          aggregateAccountIds: acc.aggregateAccountIds ?? existingDefault.aggregateAccountIds,
+          securityLevel: acc.securityLevel ?? existingDefault.securityLevel,
+          defaultCurrency: acc.defaultCurrency ?? existingDefault.defaultCurrency,
+          maxLimit: acc.maxLimit ?? existingDefault.maxLimit,
+          maxLimitSide: acc.maxLimitSide ?? existingDefault.maxLimitSide,
+          requireCostCenter: acc.requireCostCenter ?? existingDefault.requireCostCenter,
+          accountSide: acc.accountSide ?? existingDefault.accountSide,
+          closingSection: acc.closingSection ?? existingDefault.closingSection,
         });
         continue;
       }
@@ -327,6 +339,7 @@ export interface ClosingStatements {
         bankMain: number;
         customersReceivable: number;
         inventory: number;
+        vatInput: number;
         supplierAdvances: number;
         customCurrentAssets: { accountId: string; code: string; name: string; amount: number }[];
         totalCurrentAssets: number;
@@ -2359,7 +2372,13 @@ export function computeAccountingSnapshot(params: {
         let compoundOutflow = 0;
         let compoundPnl = 0;
         const totalLineDebit = v.lines.reduce((s, ln) => s + Number(ln.debit || 0), 0);
-        const label = v.reversedVoucherId ? 'قيد عكسي مركّب' : 'قيد يومية مركّب';
+        const label =
+          v.type === 'opening'
+            ? 'سند قيد افتتاحي'
+            : v.reversedVoucherId
+            ? 'قيد عكسي مركّب'
+            : 'قيد يومية مركّب';
+        const glSourceModule = v.type === 'opening' ? 'opening' : 'accounting';
         const debitNames: string[] = [];
         const creditNames: string[] = [];
 
@@ -2377,7 +2396,7 @@ export function computeAccountingSnapshot(params: {
             compoundOutflow += c;
           }
           if (lineAcc.type === 'revenue') compoundPnl += c - d;
-          if (lineAcc.type === 'expense') compoundPnl += c - d;
+          if (lineAcc.type === 'cost' || lineAcc.type === 'expense') compoundPnl += c - d;
 
           if (v.partyId) {
             if (lineAcc.systemKey === 'customers_ar') {
@@ -2403,7 +2422,7 @@ export function computeAccountingSnapshot(params: {
             createdAt: v.createdAt,
             branchId: v.branchId,
             account: lineAcc,
-            sourceModule: 'accounting',
+            sourceModule: glSourceModule,
             sourceLabel: label,
             referenceNo: v.voucherNumber,
             description: `${ln.memo || v.category || v.notes || label}`,
@@ -2415,6 +2434,7 @@ export function computeAccountingSnapshot(params: {
         });
 
         journalTotal += totalLineDebit;
+        journalCount += 1;
         ledger.push({
           id: entryId,
           createdAt: v.createdAt,
@@ -2592,8 +2612,15 @@ export function computeAccountingSnapshot(params: {
         createdAt: v.createdAt,
         branchId: v.branchId,
         account: toAcc,
-        sourceModule: 'accounting',
-        sourceLabel: v.type === 'receipt' ? 'سند قبض' : v.type === 'payment' ? 'سند صرف' : 'سند يومية',
+        sourceModule: v.type === 'opening' ? 'opening' : 'accounting',
+        sourceLabel:
+          v.type === 'receipt'
+            ? 'سند قبض'
+            : v.type === 'payment'
+            ? 'سند صرف'
+            : v.type === 'opening'
+            ? 'سند قيد افتتاحي'
+            : 'سند يومية',
         referenceNo: v.voucherNumber,
         description: `${v.category}${v.partyName ? ` (${v.partyName})` : ''}`,
         debit: v.amount,
@@ -2607,8 +2634,15 @@ export function computeAccountingSnapshot(params: {
         createdAt: v.createdAt,
         branchId: v.branchId,
         account: fromAcc,
-        sourceModule: 'accounting',
-        sourceLabel: v.type === 'receipt' ? 'سند قبض' : v.type === 'payment' ? 'سند صرف' : 'سند يومية',
+        sourceModule: v.type === 'opening' ? 'opening' : 'accounting',
+        sourceLabel:
+          v.type === 'receipt'
+            ? 'سند قبض'
+            : v.type === 'payment'
+            ? 'سند صرف'
+            : v.type === 'opening'
+            ? 'سند قيد افتتاحي'
+            : 'سند يومية',
         referenceNo: v.voucherNumber,
         description: `${v.category}${v.partyName ? ` (${v.partyName})` : ''}`,
         debit: 0,
@@ -2636,8 +2670,24 @@ export function computeAccountingSnapshot(params: {
     return round(Number(party.openingBalance || 0));
   };
 
+  const arSysAccId = getSysAcc('customers_ar').id;
+  const apSysAccId = getSysAcc('suppliers_ap').id;
+  const openingVouchersPosted = accountingVouchers.filter(
+    (v) => v.type === 'opening' && v.status !== 'draft' && v.status !== 'voided'
+  );
+  const openingVoucherCoversAr = openingVouchersPosted.some((v) =>
+    Array.isArray(v.lines)
+      ? v.lines.some((ln) => ln.accountId === arSysAccId || ln.accountCode === '120301')
+      : v.toAccountId === arSysAccId || v.fromAccountId === arSysAccId
+  );
+  const openingVoucherCoversAp = openingVouchersPosted.some((v) =>
+    Array.isArray(v.lines)
+      ? v.lines.some((ln) => ln.accountId === apSysAccId || ln.accountCode === '220101')
+      : v.toAccountId === apSysAccId || v.fromAccountId === apSysAccId
+  );
+
   const customerOpeningTotal =
-    branchFilter === 'all' && !dateFrom && !dateTo
+    branchFilter === 'all' && !dateFrom && !dateTo && !openingVoucherCoversAr
       ? customers.reduce((sum, c) => sum + Math.max(0, getPartyOpeningAmount(c)), 0)
       : 0;
 
@@ -2675,7 +2725,7 @@ export function computeAccountingSnapshot(params: {
   }
 
   const supplierOpeningTotal =
-    branchFilter === 'all' && !dateFrom && !dateTo
+    branchFilter === 'all' && !dateFrom && !dateTo && !openingVoucherCoversAp
       ? suppliers.reduce((sum, s) => sum + Math.max(0, getPartyOpeningAmount(s)), 0)
       : 0;
 
@@ -2802,7 +2852,19 @@ export function computeAccountingSnapshot(params: {
   // 6. COMPUTE HIERARCHICAL TREE, TRIAL BALANCE & CLOSING STATEMENTS
   // =========================================================================
   const buildNode = (acc: ChartAccountNode): AccountComputedNode => {
-    const childAccounts = chartAccounts.filter((c) => c.parentId === acc.id && c.active);
+    const childAccounts = chartAccounts.filter((c) => c.parentId === acc.id);
+    if (acc.accountKind === 'aggregate') {
+      // Reporting-only consolidated ledger account: stays at 0 during hierarchical rollup to avoid double-counting.
+      return {
+        ...acc,
+        debitTotal: 0,
+        creditTotal: 0,
+        balance: 0,
+        debitBalance: 0,
+        creditBalance: 0,
+        children: [],
+      };
+    }
     if (!acc.isGroup && childAccounts.length === 0) {
       const st = accStats.get(acc.id) || { debit: 0, credit: 0 };
       const debitTotal = round(st.debit);
@@ -2838,7 +2900,7 @@ export function computeAccountingSnapshot(params: {
     };
   };
 
-  const chartTree = chartAccounts.filter((a) => !a.parentId && a.active).map(buildNode);
+  const chartTree = chartAccounts.filter((a) => !a.parentId).map(buildNode);
 
   const flattenTree = (nodes: AccountComputedNode[]): AccountComputedNode[] => {
     const out: AccountComputedNode[] = [];
@@ -2852,13 +2914,46 @@ export function computeAccountingSnapshot(params: {
   };
   const accountList = flattenTree(chartTree);
   const computedById = new Map(accountList.map((n) => [n.id, n]));
+
+  // Populate read-only consolidated balances for aggregate accounts after tree rollups finish.
+  for (const agg of accountList) {
+    if (agg.accountKind !== 'aggregate') continue;
+    const leafIds = new Set<string>();
+    const collectLeaves = (node: AccountComputedNode) => {
+      if (node.accountKind === 'aggregate') return;
+      if (!node.isGroup && node.children.length === 0) {
+        leafIds.add(node.id);
+        return;
+      }
+      node.children.forEach(collectLeaves);
+    };
+    for (const targetId of agg.aggregateAccountIds || []) {
+      const targetNode = computedById.get(targetId);
+      if (targetNode) collectLeaves(targetNode);
+    }
+    let aggDebit = 0;
+    let aggCredit = 0;
+    for (const lid of leafIds) {
+      const leaf = computedById.get(lid);
+      if (!leaf) continue;
+      aggDebit += leaf.debitTotal;
+      aggCredit += leaf.creditTotal;
+    }
+    agg.debitTotal = round(aggDebit);
+    agg.creditTotal = round(aggCredit);
+    const rawNet = round(agg.debitTotal - agg.creditTotal);
+    agg.balance = agg.normalBalance === 'debit' ? rawNet : round(-rawNet);
+    agg.debitBalance = rawNet > 0 ? rawNet : 0;
+    agg.creditBalance = rawNet < 0 ? round(-rawNet) : 0;
+  }
+
   const getComputedSys = (key: SystemAccountKey): AccountComputedNode => {
     const base = getSysAcc(key);
     return computedById.get(base.id)!;
   };
 
   const trialBalanceRows: TrialBalanceRow[] = accountList
-    .filter((a) => !a.isGroup)
+    .filter((a) => !a.isGroup && a.accountKind !== 'aggregate')
     .map((a) => ({
       accountId: a.id,
       code: a.code,
@@ -2890,7 +2985,7 @@ export function computeAccountingSnapshot(params: {
   const tbInventoryCostChange = getComputedSys('cogs').balance;
 
   const customCosts = accountList
-    .filter((a) => !a.isGroup && !a.systemKey && a.type === 'cost' && Math.abs(a.balance) > 0.0001)
+    .filter((a) => !a.isGroup && a.accountKind !== 'aggregate' && !a.systemKey && a.type === 'cost' && Math.abs(a.balance) > 0.0001)
     .map((a) => ({
       accountId: a.id,
       code: a.code,
@@ -2917,10 +3012,10 @@ export function computeAccountingSnapshot(params: {
   const cashVarLossAcc = getComputedSys('cash_variance_loss');
 
   const customExpenses = accountList
-    .filter((a) => !a.isGroup && !a.systemKey && a.type === 'expense' && Math.abs(a.balance) > 0.0001)
+    .filter((a) => !a.isGroup && a.accountKind !== 'aggregate' && !a.systemKey && a.type === 'expense' && Math.abs(a.balance) > 0.0001)
     .map((a) => ({ accountId: a.id, code: a.code, name: a.name, amount: a.balance }));
   const customRevenues = accountList
-    .filter((a) => !a.isGroup && !a.systemKey && a.type === 'revenue' && Math.abs(a.balance) > 0.0001)
+    .filter((a) => !a.isGroup && a.accountKind !== 'aggregate' && !a.systemKey && a.type === 'revenue' && Math.abs(a.balance) > 0.0001)
     .reduce((s, a) => s + a.balance, 0);
 
   const plOtherRev = round(otherRevAcc.balance + customRevenues);
@@ -2953,6 +3048,7 @@ export function computeAccountingSnapshot(params: {
   const bankMainBal = getComputedSys('bank_main').balance;
   const arRaw = getComputedSys('customers_ar').balance;
   const inventoryBal = getComputedSys('inventory').balance;
+  const vatInputBal = getComputedSys('vat_input').balance;
 
   const longTermLoansBal = getComputedSys('long_term_loans').balance;
   const longTermProvBal = getComputedSys('long_term_provisions').balance;
@@ -2969,6 +3065,7 @@ export function computeAccountingSnapshot(params: {
     .filter(
       (a) =>
         !a.isGroup &&
+        a.accountKind !== 'aggregate' &&
         !a.systemKey &&
         a.type === 'asset' &&
         inferSubGroup(a) === 'fixed_asset' &&
@@ -2980,6 +3077,7 @@ export function computeAccountingSnapshot(params: {
     .filter(
       (a) =>
         !a.isGroup &&
+        a.accountKind !== 'aggregate' &&
         !a.systemKey &&
         a.type === 'asset' &&
         inferSubGroup(a) !== 'fixed_asset' &&
@@ -2991,6 +3089,7 @@ export function computeAccountingSnapshot(params: {
     .filter(
       (a) =>
         !a.isGroup &&
+        a.accountKind !== 'aggregate' &&
         !a.systemKey &&
         a.type === 'liability' &&
         inferSubGroup(a) === 'fixed_liability' &&
@@ -3002,6 +3101,7 @@ export function computeAccountingSnapshot(params: {
     .filter(
       (a) =>
         !a.isGroup &&
+        a.accountKind !== 'aggregate' &&
         !a.systemKey &&
         a.type === 'liability' &&
         inferSubGroup(a) !== 'fixed_liability' &&
@@ -3010,7 +3110,7 @@ export function computeAccountingSnapshot(params: {
     .map((a) => ({ accountId: a.id, code: a.code, name: a.name, amount: a.balance }));
 
   const customEquity = accountList
-    .filter((a) => !a.isGroup && !a.systemKey && a.type === 'equity' && Math.abs(a.balance) > 0.0001)
+    .filter((a) => !a.isGroup && a.accountKind !== 'aggregate' && !a.systemKey && a.type === 'equity' && Math.abs(a.balance) > 0.0001)
     .map((a) => ({
       accountId: a.id,
       code: a.code,
@@ -3033,6 +3133,7 @@ export function computeAccountingSnapshot(params: {
       bankMainBal +
       customersReceivable +
       inventoryBal +
+      vatInputBal +
       supplierAdvances +
       customCurrentAssets.reduce((s, a) => s + a.amount, 0)
   );
@@ -3698,6 +3799,7 @@ export function computeAccountingSnapshot(params: {
             bankMain: bankMainBal,
             customersReceivable,
             inventory: inventoryBal,
+            vatInput: vatInputBal,
             supplierAdvances,
             customCurrentAssets,
             totalCurrentAssets,

@@ -16,11 +16,7 @@ import {
   StocktakeLine,
 } from '../../types/pos';
 import { getNextSequentialDocNumber } from '../../utils/businessAnalytics';
-import {
-  buildScopedStorageKey,
-  readStorageJson,
-  writeStorageJson,
-} from '../../utils/storage';
+import { getVariantWarehouseStock } from '../../utils/warehouseHelpers';
 import { CameraBarcodeModal } from '../CameraBarcodeModal';
 
 export type InventoryProMode = 'stocktake' | 'batches' | 'serials';
@@ -31,6 +27,10 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
     currentBranch,
     warehouses,
     products,
+    productBatches: batches,
+    serialRecords: serials,
+    saveProductBatches: saveBatches,
+    saveSerialRecords: saveSerials,
     addWarehouseInvoice,
     formatMoney,
     notifyToast,
@@ -38,6 +38,16 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
 
   const branchWhs = warehouses.filter((w) => w.branchId === currentBranch.id && w.active);
   const defaultWh = branchWhs.find((w) => w.isDefault) || branchWhs[0];
+  const [selectedWhId, setSelectedWhId] = useState<string>(defaultWh?.id || '');
+  const activeWh = branchWhs.find((w) => w.id === selectedWhId) || defaultWh;
+
+  const branchScopedProducts = useMemo(
+    () =>
+      products.filter(
+        (p) => p.active && (p.branchIds.length === 0 || p.branchIds.includes(currentBranch.id))
+      ),
+    [currentBranch.id, products]
+  );
 
   // ==========================================
   // 1. STOCKTAKE STATE (الجرد الفعلي)
@@ -52,7 +62,16 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
     let foundProduct: (typeof products)[number] | undefined;
     let foundVariant: (typeof products)[number]['variants'][number] | undefined;
 
-    for (const p of products) {
+    for (const p of branchScopedProducts) {
+      if (
+        activeWh &&
+        Array.isArray(p.warehouseIds) &&
+        p.warehouseIds.length > 0 &&
+        !p.warehouseIds.includes(activeWh.id) &&
+        !p.variants.some((vr) => Math.abs(Number(vr.stockByWarehouse?.[activeWh.id] ?? 0)) > 0.0005)
+      ) {
+        continue;
+      }
       for (const v of p.variants || []) {
         if (
           (v.barcode || '').toLowerCase() === q ||
@@ -67,11 +86,16 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
     }
 
     if (!foundProduct || !foundVariant) {
-      notifyToast('warning', `لم يتم العثور على صنف بالباركود: ${code}`);
+      notifyToast('warning', `لم يتم العثور على صنف بالباركود "${code}" في ${activeWh?.name || currentBranch.name}`);
       return;
     }
 
-    const expected = Number(foundVariant.stockByBranch?.[currentBranch.id] || 0);
+    const expected = getVariantWarehouseStock(
+      foundVariant,
+      activeWh?.id,
+      currentBranch.id,
+      warehouses
+    );
     setStocktakeLines((prev) => {
       const idx = prev.findIndex((l) => l.variantId === foundVariant!.id);
       if (idx >= 0) {
@@ -125,45 +149,38 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
     );
     const created = addWarehouseInvoice({
       branchId: currentBranch.id,
-      warehouseId: defaultWh?.id,
-      warehouseName: defaultWh?.name,
+      warehouseId: activeWh?.id,
+      warehouseName: activeWh?.name,
       referenceNo: getNextSequentialDocNumber('STK', []),
       type: 'stock_adjustment',
-      notes: `تسوية جرد فعلي (${diffs.length} صنف)`,
+      notes: `تسوية جرد فعلي — ${activeWh?.name || currentBranch.name} (${diffs.length} صنف)`,
       totalCostImpact: totalImpact,
       items,
     });
     if (created) {
       setStocktakeLines([]);
-      notifyToast('success', `تم ترحيل فروقات الجرد الفعلي (${created.referenceNo}).`);
+      notifyToast('success', `تم ترحيل فروقات الجرد الفعلي (${created.referenceNo}) في ${activeWh?.name || currentBranch.name}.`);
     }
   };
 
   // ==========================================
   // 2. BATCHES & EXPIRY STATE
   // ==========================================
-  const batchKey = useMemo(() => buildScopedStorageKey('product_batches_v1', currentTenant.id), [currentTenant.id]);
-  const [batches, setBatches] = useState<ProductBatch[]>(() => readStorageJson<ProductBatch[]>(batchKey, []));
-  const [bProductId, setBProductId] = useState(products[0]?.id || '');
+  const [bProductId, setBProductId] = useState(branchScopedProducts[0]?.id || products[0]?.id || '');
   const [bNumber, setBNumber] = useState('');
   const [bExpiry, setBExpiry] = useState('');
   const [bQty, setBQty] = useState('10');
 
-  const saveBatches = (next: ProductBatch[]) => {
-    setBatches(next);
-    writeStorageJson(batchKey, next);
-  };
-
   const handleAddBatch = (e: React.FormEvent) => {
     e.preventDefault();
-    const p = products.find((x) => x.id === bProductId);
+    const p = branchScopedProducts.find((x) => x.id === bProductId) || products.find((x) => x.id === bProductId);
     const v = p?.variants[0];
     if (!p || !v || !bNumber.trim() || !bExpiry) return;
     const rec: ProductBatch = {
       id: `bat_${Date.now().toString(36)}`,
       tenantId: currentTenant.id,
       branchId: currentBranch.id,
-      warehouseId: defaultWh?.id,
+      warehouseId: activeWh?.id,
       productId: p.id,
       variantId: v.id,
       productName: p.name,
@@ -175,27 +192,20 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
     };
     saveBatches([rec, ...batches]);
     setBNumber('');
-    notifyToast('success', `تم تسجيل التشغيلة ${rec.batchNumber}.`);
+    notifyToast('success', `تم تسجيل التشغيلة ${rec.batchNumber} (${activeWh?.name || currentBranch.name}).`);
   };
 
   // ==========================================
   // 3. SERIAL / IMEI STATE
   // ==========================================
-  const serialKey = useMemo(() => buildScopedStorageKey('serial_records_v1', currentTenant.id), [currentTenant.id]);
-  const [serials, setSerials] = useState<SerialNumberRecord[]>(() => readStorageJson<SerialNumberRecord[]>(serialKey, []));
-  const [sProductId, setSProductId] = useState(products[0]?.id || '');
+  const [sProductId, setSProductId] = useState(branchScopedProducts[0]?.id || products[0]?.id || '');
   const [sValue, setSValue] = useState('');
   const [sWarranty, setSWarranty] = useState('');
   const [sSearch, setSSearch] = useState('');
 
-  const saveSerials = (next: SerialNumberRecord[]) => {
-    setSerials(next);
-    writeStorageJson(serialKey, next);
-  };
-
   const handleAddSerial = (e: React.FormEvent) => {
     e.preventDefault();
-    const p = products.find((x) => x.id === sProductId);
+    const p = branchScopedProducts.find((x) => x.id === sProductId) || products.find((x) => x.id === sProductId);
     const v = p?.variants[0];
     if (!p || !v || !sValue.trim()) return;
     if (serials.some((s) => s.serialNumber.toLowerCase() === sValue.trim().toLowerCase())) {
@@ -229,16 +239,35 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
               <ScanLine className="w-4 h-4 text-teal-700 dark:text-teal-400" />
               <span>جلسة الجرد الفعلي بالباركود أو الكاميرا ({currentBranch.name})</span>
             </h3>
-            {stocktakeLines.length > 0 && (
-              <button
-                type="button"
-                onClick={handlePostStocktakeVariance}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>ترحيل فروقات الجرد</span>
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {branchWhs.length > 0 && (
+                <select
+                  value={activeWh?.id || ''}
+                  onChange={(e) => {
+                    setSelectedWhId(e.target.value);
+                    setStocktakeLines([]);
+                  }}
+                  aria-label="المخزن المستهدف للجرد"
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 font-semibold"
+                >
+                  {branchWhs.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      المخزن: {w.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {stocktakeLines.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handlePostStocktakeVariance}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>ترحيل فروقات الجرد</span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -370,7 +399,7 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
               onChange={(e) => setBProductId(e.target.value)}
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2"
             >
-              {products.filter((p) => p.active).map((p) => (
+              {branchScopedProducts.map((p) => (
                 <option key={p.id} value={p.id}>{p.name}</option>
               ))}
             </select>
@@ -502,7 +531,7 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
             onChange={(e) => setSProductId(e.target.value)}
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2"
           >
-            {products.filter((p) => p.active).map((p) => (
+            {branchScopedProducts.map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>
             ))}
           </select>

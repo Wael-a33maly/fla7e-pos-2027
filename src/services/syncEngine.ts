@@ -14,20 +14,26 @@ export async function enqueueOfflineOperation(item: Omit<SyncQueueItem, 'id' | '
 }
 
 export async function getPendingSyncItems(tenantId: string): Promise<SyncQueueItem[]> {
-  return offlineDb.syncQueue
+  const rows = await offlineDb.syncQueue
     .where('tenantId')
     .equals(tenantId)
-    .filter((item) => item.status === 'pending' || item.status === 'failed')
+    .filter((item) => item.status === 'pending' || item.status === 'failed' || item.status === 'syncing')
     .toArray();
+  return rows.sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
 }
 
-export async function processSyncQueue(tenantId: string): Promise<{
+export async function processSyncQueue(
+  tenantId: string,
+  extraHeaders?: Record<string, string>
+): Promise<{
   syncedCount: number;
   duplicateCount: number;
   failedCount: number;
   conflicts: ConflictRecord[];
   syncedInvoices: Invoice[];
   updatedShifts: Shift[];
+  sessionReplaced?: boolean;
+  activeDeviceLabel?: string;
   errorMessage?: string;
 }> {
   const pending = await getPendingSyncItems(tenantId);
@@ -53,6 +59,7 @@ export async function processSyncQueue(tenantId: string): Promise<{
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...(extraHeaders || {}),
         'X-Tenant-ID': tenantId,
       },
       body: JSON.stringify({
@@ -65,6 +72,28 @@ export async function processSyncQueue(tenantId: string): Promise<{
         })),
       }),
     });
+
+    if (res.status === 401) {
+      const errJson = (await res.json().catch(() => ({}))) as { code?: string; activeDeviceLabel?: string; message?: string };
+      for (const item of pending) {
+        if (item.id) {
+          await offlineDb.syncQueue.update(item.id, { status: 'pending', lastError: errJson.message || 'SESSION_REPLACED' });
+        }
+      }
+      if (errJson?.code === 'SESSION_REPLACED') {
+        return {
+          syncedCount: 0,
+          duplicateCount: 0,
+          failedCount: pending.length,
+          conflicts: [],
+          syncedInvoices: [],
+          updatedShifts: [],
+          sessionReplaced: true,
+          activeDeviceLabel: errJson.activeDeviceLabel,
+        };
+      }
+      throw new Error(errJson?.message || 'HTTP 401');
+    }
 
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
@@ -92,6 +121,27 @@ export async function processSyncQueue(tenantId: string): Promise<{
           }
         }
       }
+    }
+
+    // Prune older synced queue items (keep most recent 40 per tenant) so IndexedDB stays fast
+    try {
+      const syncedRows = await offlineDb.syncQueue
+        .where('tenantId')
+        .equals(tenantId)
+        .filter((r) => r.status === 'synced')
+        .toArray();
+      if (syncedRows.length > 40) {
+        const sortedOldFirst = syncedRows.sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
+        const toDeleteIds = sortedOldFirst
+          .slice(0, syncedRows.length - 40)
+          .map((r) => r.id)
+          .filter((id): id is number => typeof id === 'number');
+        if (toDeleteIds.length) {
+          await offlineDb.syncQueue.bulkDelete(toDeleteIds);
+        }
+      }
+    } catch {
+      // ignore pruning error
     }
 
     return {

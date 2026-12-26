@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   Check,
@@ -18,6 +18,8 @@ import { exportCsv, usePos } from '../context/PosContext';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
 import { printDocument } from '../utils/print';
 import { computeVoucherSupplierApDelta } from '../utils/partyLedgerHelpers';
+import { CompanyDocumentHeader } from './CompanyDocumentHeader';
+import { PdfShareMenu } from './ui/PdfShareMenu';
 import { PreviewableStatementDoc, StatementDocPreviewModal } from './StatementDocPreviewModal';
 import { OpeningBalanceEditor, getOpeningBalanceTotal } from './ui/OpeningBalanceEditor';
 import type { OpeningBalanceInstallmentRow, OpeningBalanceMode } from '../types/pos';
@@ -42,6 +44,7 @@ export const SuppliersView: React.FC = () => {
     activeSubTab,
     setActiveSubTab,
     navigateTo,
+    notifyToast,
   } = usePos();
 
   const canManageSuppliers = can('suppliers.manage') || can('purchases.manage');
@@ -63,6 +66,7 @@ export const SuppliersView: React.FC = () => {
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [previewDoc, setPreviewDoc] = useState<PreviewableStatementDoc | null>(null);
+  const supStmtPrintRef = useRef<HTMLDivElement>(null);
 
   // Directory filters & sort
   const [supSearch, setSupSearch] = useState('');
@@ -882,6 +886,24 @@ export const SuppliersView: React.FC = () => {
                     <Download className="w-3.5 h-3.5" />
                     <span>تصدير CSV</span>
                   </button>
+                  <PdfShareMenu
+                    targetRef={supStmtPrintRef}
+                    filename={`supplier-statement-${supplierStatement.sup.name}`}
+                    title={`كشف حساب المورد ${supplierStatement.sup.name}`}
+                    shareText={[
+                      `${currentTenant.name} — كشف حساب المورد`,
+                      `المورد: ${supplierStatement.sup.name}`,
+                      `الرصيد الافتتاحي: ${formatMoney(supplierStatement.sup.openingBalance)}`,
+                      `إجمالي المشتريات: ${formatMoney(supplierStatement.sup.totalPurchases)}`,
+                      `مرتجعات المشتريات: ${formatMoney(supplierStatement.sup.totalReturns)}`,
+                      `إجمالي المسدد: ${formatMoney(supplierStatement.sup.totalPaid)}`,
+                      `الرصيد المستحق الحالي: ${formatMoney(supplierStatement.finalBalance)}`,
+                    ].join('\n')}
+                    phone={supplierStatement.sup.phone}
+                    format="a4"
+                    compact
+                    notify={notifyToast}
+                  />
                   <button
                     type="button"
                     onClick={() => printDocument()}
@@ -892,6 +914,32 @@ export const SuppliersView: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {/* Printable Supplier Statement Body */}
+              <div ref={supStmtPrintRef} className="space-y-4">
+                <div className="bg-white text-slate-900 border border-slate-200 rounded-xl p-4 space-y-2">
+                  <CompanyDocumentHeader
+                    tenant={currentTenant}
+                    compact
+                    subtitle={`كشف حساب المورد التفصيلي — ${supplierStatement.sup.name}`}
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 border-t border-slate-100 pt-2">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                      <span>المورد: <strong className="text-slate-900">{supplierStatement.sup.name}</strong></span>
+                      {supplierStatement.sup.phone && (
+                        <span>الهاتف: <strong className="tabular-nums text-slate-900" dir="ltr">{supplierStatement.sup.phone}</strong></span>
+                      )}
+                      {supplierStatement.sup.taxNumber && (
+                        <span>الرقم الضريبي: <strong className="tabular-nums text-slate-900">{supplierStatement.sup.taxNumber}</strong></span>
+                      )}
+                    </div>
+                    {(stmtDateFrom || stmtDateTo) && (
+                      <span className="tabular-nums">
+                        الفترة: {stmtDateFrom || 'البداية'} إلى {stmtDateTo || 'اليوم'}
+                      </span>
+                    )}
+                  </div>
+                </div>
 
               {/* Financial Summary Cards */}
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-xs">
@@ -1099,6 +1147,7 @@ export const SuppliersView: React.FC = () => {
                     )}
                   </tbody>
                 </table>
+              </div>
               </div>
             </div>
           )}

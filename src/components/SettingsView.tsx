@@ -13,6 +13,7 @@ import {
   Loader2,
   Lock,
   PackageCheck,
+  Palette,
   Plus,
   Printer,
   RefreshCw,
@@ -29,8 +30,9 @@ import { InvoicePaperSize, PrintPageMargins } from '../types/pos';
 import { formatDateTimeEn } from '../utils/formatters';
 import { SetupWizardView } from './SetupWizardView';
 import { AutoBackupPanel } from './settings/AutoBackupPanel';
+import { AppearanceSettingsPanel } from './settings/AppearanceSettingsPanel';
 
-type SettingsTabKey = 'company' | 'printing' | 'pos_sales' | 'hosting' | 'security';
+type SettingsTabKey = 'company' | 'appearance' | 'printing' | 'pos_sales' | 'hosting' | 'security';
 
 function resizeLogoToSquarePng(file: File, size = 512): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -86,6 +88,7 @@ export const SettingsView: React.FC = () => {
     navigateTo,
     activeSubTab,
     getAuthHeaders,
+    restoreTenantBackup,
   } = usePos();
 
   const canCompany = isSuperAdmin || can('settings.company') || can('settings.manage');
@@ -96,6 +99,7 @@ export const SettingsView: React.FC = () => {
 
   const availableTabs: { key: SettingsTabKey; label: string; icon: React.ComponentType<{ className?: string }>; allowed: boolean }[] = [
     { key: 'company', label: 'بيانات الشركة والشعار', icon: Building2, allowed: canCompany },
+    { key: 'appearance', label: 'المظهر والثيم', icon: Palette, allowed: canCompany || canInvoicing || canPayments || isSuperAdmin },
     { key: 'printing', label: 'الفواتير والورق والهوامش', icon: Printer, allowed: canInvoicing },
     { key: 'pos_sales', label: 'المبيعات وطرق الدفع', icon: CreditCard, allowed: canPayments },
     { key: 'hosting', label: 'حزمة الاستضافة وقاعدة البيانات', icon: PackageCheck, allowed: canHosting },
@@ -105,14 +109,14 @@ export const SettingsView: React.FC = () => {
   const visibleTabs = availableTabs.filter((t) => t.allowed);
 
   const [activeTab, setActiveTab] = useState<SettingsTabKey>(() => {
-    if (activeSubTab && ['company', 'printing', 'pos_sales', 'hosting', 'security'].includes(activeSubTab)) {
+    if (activeSubTab && ['company', 'appearance', 'printing', 'pos_sales', 'hosting', 'security'].includes(activeSubTab)) {
       return activeSubTab as SettingsTabKey;
     }
     return visibleTabs[0]?.key || 'company';
   });
 
   useEffect(() => {
-    if (activeSubTab && ['company', 'printing', 'pos_sales', 'hosting', 'security'].includes(activeSubTab)) {
+    if (activeSubTab && ['company', 'appearance', 'printing', 'pos_sales', 'hosting', 'security'].includes(activeSubTab)) {
       setActiveTab(activeSubTab as SettingsTabKey);
     }
   }, [activeSubTab]);
@@ -141,6 +145,21 @@ export const SettingsView: React.FC = () => {
     message: string;
     createdAt?: string | null;
     counts?: Record<string, number>;
+    rawPayload?: unknown;
+  } | null>(null);
+  const [confirmServerRestore, setConfirmServerRestore] = useState(false);
+  const [restoringServerBackup, setRestoringServerBackup] = useState(false);
+  const [dbHealth, setDbHealth] = useState<{
+    driver: string;
+    tableCount: number;
+    storeFileExists: boolean;
+    storeFileSizeBytes: number;
+    mysqlSync?: {
+      status: string;
+      lastSyncedAt: string | null;
+      lastError: string | null;
+      retryCount: number;
+    };
   } | null>(null);
   const [serverAuditLogs, setServerAuditLogs] = useState<
     Array<{
@@ -215,6 +234,13 @@ export const SettingsView: React.FC = () => {
   useEffect(() => {
     if (activeTab === 'security') {
       void loadAuditLogs('');
+    } else if (activeTab === 'hosting') {
+      fetch('/api/v1/db/health')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((json) => {
+          if (json?.success) setDbHealth(json);
+        })
+        .catch(() => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, currentTenant.id]);
@@ -267,12 +293,14 @@ export const SettingsView: React.FC = () => {
         });
         return;
       }
+      setConfirmServerRestore(false);
       setBackupVerifyResult({
         valid: Boolean(json.valid),
         checksumMatch: Boolean(json.checksumMatch),
         message: String(json.message || ''),
         createdAt: json.createdAt || null,
         counts: json.counts || undefined,
+        rawPayload: parsed,
       });
     } catch {
       setBackupVerifyResult({
@@ -412,6 +440,37 @@ export const SettingsView: React.FC = () => {
           </button>
         )}
       </div>
+
+      {/* In-page Segmented Tab Bar */}
+      {visibleTabs.length > 1 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 no-print">
+          {visibleTabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => {
+                  setActiveTab(tab.key);
+                  navigateTo('settings', tab.key);
+                }}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition-all ${
+                  active
+                    ? 'bg-teal-700 text-white border-teal-700 shadow-sm'
+                    : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* TAB: Appearance & Theme */}
+      {activeTab === 'appearance' && <AppearanceSettingsPanel />}
 
       {/* TAB 1: Company & Branding */}
       {activeTab === 'company' && (
@@ -1094,6 +1153,23 @@ export const SettingsView: React.FC = () => {
               </div>
             </label>
 
+            <label className="flex items-start gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.posShowQuickShortcuts !== false}
+                onChange={(e) => setForm({ ...form, posShowQuickShortcuts: e.target.checked })}
+                className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+              <div>
+                <div className="font-bold text-slate-900 dark:text-slate-100">
+                  إظهار شريط «اختصارات سريعة» في شاشة البيع
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  يعرض شريط وصول سريع أعلى الأصناف للأصناف المثبّتة بنجمة والأكثر مبيعاً، ويمكنك إلغاء تفعيله لتوفير مساحة عرض إضافية.
+                </div>
+              </div>
+            </label>
+
             <label className="flex items-start gap-3 p-3.5 rounded-xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/40 dark:bg-teal-950/20 cursor-pointer">
               <input
                 type="checkbox"
@@ -1242,10 +1318,34 @@ export const SettingsView: React.FC = () => {
               </div>
             </div>
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
-              <div className="text-slate-500 text-[11px]">محرك قاعدة البيانات الحالي</div>
-              <div className="font-bold font-mono-tabular mt-1 text-sm">
-                {(pkgInfo?.dbDriver || 'file').toUpperCase()} {pkgInfo?.nodeVersion ? `· Node ${pkgInfo.nodeVersion}` : ''}
+              <div className="text-slate-500 text-[11px]">محرك قاعدة البيانات والمزامنة</div>
+              <div className="font-bold font-mono-tabular mt-1 text-sm flex items-center justify-between gap-2">
+                <span>{(dbHealth?.driver || pkgInfo?.dbDriver || 'file').toUpperCase()} · {dbHealth?.tableCount || 38} جدول</span>
+                {dbHealth?.driver === 'mysql' ? (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-sans ${
+                      dbHealth.mysqlSync?.status === 'error'
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-emerald-100 text-emerald-700'
+                    }`}
+                  >
+                    {dbHealth.mysqlSync?.status === 'error'
+                      ? `تعذر المزامنة (${dbHealth.mysqlSync?.retryCount || 0})`
+                      : 'MySQL متزامن'}
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded text-[10px] font-sans bg-emerald-100 text-emerald-700">
+                    {dbHealth?.storeFileExists
+                      ? `ملف محلي (${Math.max(1, Math.round((dbHealth.storeFileSizeBytes || 0) / 1024))} KB)`
+                      : 'نشط'}
+                  </span>
+                )}
               </div>
+              {dbHealth?.mysqlSync?.lastError && (
+                <div className="text-[10px] text-rose-600 mt-1 truncate" title={dbHealth.mysqlSync.lastError}>
+                  {dbHealth.mysqlSync.lastError}
+                </div>
+              )}
             </div>
           </div>
 
@@ -1257,10 +1357,10 @@ export const SettingsView: React.FC = () => {
                 </div>
                 <div>
                   <h4 className="font-black text-sm text-slate-900 dark:text-slate-100">
-                    النسخ الاحتياطي والتحقق من سلامة البيانات
+                    النسخ الاحتياطي والتحقق والاستعادة الكاملة
                   </h4>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    صدّر بيانات الشركة بصيغة JSON موقّعة ببصمة SHA-256، أو تحقّق من سلامة أي ملف نسخة احتياطية قبل الاستعادة.
+                    صدّر بيانات الشركة بصيغة JSON موقّعة ببصمة SHA-256، أو تحقّق من ملف النسخة الاحتياطية ثم نفّذ الاستعادة على الخادم.
                   </p>
                 </div>
               </div>
@@ -1282,7 +1382,7 @@ export const SettingsView: React.FC = () => {
                   className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-bold flex items-center gap-2 disabled:opacity-60"
                 >
                   {verifyingBackup ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-                  <span>التحقق من ملف نسخة</span>
+                  <span>فحص / استعادة نسخة (.JSON)</span>
                 </button>
                 <button
                   type="button"
@@ -1298,19 +1398,51 @@ export const SettingsView: React.FC = () => {
 
             {backupVerifyResult && (
               <div
-                className={`p-4 rounded-xl border text-xs space-y-2 ${
+                className={`p-4 rounded-xl border text-xs space-y-2.5 ${
                   backupVerifyResult.valid
                     ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300'
                     : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300'
                 }`}
               >
-                <div className="flex items-center gap-2 font-bold">
-                  {backupVerifyResult.valid ? (
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  ) : (
-                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-bold">
+                    {backupVerifyResult.valid ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>{backupVerifyResult.message}</span>
+                  </div>
+                  {backupVerifyResult.valid && backupVerifyResult.rawPayload != null && (
+                    <button
+                      type="button"
+                      disabled={restoringServerBackup}
+                      onClick={async () => {
+                        if (!confirmServerRestore) {
+                          setConfirmServerRestore(true);
+                          return;
+                        }
+                        setRestoringServerBackup(true);
+                        const res = await restoreTenantBackup(backupVerifyResult.rawPayload);
+                        setRestoringServerBackup(false);
+                        if (!res.ok) {
+                          notifyToast('error', res.message);
+                        } else {
+                          setBackupVerifyResult(null);
+                          setConfirmServerRestore(false);
+                        }
+                      }}
+                      className={`px-3.5 py-1.5 rounded-lg text-white font-bold transition-colors disabled:opacity-60 ${
+                        confirmServerRestore ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-700 hover:bg-emerald-800'
+                      }`}
+                    >
+                      {restoringServerBackup
+                        ? 'جارٍ الاستعادة...'
+                        : confirmServerRestore
+                        ? 'تأكيد استبدال البيانات الحالية الآن'
+                        : 'استعادة هذه النسخة على الخادم'}
+                    </button>
                   )}
-                  <span>{backupVerifyResult.message}</span>
                 </div>
                 {backupVerifyResult.counts && (
                   <div className="flex flex-wrap gap-3 text-[11px] tabular-nums">
@@ -1319,6 +1451,7 @@ export const SettingsView: React.FC = () => {
                     <span>العملاء: {backupVerifyResult.counts.customers ?? 0}</span>
                     <span>الفواتير: {backupVerifyResult.counts.invoices ?? 0}</span>
                     <span>الورديات: {backupVerifyResult.counts.shifts ?? 0}</span>
+                    <span>أوامر الشراء: {backupVerifyResult.counts.purchaseOrders ?? 0}</span>
                     <span>طلبات المتجر: {backupVerifyResult.counts.storeOrders ?? 0}</span>
                   </div>
                 )}

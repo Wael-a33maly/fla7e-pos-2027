@@ -14,6 +14,7 @@ import {
   SalesRep,
   Tenant,
 } from '../types/pos';
+import { isTaxEnabled } from '../utils/accountingCore';
 import { formatDateTimeEn } from '../utils/formatters';
 import { numberToArabicTafqeet } from '../utils/tafqeetAr';
 import { BarcodeSvg } from './BarcodeSvg';
@@ -209,7 +210,7 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
               <span className="tabular-nums">-{fmtMoney(invoice.discount)}</span>
             </div>
           )}
-          {invoice.tax > 0 && (
+          {isTaxEnabled(tenant.settings) && Math.abs(invoice.tax) > 0.0001 && (
             <div className="flex justify-between text-slate-600">
               <span>الضريبة:</span>
               <span className="tabular-nums">{fmtMoney(invoice.tax)}</span>
@@ -506,24 +507,31 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
 
       {/* 5. Totals Footer + Arabic Tafqeet */}
       <div className="relative border border-slate-300 rounded-lg overflow-hidden text-xs">
-        <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-x-reverse divide-slate-200 bg-slate-50">
-          <div className="p-2.5 flex items-center justify-between">
-            <span className="text-slate-500">المجموع الفرعي:</span>
-            <span className="tabular-nums font-semibold">{fmtMoney(invoice.subtotal)}</span>
-          </div>
-          <div className="p-2.5 flex items-center justify-between">
-            <span className="text-slate-500">الخصم:</span>
-            <span className="tabular-nums font-semibold">{fmtMoney(invoice.discount)}</span>
-          </div>
-          <div className="p-2.5 flex items-center justify-between">
-            <span className="text-slate-500">الضريبة:</span>
-            <span className="tabular-nums font-semibold">{fmtMoney(invoice.tax)}</span>
-          </div>
-          <div className="p-2.5 flex items-center justify-between font-extrabold" style={{ color: accent }}>
-            <span>الإجمالي:</span>
-            <span className="tabular-nums text-sm">{fmtMoney(invoice.netTotal)}</span>
-          </div>
-        </div>
+        {(() => {
+          const showA4Tax = isTaxEnabled(tenant.settings) && Math.abs(invoice.tax) > 0.0001;
+          return (
+            <div className={`grid grid-cols-2 ${showA4Tax ? 'sm:grid-cols-4' : 'sm:grid-cols-3'} divide-x divide-x-reverse divide-slate-200 bg-slate-50`}>
+              <div className="p-2.5 flex items-center justify-between">
+                <span className="text-slate-500">المجموع الفرعي:</span>
+                <span className="tabular-nums font-semibold">{fmtMoney(invoice.subtotal)}</span>
+              </div>
+              <div className="p-2.5 flex items-center justify-between">
+                <span className="text-slate-500">الخصم:</span>
+                <span className="tabular-nums font-semibold">{fmtMoney(invoice.discount)}</span>
+              </div>
+              {showA4Tax && (
+                <div className="p-2.5 flex items-center justify-between">
+                  <span className="text-slate-500">الضريبة:</span>
+                  <span className="tabular-nums font-semibold">{fmtMoney(invoice.tax)}</span>
+                </div>
+              )}
+              <div className="p-2.5 flex items-center justify-between font-extrabold" style={{ color: accent }}>
+                <span>الإجمالي:</span>
+                <span className="tabular-nums text-sm">{fmtMoney(invoice.netTotal)}</span>
+              </div>
+            </div>
+          );
+        })()}
         <div className="border-t border-slate-200 px-3 py-2.5 bg-white flex flex-wrap items-center gap-2">
           <span className="font-bold text-slate-700">التفقيط (المبلغ كتابةً):</span>
           <span className="font-extrabold text-slate-900">{arabicTafqeet}</span>

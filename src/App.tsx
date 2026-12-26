@@ -1,18 +1,26 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { registerSW } from 'virtual:pwa-register';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { LoginModal } from './components/LoginModal';
-import { PosTerminalView } from './components/PosTerminalView';
 import { SidebarNav } from './components/SidebarNav';
 import { TopStatusBar } from './components/TopStatusBar';
-import { BellRing } from 'lucide-react';
+import { BellRing, LayoutDashboard, Menu, Package, Receipt, ShoppingCart } from 'lucide-react';
 import { ViewSkeleton } from './components/ui/SharedUi';
 import { PosProvider, usePos } from './context/PosContext';
 import { readStorageString, writeStorageString } from './utils/storage';
 import { startContinuousOrderAlert } from './utils/storeHelpers';
-import { GlobalCommandPalette } from './components/GlobalCommandPalette';
+import { GlobalSearchableSelect } from './components/ui/GlobalSearchableSelect';
+import { FiscalYearSwitcherBar } from './components/accounting/FiscalYearSwitcherBar';
 
-// Route-level code splitting: keeps /store and POS fast and lightweight
+// Route-level code splitting: keeps /store, /login, and initial workspace load fast
+const LoginModal = lazy(() =>
+  import('./components/LoginModal').then((m) => ({ default: m.LoginModal }))
+);
+const PosTerminalView = lazy(() =>
+  import('./components/PosTerminalView').then((m) => ({ default: m.PosTerminalView }))
+);
+const GlobalCommandPalette = lazy(() =>
+  import('./components/GlobalCommandPalette').then((m) => ({ default: m.GlobalCommandPalette }))
+);
 const DashboardView = lazy(() =>
   import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
 );
@@ -103,6 +111,12 @@ const AuditLogView = lazy(() =>
 const CustomerDisplayView = lazy(() =>
   import('./components/CustomerDisplayView').then((m) => ({ default: m.CustomerDisplayView }))
 );
+const DriversSystemView = lazy(() =>
+  import('./components/drivers/DriversSystemView').then((m) => ({ default: m.DriversSystemView }))
+);
+const DriverPortalView = lazy(() =>
+  import('./components/drivers/DriverPortalView').then((m) => ({ default: m.DriverPortalView }))
+);
 
 const ViewLoadingFallback: React.FC = () => <ViewSkeleton />;
 
@@ -119,21 +133,32 @@ const WorkspaceShell: React.FC = () => {
     toasts,
     dismissToast,
     isLoggedIn,
+    currentUser,
     currentTenant,
     storeSettings,
     unacceptedNewStoreOrdersCount,
+    can,
+    navigateTo,
   } = usePos();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
+  const [commandEverOpened, setCommandEverOpened] = useState(false);
   const [serverInstalled, setServerInstalled] = useState<boolean | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => readStorageString('mizan_sidebar_collapsed') === '1'
   );
 
   useEffect(() => {
+    if (commandOpen) {
+      setCommandEverOpened(true);
+    }
+  }, [commandOpen]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setCommandEverOpened(true);
         setCommandOpen((prev) => !prev);
       }
     };
@@ -293,6 +318,10 @@ const WorkspaceShell: React.FC = () => {
         return <PrintTemplatesView />;
       case 'store_admin':
         return <StoreAdminView />;
+      case 'drivers':
+        return <DriversSystemView />;
+      case 'driver_portal':
+        return <DriverPortalView />;
       case 'quotations':
         return <QuotationsView />;
       case 'loyalty':
@@ -310,6 +339,7 @@ const WorkspaceShell: React.FC = () => {
     }
   };
 
+  const isDriverOnly = isLoggedIn && currentUser.role === 'driver';
   const isPosScreen = activeTab === 'pos';
 
   if (serverInstalled === false) {
@@ -326,12 +356,24 @@ const WorkspaceShell: React.FC = () => {
     );
   }
 
-  return (
-    <div className="h-screen h-dvh w-screen flex overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Elegant Login Screen if user is not logged in */}
-      {!isLoggedIn && <LoginModal onSuccess={() => {}} />}
+  const mobileNavItems = [
+    { id: 'dashboard', label: 'الرئيسية', tab: 'dashboard' as const, icon: LayoutDashboard, show: true },
+    { id: 'pos', label: 'البيع POS', tab: 'pos' as const, icon: ShoppingCart, show: can('pos.sell') },
+    { id: 'catalog', label: 'المنتجات', tab: 'catalog' as const, icon: Package, show: can('catalog.manage') },
+    { id: 'invoices', label: 'الفواتير', tab: 'invoices' as const, icon: Receipt, show: can('invoice.view') },
+  ].filter((item) => item.show);
+  const showMobileBottomNav = !isPosScreen && !isDriverOnly;
 
-      {!isPosScreen && (
+  return (
+    <div className="ui-app-canvas h-screen h-dvh w-full flex overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      {/* Elegant Login Screen if user is not logged in */}
+      {!isLoggedIn && (
+        <Suspense fallback={null}>
+          <LoginModal onSuccess={() => {}} />
+        </Suspense>
+      )}
+
+      {!isPosScreen && !isDriverOnly && (
         <SidebarNav
           mobileOpen={mobileMenuOpen}
           onCloseMobile={() => setMobileMenuOpen(false)}
@@ -340,15 +382,18 @@ const WorkspaceShell: React.FC = () => {
         />
       )}
 
-      {/* Main Workspace Area with independent scroll */}
-      <div className="flex-1 flex flex-col h-full min-w-0 overflow-y-auto">
-        <TopStatusBar
-          onToggleMobileMenu={() => setMobileMenuOpen(true)}
-          onOpenCommandPalette={() => setCommandOpen(true)}
-        />
+      {/* Main Workspace Area with independent scroll (full-viewport dual-pane on desktop POS) */}
+      <div className={`flex-1 flex flex-col h-full min-w-0 ${isPosScreen ? 'overflow-y-auto lg:overflow-hidden' : 'overflow-y-auto'}`}>
+        {!isPosScreen && (
+          <TopStatusBar
+            onToggleMobileMenu={() => setMobileMenuOpen(true)}
+            onOpenCommandPalette={() => setCommandOpen(true)}
+          />
+        )}
+        <FiscalYearSwitcherBar />
         {unacceptedNewStoreOrdersCount > 0 && (
-          <div className="no-print px-3 sm:px-4 lg:px-6 pt-2.5">
-            <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-500 text-slate-950 px-4 py-2.5 shadow-md">
+          <div className={`no-print ${isPosScreen ? 'px-2 sm:px-2.5 lg:px-3 pt-2' : 'px-3 sm:px-4 lg:px-6 pt-2.5'}`}>
+            <div className={`${isPosScreen ? 'max-w-none' : 'max-w-[1600px]'} mx-auto flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-500 text-slate-950 px-4 py-2.5 shadow-md`}>
               <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold">
                 <BellRing className="w-4 h-4 animate-bounce shrink-0" />
                 <span>
@@ -379,16 +424,57 @@ const WorkspaceShell: React.FC = () => {
             </div>
           </div>
         )}
-        <main className={`flex-1 w-full mx-auto ${isPosScreen ? 'p-2.5 sm:p-3 lg:p-4 max-w-[1800px]' : 'p-3 sm:p-4 lg:p-6 max-w-[1600px]'}`}>
-          <Suspense fallback={<ViewLoadingFallback />}>{renderTab()}</Suspense>
+        <main className={`flex-1 w-full mx-auto ${isPosScreen ? 'p-2 sm:p-2.5 lg:p-3 max-w-none flex flex-col lg:h-full lg:min-h-0' : `p-3 sm:p-4 lg:p-6 max-w-[1600px] ${showMobileBottomNav ? 'pb-20 lg:pb-6' : ''}`}`}>
+          <Suspense fallback={<ViewLoadingFallback />}>{isDriverOnly ? <DriverPortalView /> : renderTab()}</Suspense>
         </main>
       </div>
+
+      {/* Mobile & Tablet Thumb-Zone Bottom Navigation Bar (like Storefront) */}
+      {showMobileBottomNav && (
+        <nav
+          aria-label="التنقل السريع"
+          className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] pb-[env(safe-area-inset-bottom)] no-print"
+        >
+          <div
+            className="grid h-14 px-1"
+            style={{ gridTemplateColumns: `repeat(${mobileNavItems.length + 1}, minmax(0, 1fr))` }}
+          >
+            {mobileNavItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.tab;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigateTo(item.tab, null)}
+                  className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition-colors ${
+                    isActive
+                      ? 'text-teal-700 dark:text-teal-400'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-5 h-5" />
+                  <span className="truncate max-w-full px-0.5">{item.label}</span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+            >
+              <Menu className="w-5 h-5" />
+              <span>القائمة</span>
+            </button>
+          </div>
+        </nav>
+      )}
 
       {/* Toast Stack */}
       <div
         role="status"
         aria-live="polite"
-        className="fixed bottom-4 left-3 right-3 sm:left-4 sm:right-auto z-50 space-y-2 sm:max-w-sm no-print"
+        className={`fixed ${showMobileBottomNav ? 'bottom-16 lg:bottom-4' : 'bottom-4'} left-3 right-3 sm:left-4 sm:right-auto z-50 space-y-2 sm:max-w-sm no-print`}
       >
         {toasts.map((t) => (
           <button
@@ -396,14 +482,14 @@ const WorkspaceShell: React.FC = () => {
             key={t.id}
             onClick={() => dismissToast(t.id)}
             aria-label={`إغلاق التنبيه: ${t.text}`}
-            className={`w-full text-right cursor-pointer rounded-xl px-4 py-3 text-xs font-semibold shadow-lg border transition-all ${
+            className={`ui-glass-toast w-full text-right cursor-pointer rounded-xl px-4 py-3 text-xs font-semibold shadow-lg border transition-all ${
               t.type === 'success'
-                ? 'bg-emerald-900 text-white border-emerald-700'
+                ? 'bg-emerald-900/90 text-white border-emerald-700/80'
                 : t.type === 'error'
-                ? 'bg-rose-900 text-white border-rose-700'
+                ? 'bg-rose-900/90 text-white border-rose-700/80'
                 : t.type === 'warning'
-                ? 'bg-amber-800 text-white border-amber-600'
-                : 'bg-slate-900 text-white border-slate-700'
+                ? 'bg-amber-800/90 text-white border-amber-600/80'
+                : 'bg-slate-900/90 text-white border-slate-700/80'
             }`}
           >
             {t.text}
@@ -412,7 +498,11 @@ const WorkspaceShell: React.FC = () => {
       </div>
 
       {/* Global Command Palette (Ctrl+K) */}
-      <GlobalCommandPalette open={commandOpen} onClose={() => setCommandOpen(false)} />
+      {commandEverOpened && (
+        <Suspense fallback={null}>
+          <GlobalCommandPalette open={commandOpen} onClose={() => setCommandOpen(false)} />
+        </Suspense>
+      )}
     </div>
   );
 };
@@ -448,6 +538,7 @@ export default function App() {
         <Suspense fallback={<ViewLoadingFallback />}>
           <CustomerDisplayView />
         </Suspense>
+        <GlobalSearchableSelect />
       </ErrorBoundary>
     );
   }
@@ -458,6 +549,7 @@ export default function App() {
         <Suspense fallback={<ViewLoadingFallback />}>
           <StorefrontView />
         </Suspense>
+        <GlobalSearchableSelect />
       </ErrorBoundary>
     );
   }
@@ -469,6 +561,7 @@ export default function App() {
           <WorkspaceShell />
         </ErrorBoundary>
       </PosProvider>
+      <GlobalSearchableSelect />
     </ErrorBoundary>
   );
 }

@@ -1,6 +1,52 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Map Tailwind teal scale dynamically to the active user accent palette so all existing
+   views, buttons, badges, inputs, and active navigation items live-update safely. */
+@theme inline {
+  --color-teal-50: var(--ui-accent-50, #edf5f4);
+  --color-teal-100: var(--ui-accent-100, #d8eae8);
+  --color-teal-200: var(--ui-accent-200, #b3d5d1);
+  --color-teal-300: var(--ui-accent-300, #76b8b2);
+  --color-teal-400: var(--ui-accent-400, #4b9c95);
+  --color-teal-500: var(--ui-accent-500, #2b7f78);
+  --color-teal-600: var(--ui-accent-600, #16665f);
+  --color-teal-700: var(--ui-accent-700, #0b4f4a);
+  --color-teal-800: var(--ui-accent-800, #093e3b);
+  --color-teal-900: var(--ui-accent-900, #082e2e);
+  --color-teal-950: var(--ui-accent-950, #071e20);
+}
+
+:root {
+  --ui-accent-50: #edf5f4;
+  --ui-accent-100: #d8eae8;
+  --ui-accent-200: #b3d5d1;
+  --ui-accent-300: #76b8b2;
+  --ui-accent-400: #4b9c95;
+  --ui-accent-500: #2b7f78;
+  --ui-accent-600: #16665f;
+  --ui-accent-700: #0b4f4a;
+  --ui-accent-800: #093e3b;
+  --ui-accent-900: #082e2e;
+  --ui-accent-950: #071e20;
+  --ui-accent-rgb: 11 79 74;
+  --ui-accent-glow-rgb: 75 156 149;
+
+  --ui-font-sans: 'IBM Plex Sans Arabic', 'Cairo', 'Tajawal', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+
+  --ui-radius-btn: 12px;
+  --ui-radius-card: 18px;
+  --ui-radius-modal: 24px;
+  --ui-radius-input: 11px;
+  --ui-radius-nav: 11px;
+
+  --ui-glass-blur: 20px;
+  --ui-glass-saturate: 165%;
+  --ui-glass-surface-alpha: 0.76;
+  --ui-glass-chrome-alpha: 0.70;
+  --ui-glass-rim-alpha: 0.84;
+}
+
 @layer base {
   html,
   body {
@@ -10,7 +56,7 @@
   }
 
   body {
-    font-family: 'Cairo', 'Tajawal', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-family: var(--ui-font-sans);
   }
 
   button,
@@ -44,7 +90,7 @@
   input:focus-visible,
   select:focus-visible,
   textarea:focus-visible {
-    outline: 2px solid rgb(15 118 110 / 0.55);
+    outline: 2px solid rgb(var(--ui-accent-rgb) / 0.52);
     outline-offset: 2px;
   }
 
@@ -62,6 +108,666 @@
 
   .no-scrollbar::-webkit-scrollbar {
     display: none;
+  }
+
+  .overflow-x-auto,
+  .overflow-auto {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
+}
+
+@media screen and (max-width: 1023px) {
+  .ui-app-canvas {
+    background-attachment: scroll !important;
+  }
+}
+
+/* =========================================================================
+   SCREEN-ONLY DUAL DESIGN SYSTEM:
+   1. ios27_glass  — Liquid Glass shell chrome, specular rims, crisp data
+   2. sharp_erp    — Architectural paper-gray canvas, flat hairline precision
+   All print output is explicitly isolated under @media print below.
+   ========================================================================= */
+@media screen {
+  /* ---- iOS 27 LIQUID GLASS CANVAS ---- */
+  html[data-ui-theme="ios27_glass"] .ui-app-canvas {
+    background-color: #eef2f6;
+    background-image:
+      radial-gradient(64rem 42rem at 92% -6%, rgb(var(--ui-accent-glow-rgb) / 0.14), transparent 58%),
+      radial-gradient(50rem 36rem at 4% 102%, rgba(125, 165, 220, 0.16), transparent 55%),
+      radial-gradient(36rem 28rem at 45% 22%, rgba(255, 255, 255, 0.65), transparent 62%);
+    background-attachment: fixed;
+  }
+
+  html.dark[data-ui-theme="ios27_glass"] .ui-app-canvas {
+    background-color: #090e16;
+    background-image:
+      radial-gradient(60rem 40rem at 90% -8%, rgb(var(--ui-accent-rgb) / 0.34), transparent 60%),
+      radial-gradient(48rem 36rem at 6% 104%, rgba(30, 58, 95, 0.30), transparent 56%),
+      linear-gradient(180deg, rgba(15, 23, 42, 0.45) 0%, rgba(9, 14, 22, 0.92) 100%);
+    background-attachment: fixed;
+  }
+
+  /* ---- SHARP OPERATIONAL ERP CANVAS ---- */
+  html[data-ui-theme="sharp_erp"] .ui-app-canvas {
+    background-color: #f3f5f8;
+    background-image: none;
+  }
+
+  html.dark[data-ui-theme="sharp_erp"] .ui-app-canvas {
+    background-color: #0d121a;
+    background-image: none;
+  }
+
+  /* ---- TOPBAR ---- */
+  html[data-ui-theme="ios27_glass"] .ui-glass-topbar {
+    background-color: rgba(255, 255, 255, var(--ui-glass-chrome-alpha));
+    backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    -webkit-backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+    box-shadow:
+      inset 0 -1px 0 rgba(255, 255, 255, 0.45),
+      0 1px 0 rgba(15, 23, 42, 0.03),
+      0 8px 28px -18px rgba(15, 23, 42, 0.25);
+  }
+
+  html.dark[data-ui-theme="ios27_glass"] .ui-glass-topbar {
+    background-color: rgba(15, 23, 38, var(--ui-glass-chrome-alpha));
+    backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    -webkit-backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.06),
+      0 10px 30px -18px rgba(0, 0, 0, 0.72);
+  }
+
+  html[data-ui-theme="sharp_erp"] .ui-glass-topbar {
+    background-color: #ffffff;
+    border-bottom: 1px solid #d8dee7;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  }
+
+  html.dark[data-ui-theme="sharp_erp"] .ui-glass-topbar {
+    background-color: #121822;
+    border-bottom: 1px solid #242f40;
+    box-shadow: none;
+  }
+
+  /* ---- LIQUID GLASS MODAL / POPOVER / FLYOUT / TOAST ---- */
+  html[data-ui-theme="ios27_glass"] .ui-glass-modal {
+    background-color: rgba(255, 255, 255, min(0.92, calc(var(--ui-glass-surface-alpha) + 0.14)));
+    backdrop-filter: blur(calc(var(--ui-glass-blur) + 6px)) saturate(var(--ui-glass-saturate));
+    -webkit-backdrop-filter: blur(calc(var(--ui-glass-blur) + 6px)) saturate(var(--ui-glass-saturate));
+    border: 1px solid rgba(255, 255, 255, var(--ui-glass-rim-alpha));
+    border-radius: var(--ui-radius-modal);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.92),
+      0 24px 60px -20px rgba(15, 23, 42, 0.28),
+      0 0 0 1px rgba(15, 23, 42, 0.07);
+  }
+
+  html.dark[data-ui-theme="ios27_glass"] .ui-glass-modal {
+    background-color: rgba(16, 24, 38, 0.88);
+    backdrop-filter: blur(calc(var(--ui-glass-blur) + 6px)) saturate(var(--ui-glass-saturate));
+    -webkit-backdrop-filter: blur(calc(var(--ui-glass-blur) + 6px)) saturate(var(--ui-glass-saturate));
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: var(--ui-radius-modal);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.12),
+      0 28px 70px -20px rgba(0, 0, 0, 0.72);
+  }
+
+  html[data-ui-theme="sharp_erp"] .ui-glass-modal {
+    background-color: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: var(--ui-radius-modal);
+    box-shadow: 0 16px 36px -14px rgba(15, 23, 42, 0.18);
+  }
+
+  html.dark[data-ui-theme="sharp_erp"] .ui-glass-modal {
+    background-color: #141b26;
+    border: 1px solid #2b374b;
+    border-radius: var(--ui-radius-modal);
+    box-shadow: 0 20px 44px -16px rgba(0, 0, 0, 0.65);
+  }
+
+  html[data-ui-theme="ios27_glass"] .ui-glass-popover {
+    background-color: rgba(255, 255, 255, 0.86);
+    backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    -webkit-backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    border: 1px solid rgba(15, 23, 42, 0.08);
+    border-radius: var(--ui-radius-card);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.88),
+      0 18px 42px -14px rgba(15, 23, 42, 0.24);
+  }
+
+  html.dark[data-ui-theme="ios27_glass"] .ui-glass-popover {
+    background-color: rgba(16, 24, 38, 0.86);
+    backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    -webkit-backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: var(--ui-radius-card);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.1),
+      0 18px 44px -14px rgba(0, 0, 0, 0.68);
+  }
+
+  html[data-ui-theme="sharp_erp"] .ui-glass-popover {
+    border-radius: var(--ui-radius-card);
+    box-shadow: 0 10px 26px -10px rgba(15, 23, 42, 0.16);
+  }
+
+  html[data-ui-theme="ios27_glass"] .ui-glass-toast {
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    border-radius: var(--ui-radius-btn);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.18),
+      0 16px 36px -12px rgba(0, 0, 0, 0.36);
+  }
+
+  /* ---- GLOBAL MAIN-WORKSPACE CARD ELEVATION & PRECISION ---- */
+  html[data-ui-theme="ios27_glass"] main .bg-white.border:not(input):not(select):not(textarea):not(button):not(.absolute):not(.fixed),
+  html[data-ui-theme="ios27_glass"] .ui-surface-card {
+    background-color: rgba(255, 255, 255, var(--ui-glass-surface-alpha));
+    backdrop-filter: blur(10px) saturate(135%);
+    -webkit-backdrop-filter: blur(10px) saturate(135%);
+    border-color: rgba(15, 23, 42, 0.085);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, var(--ui-glass-rim-alpha)),
+      0 1px 2px rgba(15, 23, 42, 0.03),
+      0 8px 24px -16px rgba(15, 23, 42, 0.16);
+  }
+
+  html.dark[data-ui-theme="ios27_glass"] main .dark\:bg-slate-900.border:not(input):not(select):not(textarea):not(button):not(.absolute):not(.fixed),
+  html.dark[data-ui-theme="ios27_glass"] .ui-surface-card {
+    background-color: rgba(17, 24, 39, var(--ui-glass-surface-alpha));
+    backdrop-filter: blur(10px) saturate(135%);
+    -webkit-backdrop-filter: blur(10px) saturate(135%);
+    border-color: rgba(255, 255, 255, 0.085);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.07),
+      0 10px 28px -18px rgba(0, 0, 0, 0.6);
+  }
+
+  /* Keep floating dropdowns/autocompletes inside cards crisp & opaque above sibling cards */
+  main :is(.absolute, .fixed).bg-white.border {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  /* Always render Z-Report print preview (details & shift close) on a pure crisp white canvas regardless of active theme or dark mode */
+  html[data-ui-theme] .zreport-preview-surface,
+  html.dark[data-ui-theme] .zreport-preview-surface,
+  .zreport-preview-surface,
+  html[data-ui-theme] main .zreport-paper-sheet,
+  html.dark[data-ui-theme] main .zreport-paper-sheet,
+  html[data-ui-theme] .zreport-paper-sheet,
+  html.dark .zreport-paper-sheet,
+  .zreport-paper-sheet {
+    background-color: #ffffff !important;
+    background-image: none !important;
+    color: #0f172a !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  html[data-ui-theme] main .zreport-section-banner,
+  html.dark[data-ui-theme] main .zreport-section-banner,
+  .zreport-section-banner {
+    background-color: #000000 !important;
+    background-image: none !important;
+    color: #ffffff !important;
+    font-weight: 800 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* Elevate any non-sticky card or toolbar when focused or hosting an open dropdown menu.
+     Never override position: sticky (e.g. POS cart panel, storefront filter sidebar, sticky bars)! */
+  main :is(.ui-surface-card, .ui-stat-tile, .bg-white.border, .dark\:bg-slate-900.border):not(input):not(select):not(textarea):not(button):not(.absolute):not(.fixed):not(.sticky):not(.lg\:sticky):focus-within,
+  main :is(.ui-surface-card, .ui-stat-tile, .bg-white.border, .dark\:bg-slate-900.border):not(input):not(select):not(textarea):not(button):not(.absolute):not(.fixed):not(.sticky):not(.lg\:sticky):has([data-dropdown-open="true"]) {
+    position: relative;
+    z-index: 30;
+  }
+  main :is(.sticky, .lg\:sticky):has([data-dropdown-open="true"]) {
+    z-index: 30;
+  }
+
+  html[data-ui-theme="sharp_erp"] main .bg-white.border:not(input):not(select):not(textarea):not(button):not(.absolute):not(.fixed),
+  html[data-ui-theme="sharp_erp"] .ui-surface-card {
+    background-color: #ffffff;
+    border-color: #dce2ea;
+    box-shadow: none;
+  }
+
+  html.dark[data-ui-theme="sharp_erp"] main .dark\:bg-slate-900.border:not(input):not(select):not(textarea):not(button):not(.absolute):not(.fixed),
+  html.dark[data-ui-theme="sharp_erp"] .ui-surface-card {
+    background-color: #141b25;
+    border-color: #263142;
+    box-shadow: none;
+  }
+
+  /* ---- EXECUTIVE DASHBOARD REFINED CARD PRIMITIVES ---- */
+  html[data-ui-theme="ios27_glass"] .ui-kpi-hero {
+    background:
+      linear-gradient(135deg, var(--ui-accent-700) 0%, var(--ui-accent-900) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: var(--ui-radius-card);
+    color: #ffffff;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.30),
+      0 14px 32px -16px rgb(var(--ui-accent-rgb) / 0.65);
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease;
+  }
+  html[data-ui-theme="ios27_glass"] .ui-kpi-hero:hover {
+    transform: translateY(-2px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.36),
+      0 18px 38px -16px rgb(var(--ui-accent-rgb) / 0.72);
+  }
+  html[data-ui-theme="sharp_erp"] .ui-kpi-hero {
+    background: var(--ui-accent-800);
+    border: 1px solid var(--ui-accent-900);
+    border-radius: var(--ui-radius-card);
+    color: #ffffff;
+    box-shadow: none;
+    transition: background-color 140ms ease;
+  }
+  html[data-ui-theme="sharp_erp"] .ui-kpi-hero:hover {
+    background: var(--ui-accent-700);
+  }
+
+  html[data-ui-theme="ios27_glass"] .ui-stat-tile {
+    background-color: rgba(255, 255, 255, var(--ui-glass-surface-alpha));
+    backdrop-filter: blur(12px) saturate(140%);
+    -webkit-backdrop-filter: blur(12px) saturate(140%);
+    border: 1px solid rgba(15, 23, 42, 0.085);
+    border-radius: calc(var(--ui-radius-card) - 2px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, var(--ui-glass-rim-alpha)),
+      0 4px 16px -12px rgba(15, 23, 42, 0.16);
+    transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, box-shadow 170ms ease;
+  }
+  html.dark[data-ui-theme="ios27_glass"] .ui-stat-tile {
+    background-color: rgba(17, 24, 39, var(--ui-glass-surface-alpha));
+    border-color: rgba(255, 255, 255, 0.09);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.075),
+      0 6px 20px -14px rgba(0, 0, 0, 0.65);
+  }
+  html[data-ui-theme="ios27_glass"] button.ui-stat-tile:hover,
+  html[data-ui-theme="ios27_glass"] .ui-stat-tile-interactive:hover {
+    transform: translateY(-1.5px);
+    border-color: rgb(var(--ui-accent-rgb) / 0.38);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.92),
+      0 10px 26px -14px rgb(var(--ui-accent-rgb) / 0.28);
+  }
+  html.dark[data-ui-theme="ios27_glass"] button.ui-stat-tile:hover,
+  html.dark[data-ui-theme="ios27_glass"] .ui-stat-tile-interactive:hover {
+    border-color: rgb(var(--ui-accent-glow-rgb) / 0.42);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.11),
+      0 12px 28px -14px rgba(0, 0, 0, 0.72);
+  }
+
+  html[data-ui-theme="sharp_erp"] .ui-stat-tile {
+    background-color: #ffffff;
+    border: 1px solid #dce2ea;
+    border-radius: calc(var(--ui-radius-card) - 2px);
+    box-shadow: none;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+  html.dark[data-ui-theme="sharp_erp"] .ui-stat-tile {
+    background-color: #141b25;
+    border-color: #263142;
+    box-shadow: none;
+  }
+  html[data-ui-theme="sharp_erp"] button.ui-stat-tile:hover,
+  html[data-ui-theme="sharp_erp"] .ui-stat-tile-interactive:hover {
+    border-color: var(--ui-accent-600);
+  }
+
+  html[data-ui-theme="ios27_glass"] .ui-entity-card {
+    background-color: rgba(255, 255, 255, 0.86);
+    border: 1px solid rgba(15, 23, 42, 0.085);
+    border-top: 3px solid var(--ui-accent-600);
+    border-radius: calc(var(--ui-radius-card) - 2px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.9),
+      0 8px 24px -18px rgba(15, 23, 42, 0.22);
+    transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, box-shadow 170ms ease;
+  }
+  html.dark[data-ui-theme="ios27_glass"] .ui-entity-card {
+    background-color: rgba(15, 23, 38, 0.82);
+    border-color: rgba(255, 255, 255, 0.09);
+    border-top: 3px solid var(--ui-accent-400);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.06),
+      0 10px 26px -18px rgba(0, 0, 0, 0.65);
+  }
+  html[data-ui-theme="ios27_glass"] .ui-entity-card:hover {
+    transform: translateY(-2px);
+    border-color: rgb(var(--ui-accent-rgb) / 0.35);
+    border-top-color: var(--ui-accent-700);
+  }
+  html[data-ui-theme="sharp_erp"] .ui-entity-card {
+    background-color: #ffffff;
+    border: 1px solid #dce2ea;
+    border-top: 3px solid var(--ui-accent-700);
+    border-radius: calc(var(--ui-radius-card) - 2px);
+    box-shadow: none;
+    transition: border-color 140ms ease;
+  }
+  html.dark[data-ui-theme="sharp_erp"] .ui-entity-card {
+    background-color: #121822;
+    border-color: #263142;
+    border-top: 3px solid var(--ui-accent-500);
+  }
+  html[data-ui-theme="sharp_erp"] .ui-entity-card:hover {
+    border-color: var(--ui-accent-600);
+  }
+  .ui-entity-card[data-inactive="true"] {
+    border-top-color: #94a3b8 !important;
+  }
+
+  /* Keep nested inputs & white control surfaces solid for razor-sharp readability */
+  main input.bg-white,
+  main select.bg-white,
+  main textarea.bg-white {
+    background-color: rgba(255, 255, 255, 0.96) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  html.dark main input.dark\:bg-slate-950,
+  html.dark main select.dark\:bg-slate-950,
+  html.dark main textarea.dark\:bg-slate-950 {
+    background-color: rgba(9, 14, 22, 0.92) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  /* ---- RADIUS SCALE ADAPTATION ---- */
+  html[data-ui-theme] main .rounded-2xl {
+    border-radius: var(--ui-radius-card);
+  }
+  html[data-ui-theme] main .rounded-xl {
+    border-radius: calc(var(--ui-radius-card) - 4px);
+  }
+  html[data-ui-theme] main button.rounded-xl,
+  html[data-ui-theme] main button.rounded-lg,
+  html[data-ui-theme] main a.rounded-xl,
+  html[data-ui-theme] main a.rounded-lg,
+  html[data-ui-theme] header button.rounded-lg {
+    border-radius: var(--ui-radius-btn);
+  }
+  html[data-ui-theme] main input.rounded-lg,
+  html[data-ui-theme] main select.rounded-lg,
+  html[data-ui-theme] main textarea.rounded-lg {
+    border-radius: var(--ui-radius-input);
+  }
+
+  /* ---- TACTILE APPLE / ERP BUTTONS ---- */
+  html[data-ui-theme="ios27_glass"] main button.bg-teal-700,
+  html[data-ui-theme="ios27_glass"] header button.bg-teal-700,
+  html[data-ui-theme="ios27_glass"] .ui-btn-primary {
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0) 56%);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.28),
+      0 1px 2px rgba(15, 23, 42, 0.16),
+      0 6px 14px -8px rgb(var(--ui-accent-rgb) / 0.55);
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  html[data-ui-theme="ios27_glass"] main button.bg-teal-700:active:not(:disabled),
+  html[data-ui-theme="ios27_glass"] header button.bg-teal-700:active:not(:disabled),
+  html[data-ui-theme="ios27_glass"] .ui-btn-primary:active:not(:disabled) {
+    transform: scale(0.975);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.24);
+  }
+
+  html[data-ui-theme="sharp_erp"] main button.bg-teal-700,
+  html[data-ui-theme="sharp_erp"] header button.bg-teal-700,
+  html[data-ui-theme="sharp_erp"] .ui-btn-primary {
+    background-image: none;
+    box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.18);
+    transition: transform 120ms ease, background-color 120ms ease;
+  }
+
+  html[data-ui-theme="sharp_erp"] main button.bg-teal-700:active:not(:disabled),
+  html[data-ui-theme="sharp_erp"] header button.bg-teal-700:active:not(:disabled),
+  html[data-ui-theme="sharp_erp"] .ui-btn-primary:active:not(:disabled) {
+    transform: translateY(0.5px);
+  }
+
+  /* Keep POS terminal buttons & blocks completely rock-steady with zero layout or scale jitter */
+  html[data-ui-theme] .pos-workspace button:active:not(:disabled),
+  html[data-ui-theme] .pos-workspace [role="button"]:active:not([aria-disabled="true"]) {
+    transform: none !important;
+  }
+
+  /* Avoid expensive multi-layer backdrop blur and isolate paint/layout inside dense POS product grids */
+  .pos-product-grid > * {
+    contain: layout style;
+  }
+  html[data-ui-theme="ios27_glass"] main .pos-product-grid .bg-white.border,
+  html.dark[data-ui-theme="ios27_glass"] main .pos-product-grid .dark\:bg-slate-900.border {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  html[data-ui-theme="ios27_glass"] header button:not(.bg-teal-700):not(.bg-amber-600):not(.bg-emerald-50):not(.bg-amber-50):not(.bg-teal-50),
+  html[data-ui-theme="ios27_glass"] main button.border:not(.bg-teal-700):not(.bg-rose-600):not(.bg-emerald-600):not(.bg-amber-600) {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.52);
+  }
+
+  html.dark[data-ui-theme="ios27_glass"] header button:not(.bg-teal-700):not(.bg-amber-600),
+  html.dark[data-ui-theme="ios27_glass"] main button.border:not(.bg-teal-700):not(.bg-rose-600):not(.bg-emerald-600):not(.bg-amber-600) {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+
+  /* ---- DENSITY SCALES ---- */
+  html[data-ui-density="compact"] main table th,
+  html[data-ui-density="compact"] main table td {
+    padding-top: 0.32rem !important;
+    padding-bottom: 0.32rem !important;
+  }
+  html[data-ui-density="compact"] main .p-5 {
+    padding: 0.95rem;
+  }
+  html[data-ui-density="comfortable"] main table th,
+  html[data-ui-density="comfortable"] main table td {
+    padding-top: 0.72rem !important;
+    padding-bottom: 0.72rem !important;
+  }
+  html[data-ui-density="comfortable"] main .p-5 {
+    padding: 1.45rem;
+  }
+
+  /* ---- SIDEBAR THEMING (4 HIGH-CONTRAST MODES) ---- */
+  .ui-sidebar-root {
+    --sb-text: #334155;
+    --sb-text-strong: #0f172a;
+    --sb-muted: #64748b;
+    --sb-border: #e2e8f0;
+    --sb-hover: rgba(15, 23, 42, 0.055);
+    --sb-input-bg: rgba(248, 250, 252, 0.85);
+    --sb-segment-bg: rgba(226, 232, 240, 0.55);
+    --sb-segment-active: #ffffff;
+    --sb-group-active-bg: var(--ui-accent-50);
+    --sb-group-active-fg: var(--ui-accent-800);
+    --sb-active-bg: var(--ui-accent-700);
+    --sb-active-fg: #ffffff;
+    --sb-footer-bg: rgba(248, 250, 252, 0.65);
+  }
+
+  /* GLASS Sidebar */
+  html[data-ui-theme="ios27_glass"][data-ui-sidebar="glass"] .ui-sidebar-root {
+    background-color: rgba(255, 255, 255, var(--ui-glass-chrome-alpha));
+    backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    -webkit-backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    border-left: 1px solid rgba(15, 23, 42, 0.08);
+    box-shadow: inset 1px 0 0 rgba(255, 255, 255, var(--ui-glass-rim-alpha));
+    --sb-hover: rgba(15, 23, 42, 0.055);
+    --sb-input-bg: rgba(255, 255, 255, 0.62);
+    --sb-segment-bg: rgba(15, 23, 42, 0.06);
+    --sb-segment-active: rgba(255, 255, 255, 0.92);
+    --sb-footer-bg: rgba(255, 255, 255, 0.34);
+  }
+
+  html.dark[data-ui-theme="ios27_glass"][data-ui-sidebar="glass"] .ui-sidebar-root {
+    background-color: rgba(15, 23, 38, var(--ui-glass-chrome-alpha));
+    backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    -webkit-backdrop-filter: blur(var(--ui-glass-blur)) saturate(var(--ui-glass-saturate));
+    border-left: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.06);
+    --sb-text: #cbd5e1;
+    --sb-text-strong: #f8fafc;
+    --sb-muted: #94a3b8;
+    --sb-border: rgba(255, 255, 255, 0.09);
+    --sb-hover: rgba(255, 255, 255, 0.075);
+    --sb-input-bg: rgba(15, 23, 42, 0.56);
+    --sb-segment-bg: rgba(255, 255, 255, 0.07);
+    --sb-segment-active: rgba(255, 255, 255, 0.16);
+    --sb-group-active-bg: rgb(var(--ui-accent-rgb) / 0.28);
+    --sb-group-active-fg: var(--ui-accent-200);
+    --sb-footer-bg: rgba(9, 14, 24, 0.42);
+  }
+
+  html[data-ui-theme="sharp_erp"][data-ui-sidebar="glass"] .ui-sidebar-root,
+  html[data-ui-sidebar="light"] .ui-sidebar-root {
+    background-color: #ffffff;
+    border-left: 1px solid #dde3eb;
+  }
+
+  html.dark[data-ui-theme="sharp_erp"][data-ui-sidebar="glass"] .ui-sidebar-root,
+  html.dark[data-ui-sidebar="light"] .ui-sidebar-root {
+    background-color: #111722;
+    border-left: 1px solid #232d3d;
+    --sb-text: #cbd5e1;
+    --sb-text-strong: #f8fafc;
+    --sb-muted: #94a3b8;
+    --sb-border: #232d3d;
+    --sb-hover: rgba(255, 255, 255, 0.06);
+    --sb-input-bg: #0b1018;
+    --sb-segment-bg: #1a2332;
+    --sb-segment-active: #0f1622;
+    --sb-group-active-bg: rgb(var(--ui-accent-rgb) / 0.26);
+    --sb-group-active-fg: var(--ui-accent-200);
+    --sb-footer-bg: #0d131c;
+  }
+
+  /* DARK Charcoal Sidebar */
+  html[data-ui-sidebar="dark"] .ui-sidebar-root {
+    background-color: #131a24;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    --sb-text: #cbd5e1;
+    --sb-text-strong: #f8fafc;
+    --sb-muted: #8b9ab0;
+    --sb-border: rgba(255, 255, 255, 0.09);
+    --sb-hover: rgba(255, 255, 255, 0.08);
+    --sb-input-bg: rgba(255, 255, 255, 0.06);
+    --sb-segment-bg: rgba(255, 255, 255, 0.07);
+    --sb-segment-active: rgba(255, 255, 255, 0.14);
+    --sb-group-active-bg: rgb(var(--ui-accent-rgb) / 0.34);
+    --sb-group-active-fg: #ffffff;
+    --sb-active-bg: var(--ui-accent-600);
+    --sb-active-fg: #ffffff;
+    --sb-footer-bg: rgba(0, 0, 0, 0.24);
+  }
+
+  /* BRAND Accent Sidebar */
+  html[data-ui-sidebar="brand"] .ui-sidebar-root {
+    background: linear-gradient(180deg, var(--ui-accent-800) 0%, var(--ui-accent-950) 100%);
+    border-left: 1px solid rgba(255, 255, 255, 0.12);
+    --sb-text: rgba(255, 255, 255, 0.84);
+    --sb-text-strong: #ffffff;
+    --sb-muted: rgba(255, 255, 255, 0.6);
+    --sb-border: rgba(255, 255, 255, 0.12);
+    --sb-hover: rgba(255, 255, 255, 0.1);
+    --sb-input-bg: rgba(255, 255, 255, 0.12);
+    --sb-segment-bg: rgba(0, 0, 0, 0.22);
+    --sb-segment-active: rgba(255, 255, 255, 0.2);
+    --sb-group-active-bg: rgba(255, 255, 255, 0.12);
+    --sb-group-active-fg: #ffffff;
+    --sb-active-bg: rgba(255, 255, 255, 0.94);
+    --sb-active-fg: var(--ui-accent-900);
+    --sb-footer-bg: rgba(0, 0, 0, 0.2);
+  }
+
+  /* Apply sidebar CSS tokens cleanly inside dark/brand sidebars without touching light/glass Tailwind classes */
+  .ui-sidebar-root .ui-sb-divider {
+    border-color: var(--sb-border) !important;
+  }
+  .ui-sidebar-root .ui-sb-footer {
+    border-color: var(--sb-border) !important;
+    background-color: var(--sb-footer-bg) !important;
+  }
+  .ui-sidebar-root .ui-sb-title {
+    color: var(--sb-text-strong) !important;
+  }
+  .ui-sidebar-root .ui-sb-muted {
+    color: var(--sb-muted) !important;
+  }
+  .ui-sidebar-root .ui-sb-search {
+    background-color: var(--sb-input-bg) !important;
+    border-color: var(--sb-border) !important;
+    color: var(--sb-text-strong) !important;
+  }
+  .ui-sidebar-root .ui-sb-search::placeholder {
+    color: var(--sb-muted) !important;
+  }
+  .ui-sidebar-root .ui-sb-segment {
+    background-color: var(--sb-segment-bg) !important;
+  }
+  .ui-sidebar-root .ui-sb-segment-btn[data-active="true"] {
+    background-color: var(--sb-segment-active) !important;
+    color: var(--sb-text-strong) !important;
+  }
+  .ui-sidebar-root .ui-sb-segment-btn[data-active="false"] {
+    color: var(--sb-muted) !important;
+  }
+  .ui-sidebar-root .ui-sb-item {
+    border-radius: var(--ui-radius-nav);
+    color: var(--sb-text);
+  }
+  .ui-sidebar-root .ui-sb-item:hover:not([data-active="true"]) {
+    background-color: var(--sb-hover) !important;
+    color: var(--sb-text-strong) !important;
+  }
+  .ui-sidebar-root .ui-sb-item[data-active="true"] {
+    background-color: var(--sb-active-bg) !important;
+    color: var(--sb-active-fg) !important;
+  }
+  .ui-sidebar-root .ui-sb-group[data-group-active="true"] {
+    background-color: var(--sb-group-active-bg) !important;
+    color: var(--sb-group-active-fg) !important;
+  }
+  .ui-sidebar-root .ui-sb-group[data-group-active="false"] {
+    color: var(--sb-text) !important;
+  }
+  .ui-sidebar-root .ui-sb-group:hover {
+    background-color: var(--sb-hover) !important;
+  }
+  .ui-sidebar-root .ui-sb-branch-line {
+    border-color: var(--sb-border) !important;
+  }
+  .ui-sidebar-root .ui-sb-icon-btn {
+    border-color: var(--sb-border) !important;
+    color: var(--sb-text) !important;
+  }
+  .ui-sidebar-root .ui-sb-icon-btn:hover {
+    background-color: var(--sb-hover) !important;
+  }
+
+  /* High-contrast active subtitle & pin icon inside brand sidebar */
+  html[data-ui-sidebar="brand"] .ui-sidebar-root .ui-sb-item[data-active="true"] .text-teal-100,
+  html[data-ui-sidebar="brand"] .ui-sidebar-root .ui-sb-item[data-active="true"] .text-teal-200 {
+    color: var(--ui-accent-700) !important;
   }
 }
 
@@ -82,9 +788,22 @@
   }
 
   html,
-  body {
+  body,
+  .ui-app-canvas {
+    background: #ffffff !important;
+    background-image: none !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
+  }
+
+  .ui-glass-topbar,
+  .ui-glass-modal,
+  .ui-glass-popover,
+  .ui-surface-card,
+  .ui-sidebar-root {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    box-shadow: none !important;
   }
 
   .no-print {
@@ -105,6 +824,8 @@
 
   .print-modal-card {
     position: static !important;
+    display: block !important;
+    height: auto !important;
     max-width: 100% !important;
     width: 100% !important;
     max-height: none !important;
@@ -115,6 +836,7 @@
   }
 
   .print-scroll-area {
+    display: block !important;
     max-height: none !important;
     overflow: visible !important;
     padding: 0 !important;

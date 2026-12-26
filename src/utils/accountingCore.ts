@@ -45,7 +45,15 @@ export function getNextSequentialVoucherNumber(
   dateStr?: string
 ): string {
   const prefix =
-    type === 'receipt' ? 'RCP' : type === 'payment' ? 'PAY' : type === 'reversal' ? 'REV' : 'JRN';
+    type === 'receipt'
+      ? 'RCP'
+      : type === 'payment'
+      ? 'PAY'
+      : type === 'opening'
+      ? 'OPN'
+      : type === 'reversal'
+      ? 'REV'
+      : 'JRN';
   const d = dateStr && /^\d{4}-\d{2}/.test(dateStr) ? new Date(`${dateStr.slice(0, 10)}T12:00:00`) : new Date();
   const yy = String(Number.isNaN(d.getTime()) ? new Date().getFullYear() : d.getFullYear()).slice(-2);
   const mm = String((Number.isNaN(d.getTime()) ? new Date().getMonth() : d.getMonth()) + 1).padStart(2, '0');
@@ -456,3 +464,36 @@ export function computeBankReconciliation(
     isReconciled: Math.abs(diff) <= 0.005,
   };
 }
+
+/**
+ * Checks whether the current user is allowed to view/post to an account based on its security level.
+ */
+export function canUserAccessAccountSecurity(
+  securityLevel: 'low' | 'medium' | 'high' | undefined,
+  ctx: { role: string; isSuperAdmin: boolean; isBranchManager: boolean }
+): boolean {
+  if (!securityLevel || securityLevel === 'low') return true;
+  if (ctx.isSuperAdmin || ctx.role === 'tenant_admin') return true;
+  if (securityLevel === 'medium') {
+    return ctx.isBranchManager || ctx.role === 'accountant';
+  }
+  return false;
+}
+
+/**
+ * Suggests an independent code for aggregate (consolidated display-only) accounts,
+ * completely separate from the main hierarchical account numbering (1..7).
+ */
+export function suggestNextAggregateCode(existingCodes: string[]): string {
+  const pattern = /^AGG-(\d+)$/i;
+  let maxNum = 0;
+  for (const c of existingCodes) {
+    const m = pattern.exec(String(c || '').trim());
+    if (m) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return `AGG-${String(maxNum + 1).padStart(2, '0')}`;
+}
+

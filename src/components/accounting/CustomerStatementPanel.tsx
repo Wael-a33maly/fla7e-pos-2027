@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   Download,
@@ -23,6 +23,8 @@ import {
   shareOrCopyText,
 } from '../../utils/shareDocument';
 import { printDocument } from '../../utils/print';
+import { CompanyDocumentHeader } from '../CompanyDocumentHeader';
+import { PdfShareMenu } from '../ui/PdfShareMenu';
 import {
   PreviewableStatementDoc,
   StatementDocPreviewModal,
@@ -80,6 +82,7 @@ export const CustomerStatementPanel: React.FC<CustomerStatementPanelProps> = ({
     'all' | 'sale' | 'return' | 'voucher_receipt' | 'voucher_payment'
   >('all');
   const [previewDoc, setPreviewDoc] = useState<PreviewableStatementDoc | null>(null);
+  const stmtPrintRef = useRef<HTMLDivElement>(null);
 
   const selectedCustomer = useMemo(
     () => customers.find((c) => c.id === customerId) || customers[0] || null,
@@ -290,6 +293,16 @@ export const CustomerStatementPanel: React.FC<CustomerStatementPanelProps> = ({
             <Download className="w-3.5 h-3.5" />
             <span>CSV</span>
           </button>
+          <PdfShareMenu
+            targetRef={stmtPrintRef}
+            filename={`customer-statement-${statementData.customer.name}`}
+            title={`كشف حساب العميل ${statementData.customer.name}`}
+            shareText={shareText}
+            phone={statementData.customer.phone}
+            format="a4"
+            compact
+            notify={notifyToast}
+          />
           <button
             type="button"
             onClick={() =>
@@ -323,6 +336,32 @@ export const CustomerStatementPanel: React.FC<CustomerStatementPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Printable Statement Body */}
+      <div ref={stmtPrintRef} className="space-y-4">
+        <div className="bg-white text-slate-900 border border-slate-200 rounded-xl p-4 space-y-2">
+          <CompanyDocumentHeader
+            tenant={currentTenant}
+            compact
+            subtitle={`كشف حساب العميل التفصيلي — ${statementData.customer.name}`}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 border-t border-slate-100 pt-2">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span>العميل: <strong className="text-slate-900">{statementData.customer.name}</strong></span>
+              {statementData.customer.accountNumber && (
+                <span>رقم الحساب: <strong className="font-mono-tabular text-slate-900">#{statementData.customer.accountNumber}</strong></span>
+              )}
+              {statementData.customer.phone && (
+                <span>الهاتف: <strong className="tabular-nums text-slate-900" dir="ltr">{statementData.customer.phone}</strong></span>
+              )}
+            </div>
+            {(stmtDateFrom || stmtDateTo) && (
+              <span className="tabular-nums">
+                الفترة: {stmtDateFrom || 'البداية'} إلى {stmtDateTo || 'اليوم'}
+              </span>
+            )}
+          </div>
+        </div>
 
       {/* Summary KPIs */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-xs">
@@ -521,6 +560,7 @@ export const CustomerStatementPanel: React.FC<CustomerStatementPanelProps> = ({
             )}
           </tbody>
         </table>
+      </div>
       </div>
 
       <StatementDocPreviewModal target={previewDoc} onClose={() => setPreviewDoc(null)} />

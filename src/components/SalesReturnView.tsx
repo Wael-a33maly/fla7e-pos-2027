@@ -1,25 +1,20 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
-  Camera,
   Check,
-  ChevronDown,
   Download,
   ExternalLink,
   Eye,
   FileSpreadsheet,
   History,
   Lock,
-  Plus,
   Printer,
   RotateCcw,
   Search,
   Share2,
   Trash2,
   UserCheck,
-  Users,
-  X,
 } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
 import type {
@@ -47,6 +42,8 @@ import {
 import { resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
 import { CameraBarcodeModal } from './CameraBarcodeModal';
 import { StatementDocPreviewModal } from './StatementDocPreviewModal';
+import { ProductScanInput, ProductScanOption } from './ui/ProductScanInput';
+import { SearchableOption, SearchablePicker } from './ui/SearchablePicker';
 
 interface ReturnDraftItem {
   productId: string;
@@ -133,19 +130,16 @@ export const SalesReturnView: React.FC = () => {
     () => resolveDefaultWarehouseForBranch(warehouses, currentBranch.id, 'pos')?.id || ''
   );
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
-  const [customerSearch, setCustomerSearch] = useState('');
-  const [customerDropdownOpen, setCustomerDropdownOpen] = useState(false);
-  const customerPickerRef = useRef<HTMLDivElement | null>(null);
+  const [selectedSalesRepId, setSelectedSalesRepId] = useState<string>('');
 
   const [sourceInvoiceId, setSourceInvoiceId] = useState<string>('');
-  const [sourceInvoiceSearch, setSourceInvoiceSearch] = useState<string>('');
   const [paymentMethodId, setPaymentMethodId] = useState<string>(
     () => paymentMethods[0]?.id || ''
   );
   const [discountInput, setDiscountInput] = useState<string>('0');
   const [returnNotes, setReturnNotes] = useState<string>('');
+  const [returnNotesEn, setReturnNotesEn] = useState<string>('');
   const [draftItems, setDraftItems] = useState<ReturnDraftItem[]>([]);
-  const [itemSearch, setItemSearch] = useState<string>('');
   const [cameraOpen, setCameraOpen] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -158,17 +152,6 @@ export const SalesReturnView: React.FC = () => {
   const [histDateFrom, setHistDateFrom] = useState('');
   const [histDateTo, setHistDateTo] = useState('');
   const [histBranchFilter, setHistBranchFilter] = useState<string>(isSuperAdmin ? 'all' : currentBranch.id);
-
-  // Close customer dropdown on outside click
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (customerPickerRef.current && !customerPickerRef.current.contains(e.target as Node)) {
-        setCustomerDropdownOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
-  }, []);
 
   // Sync default warehouse when branch changes
   useEffect(() => {
@@ -259,41 +242,64 @@ export const SalesReturnView: React.FC = () => {
     ? customerAccountMap.get(selectedCustomer.id)
     : undefined;
 
-  const filteredCustomers = useMemo(() => {
-    const q = customerSearch.trim().toLowerCase();
-    if (!q) return customers.slice(0, 40);
-    return customers
-      .filter(
-        (c) =>
-          c.name.toLowerCase().includes(q) ||
-          c.phone.toLowerCase().includes(q) ||
-          (c.accountNumber || '').toLowerCase().includes(q) ||
-          c.id.toLowerCase().includes(q)
-      )
-      .slice(0, 40);
-  }, [customerSearch, customers]);
+  const customerPickerOptions = useMemo<SearchableOption[]>(
+    () =>
+      customers.map((c) => {
+        const st = customerAccountMap.get(c.id);
+        const bal = st?.balance || 0;
+        return {
+          value: c.id,
+          label: `${c.name}${c.accountNumber ? ` (#${c.accountNumber})` : ''}`,
+          sublabel: c.phone || undefined,
+          badge: formatMoney(bal),
+          keywords: `${c.name} ${c.phone || ''} ${c.accountNumber || ''} ${c.id}`,
+        };
+      }),
+    [customerAccountMap, customers, formatMoney]
+  );
+
+  const salesRepPickerOptions = useMemo<SearchableOption[]>(
+    () =>
+      salesReps
+        .filter((r) => r.active !== false)
+        .map((r) => ({
+          value: r.id,
+          label: r.name,
+          sublabel: r.phone || undefined,
+          keywords: `${r.name} ${r.phone || ''}`,
+        })),
+    [salesReps]
+  );
 
   // Sale invoices available to load items from (same branch)
   const candidateSaleInvoices = useMemo(() => {
-    const q = sourceInvoiceSearch.trim().toLowerCase();
     return invoices
       .filter((inv) => {
         if (inv.type !== 'sale' || inv.status !== 'completed') return false;
         if (inv.branchId !== returnBranchId) return false;
         if (selectedCustomerId && inv.customerId !== selectedCustomerId) return false;
-        if (!q) return true;
-        return (
-          inv.invoiceNumber.toLowerCase().includes(q) ||
-          (inv.customerName || '').toLowerCase().includes(q)
-        );
+        return true;
       })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, 25);
-  }, [invoices, returnBranchId, selectedCustomerId, sourceInvoiceSearch]);
+      .slice(0, 60);
+  }, [invoices, returnBranchId, selectedCustomerId]);
+
+  const sourceInvoiceOptions = useMemo<SearchableOption[]>(
+    () =>
+      candidateSaleInvoices.map((inv) => ({
+        value: inv.id,
+        label: `${inv.invoiceNumber} — ${inv.customerName || 'عميل نقدي'}`,
+        sublabel: inv.invoiceDate || inv.createdAt.slice(0, 10),
+        badge: formatMoney(inv.netTotal),
+        keywords: `${inv.invoiceNumber} ${inv.customerName || ''}`,
+      })),
+    [candidateSaleInvoices, formatMoney]
+  );
 
   const handleLoadFromSaleInvoice = (inv: Invoice) => {
     setSourceInvoiceId(inv.id);
     if (inv.customerId) setSelectedCustomerId(inv.customerId);
+    if (inv.salesRepId) setSelectedSalesRepId(inv.salesRepId);
     if (inv.warehouseId) setReturnWarehouseId(inv.warehouseId);
     if (inv.payments?.[0]?.paymentMethodId) {
       setPaymentMethodId(inv.payments[0].paymentMethodId);
@@ -337,9 +343,8 @@ export const SalesReturnView: React.FC = () => {
     notifyToast('success', `تم استدعاء ${loaded.length} صنف من الفاتورة ${inv.invoiceNumber}.`);
   };
 
-  // Search products/variants to add
-  const matchingCatalogItems = useMemo(() => {
-    const q = itemSearch.trim().toLowerCase();
+  // All returnable branch catalog items (fed to single-field ProductScanInput)
+  const catalogItems = useMemo(() => {
     const out: Array<{
       productId: string;
       variantId: string;
@@ -347,30 +352,54 @@ export const SalesReturnView: React.FC = () => {
       variantName: string;
       unitName: string;
       barcode: string;
+      sku: string;
+      pluCode: string;
       price: number;
       cost: number;
     }> = [];
     for (const p of products) {
-      if (!p.active) continue;
+      if (!p.active || !p.branchIds.includes(returnBranchId)) continue;
+      if (
+        returnWarehouseId &&
+        Array.isArray(p.warehouseIds) &&
+        p.warehouseIds.length > 0 &&
+        !p.warehouseIds.includes(returnWarehouseId) &&
+        !p.variants.some((vr) => Math.abs(Number(vr.stockByWarehouse?.[returnWarehouseId] ?? 0)) > 0.0005)
+      ) {
+        continue;
+      }
       for (const v of p.variants) {
-        const hay = `${p.name} ${v.name} ${v.sku || ''} ${v.barcode || ''}`.toLowerCase();
-        if (!q || hay.includes(q)) {
-          out.push({
-            productId: p.id,
-            variantId: v.id,
-            productName: p.name,
-            variantName: v.name,
-            unitName: units.find((u) => u.id === v.unitId)?.name || 'حبة',
-            barcode: v.barcode || v.sku || '',
-            price: v.price,
-            cost: v.cost,
-          });
-        }
-        if (out.length >= 20) return out;
+        out.push({
+          productId: p.id,
+          variantId: v.id,
+          productName: p.name,
+          variantName: v.name,
+          unitName: units.find((u) => u.id === v.unitId)?.name || 'حبة',
+          barcode: v.barcode || '',
+          sku: v.sku || '',
+          pluCode: v.pluCode || '',
+          price: v.price,
+          cost: v.cost,
+        });
       }
     }
     return out;
-  }, [itemSearch, products]);
+  }, [products, returnBranchId, returnWarehouseId, units]);
+
+  const scanOptions = useMemo<ProductScanOption[]>(
+    () =>
+      catalogItems.map((it) => ({
+        productId: it.productId,
+        variantId: it.variantId,
+        productName: it.productName,
+        variantName: it.variantName,
+        barcode: it.barcode,
+        sku: it.sku,
+        pluCode: it.pluCode,
+        priceLabel: formatMoney(it.price),
+      })),
+    [catalogItems, formatMoney]
+  );
 
   const addItemToDraft = (item: {
     productId: string;
@@ -411,12 +440,12 @@ export const SalesReturnView: React.FC = () => {
         },
       ];
     });
-    setItemSearch('');
   };
 
   const handleBarcodeScan = (code: string): boolean => {
     const clean = code.trim().toLowerCase();
     for (const p of products) {
+      if (!p.active || !p.branchIds.includes(returnBranchId)) continue;
       for (const v of p.variants) {
         if ((v.barcode || '').toLowerCase() === clean || (v.sku || '').toLowerCase() === clean) {
           addItemToDraft({
@@ -434,7 +463,7 @@ export const SalesReturnView: React.FC = () => {
         }
       }
     }
-    notifyToast('error', `لم يتم العثور على صنف بالباركود: ${code}`);
+    notifyToast('error', `لم يتم العثور على صنف في هذا الفرع بالباركود: ${code}`);
     return false;
   };
 
@@ -470,12 +499,22 @@ export const SalesReturnView: React.FC = () => {
     setReturnDate(today);
     setReturnNumber(generateReturnNo(today));
     setSourceInvoiceId('');
-    setSourceInvoiceSearch('');
+    setSelectedSalesRepId(selectedCustomer?.salesRepId || '');
     setDraftItems([]);
     setDiscountInput('0');
     setReturnNotes('');
-    setItemSearch('');
+    setReturnNotesEn('');
   };
+
+  const resolvedSalesRep = useMemo(() => {
+    const repId = selectedSalesRepId || selectedCustomer?.salesRepId || null;
+    if (!repId) return { id: null, name: null };
+    const found = salesReps.find((r) => r.id === repId);
+    return {
+      id: repId,
+      name: found?.name || selectedCustomer?.salesRepName || null,
+    };
+  }, [salesReps, selectedCustomer?.salesRepId, selectedCustomer?.salesRepName, selectedSalesRepId]);
 
   const buildDraftPreviewDoc = (): Invoice => {
     const items: InvoiceItem[] = draftItems.map((it) => ({
@@ -506,11 +545,8 @@ export const SalesReturnView: React.FC = () => {
       userName: currentUser.name,
       customerId: selectedCustomer?.id || null,
       customerName: selectedCustomer?.name || null,
-      salesRepId: selectedCustomer?.salesRepId || null,
-      salesRepName:
-        selectedCustomer?.salesRepName ||
-        salesReps.find((r) => r.id === selectedCustomer?.salesRepId)?.name ||
-        null,
+      salesRepId: resolvedSalesRep.id,
+      salesRepName: resolvedSalesRep.name,
       invoiceNumber: returnNumber.trim() || generateReturnNo(returnDate),
       type: 'return',
       invoiceCategory: resolvedCategory,
@@ -518,6 +554,7 @@ export const SalesReturnView: React.FC = () => {
       parentInvoiceId: srcInv?.id,
       parentInvoiceNumber: srcInv?.invoiceNumber,
       invoiceNotes: returnNotes.trim() || undefined,
+      invoiceNotesEn: returnNotesEn.trim() || undefined,
       status: 'completed',
       subtotal,
       discount,
@@ -585,11 +622,8 @@ export const SalesReturnView: React.FC = () => {
         userName: currentUser.name,
         customerId: selectedCustomer?.id || null,
         customerName: selectedCustomer?.name || null,
-        salesRepId: selectedCustomer?.salesRepId || null,
-        salesRepName:
-          selectedCustomer?.salesRepName ||
-          salesReps.find((r) => r.id === selectedCustomer?.salesRepId)?.name ||
-          null,
+        salesRepId: resolvedSalesRep.id,
+        salesRepName: resolvedSalesRep.name,
         invoiceNumber: returnNumber.trim() || generateReturnNo(returnDate),
         type: 'return',
         invoiceCategory: resolvedCategory,
@@ -598,6 +632,7 @@ export const SalesReturnView: React.FC = () => {
         parentInvoiceId: srcInv?.id,
         parentInvoiceNumber: srcInv?.invoiceNumber,
         invoiceNotes: returnNotes.trim() || undefined,
+        invoiceNotesEn: returnNotesEn.trim() || undefined,
         status: 'completed',
         subtotal,
         discount,
@@ -656,6 +691,8 @@ export const SalesReturnView: React.FC = () => {
   }, [decimals, filteredReturns]);
 
   const exportHistoryCsv = () => {
+    const includeTaxColumn =
+      taxRate > 0 || filteredReturns.some((r) => Math.abs(Number(r.tax) || 0) > 0.0001);
     exportCsv(
       `sales-returns-${currentTenant.slug}-${getTodayIso()}.csv`,
       [
@@ -667,7 +704,7 @@ export const SalesReturnView: React.FC = () => {
         'المخزن',
         'طريقة التسوية',
         'الخصم',
-        'الضريبة',
+        ...(includeTaxColumn ? ['الضريبة'] : []),
         'الصافي',
         'الحالة',
         'ملاحظات',
@@ -681,7 +718,7 @@ export const SalesReturnView: React.FC = () => {
         r.warehouseName || warehouses.find((w) => w.id === r.warehouseId)?.name || '',
         r.payments.map((p) => p.methodName).join(' + '),
         r.discount,
-        r.tax,
+        ...(includeTaxColumn ? [r.tax] : []),
         r.netTotal,
         r.status === 'voided' ? 'ملغاة' : 'معتمدة',
         r.invoiceNotes || '',
@@ -828,153 +865,58 @@ export const SalesReturnView: React.FC = () => {
               </div>
             </div>
 
-            {/* Searchable Customer Account Picker + Original Invoice Loader */}
+            {/* Searchable Customer, Sales Rep & Original Invoice Loader */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 text-xs">
-              <div className="lg:col-span-7 relative" ref={customerPickerRef}>
-                <label className="font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center gap-1">
-                  <Users className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-                  <span>البحث عن حساب العميل {selectedMethodType === 'credit' ? '(إلزامي للآجل)' : '(اختياري)'}</span>
-                </label>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setCustomerDropdownOpen((o) => !o)}
-                    className="flex-1 flex items-center justify-between gap-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-right hover:border-teal-600"
-                  >
-                    <span className="truncate font-semibold">
-                      {selectedCustomer
-                        ? `${selectedCustomer.name}${selectedCustomer.accountNumber ? ` (${selectedCustomer.accountNumber})` : ''} — ${selectedCustomer.phone}`
-                        : 'عميل نقدي عام (اضغط للبحث عن حساب عميل)'}
-                    </span>
-                    <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-                  </button>
-                  {selectedCustomer && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedCustomerId('');
-                        setSourceInvoiceId('');
-                      }}
-                      className="p-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                      title="إلغاء اختيار العميل"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  )}
-                </div>
+              <div className="lg:col-span-5">
+                <SearchablePicker
+                  label={`حساب العميل ${selectedMethodType === 'credit' ? '(إلزامي للآجل) *' : '(اختياري — نقدي افتراضياً)'}`}
+                  options={customerPickerOptions}
+                  value={selectedCustomerId}
+                  onChange={(custId) => {
+                    setSelectedCustomerId(custId);
+                    if (!custId) {
+                      setSourceInvoiceId('');
+                      setSelectedSalesRepId('');
+                    } else {
+                      const c = customers.find((x) => x.id === custId);
+                      if (c?.salesRepId) setSelectedSalesRepId(c.salesRepId);
+                    }
+                  }}
+                  placeholder="عميل نقدي عام — اضغط للبحث عن عميل..."
+                  searchPlaceholder="الاسم / الهاتف / رقم الحساب..."
+                  onQuickAdd={() => navigateTo('catalog', 'customers_new')}
+                  quickAddLabel="عميل جديد"
+                />
+              </div>
 
-                {customerDropdownOpen && (
-                  <div className="absolute z-30 mt-1.5 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
-                    <div className="p-2 border-b border-slate-100 dark:border-slate-800 relative">
-                      <Search className="w-3.5 h-3.5 text-slate-400 absolute right-4 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="text"
-                        autoFocus
-                        value={customerSearch}
-                        onChange={(e) => setCustomerSearch(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') setCustomerDropdownOpen(false);
-                          if (e.key === 'Enter' && filteredCustomers[0]) {
-                            setSelectedCustomerId(filteredCustomers[0].id);
-                            setCustomerDropdownOpen(false);
-                            setCustomerSearch('');
-                          }
-                        }}
-                        placeholder="ابحث بالاسم، الهاتف، رقم الحساب، أو المعرّف..."
-                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5 text-xs"
-                      />
-                    </div>
-                    <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedCustomerId('');
-                          setCustomerDropdownOpen(false);
-                          setCustomerSearch('');
-                        }}
-                        className="w-full px-3 py-2 text-right hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between"
-                      >
-                        <span className="font-semibold text-slate-600 dark:text-slate-300">عميل نقدي عام</span>
-                        <span className="text-[11px] text-slate-400">بدون حساب</span>
-                      </button>
-                      {filteredCustomers.length === 0 ? (
-                        <div className="p-4 text-center text-slate-400">لا يوجد عملاء مطابقون.</div>
-                      ) : (
-                        filteredCustomers.map((c) => {
-                          const st = customerAccountMap.get(c.id);
-                          const bal = st?.balance || 0;
-                          return (
-                            <button
-                              key={c.id}
-                              type="button"
-                              onClick={() => {
-                                setSelectedCustomerId(c.id);
-                                setCustomerDropdownOpen(false);
-                                setCustomerSearch('');
-                              }}
-                              className={`w-full px-3 py-2 text-right hover:bg-teal-50/70 dark:hover:bg-teal-950/30 flex items-center justify-between gap-2 ${
-                                selectedCustomerId === c.id ? 'bg-teal-50 dark:bg-teal-950/40' : ''
-                              }`}
-                            >
-                              <div className="min-w-0">
-                                <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
-                                  {c.name}
-                                  {c.accountNumber && (
-                                    <span className="mr-1.5 font-mono-tabular text-[11px] text-slate-500">
-                                      #{c.accountNumber}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="text-[11px] text-slate-500 font-mono-tabular">{c.phone}</div>
-                              </div>
-                              <div className="text-left shrink-0">
-                                <div
-                                  className={`font-bold tabular-nums ${
-                                    bal > 0 ? 'text-amber-600' : bal < 0 ? 'text-sky-600' : 'text-slate-400'
-                                  }`}
-                                >
-                                  {formatMoney(bal)}
-                                </div>
-                                <div className="text-[10px] text-slate-400">
-                                  {bal > 0 ? 'مدين (مستحق لنا)' : bal < 0 ? 'رصيد دائن للعميل' : 'متزن'}
-                                </div>
-                              </div>
-                            </button>
-                          );
-                        })
-                      )}
-                    </div>
-                  </div>
-                )}
+              <div className="lg:col-span-3">
+                <SearchablePicker
+                  label="المندوب المسؤول (اختياري)"
+                  options={salesRepPickerOptions}
+                  value={selectedSalesRepId}
+                  onChange={setSelectedSalesRepId}
+                  placeholder="بدون مندوب محدد"
+                  searchPlaceholder="ابحث باسم المندوب..."
+                />
               </div>
 
               {/* Load Items From Previous Sale Invoice */}
-              <div className="lg:col-span-5">
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  استدعاء بنود من فاتورة بيع سابقة (اختياري)
-                </label>
-                <div className="flex items-center gap-2">
-                  <select
-                    value={sourceInvoiceId}
-                    onChange={(e) => {
-                      const id = e.target.value;
-                      if (!id) {
-                        setSourceInvoiceId('');
-                        return;
-                      }
-                      const found = invoices.find((x) => x.id === id);
-                      if (found) handleLoadFromSaleInvoice(found);
-                    }}
-                    className="flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-                  >
-                    <option value="">— اختر فاتورة بيع للاسترجاع منها —</option>
-                    {candidateSaleInvoices.map((inv) => (
-                      <option key={inv.id} value={inv.id}>
-                        {inv.invoiceNumber} · {inv.customerName || 'نقدي'} · {formatMoney(inv.netTotal)} ({inv.invoiceDate || inv.createdAt.slice(0, 10)})
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div className="lg:col-span-4">
+                <SearchablePicker
+                  label="استدعاء من فاتورة بيع سابقة (اختياري)"
+                  options={sourceInvoiceOptions}
+                  value={sourceInvoiceId}
+                  onChange={(id) => {
+                    if (!id) {
+                      setSourceInvoiceId('');
+                      return;
+                    }
+                    const found = invoices.find((x) => x.id === id);
+                    if (found) handleLoadFromSaleInvoice(found);
+                  }}
+                  placeholder="ابحث برقم الفاتورة أو العميل..."
+                  searchPlaceholder="رقم الفاتورة / العميل..."
+                />
               </div>
             </div>
 
@@ -1016,85 +958,57 @@ export const SalesReturnView: React.FC = () => {
               </div>
             )}
 
-            {/* Notes */}
-            <div className="text-xs">
-              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                سبب المرتجع / ملاحظات الفاتورة
-              </label>
-              <input
-                type="text"
-                value={returnNotes}
-                onChange={(e) => setReturnNotes(e.target.value)}
-                placeholder="مثال: استبدال مقاس، صنف تالف، طلب العميل..."
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-              />
+            {/* Bilingual Notes */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  سبب المرتجع / ملاحظات الفاتورة (عربي)
+                </label>
+                <input
+                  type="text"
+                  value={returnNotes}
+                  onChange={(e) => setReturnNotes(e.target.value)}
+                  placeholder="مثال: استبدال مقاس، صنف تالف، طلب العميل..."
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  ملاحظات الفاتورة بالإنجليزية (اختياري)
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={returnNotesEn}
+                  onChange={(e) => setReturnNotesEn(e.target.value)}
+                  placeholder="Sales return notes (optional)..."
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+                />
+              </div>
             </div>
           </div>
 
-          {/* Add Items + Table */}
+          {/* Add Items + Table (Single-Field Search/Barcode Input — No List Underneath) */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
             <div className="xl:col-span-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative flex-1 min-w-[220px]">
-                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={itemSearch}
-                    onChange={(e) => setItemSearch(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && itemSearch.trim()) {
-                        const matched = handleBarcodeScan(itemSearch);
-                        if (!matched && matchingCatalogItems[0]) {
-                          addItemToDraft(matchingCatalogItems[0]);
-                        }
-                      }
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-bold text-sm text-slate-800 dark:text-slate-100">
+                  الأصناف المرتجعة ({draftItems.length})
+                </h3>
+                <div className="flex-1 min-w-[260px]">
+                  <ProductScanInput
+                    options={scanOptions}
+                    onSelect={(opt) => {
+                      const found = catalogItems.find(
+                        (it) => it.productId === opt.productId && it.variantId === opt.variantId
+                      );
+                      if (found) addItemToDraft(found);
                     }}
-                    placeholder="ابحث باسم الصنف، SKU، أو امسح الباركود لإضافته..."
-                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-9 pl-3 py-2 text-xs"
+                    onNotFound={(q) => handleBarcodeScan(q)}
+                    onOpenCamera={() => setCameraOpen(true)}
                   />
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setCameraOpen(true)}
-                  className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
-                >
-                  <Camera className="w-4 h-4 text-teal-700" />
-                  <span>مسح بالكاميرا</span>
-                </button>
               </div>
-
-              {itemSearch.trim() && (
-                <div className="rounded-xl border border-slate-200 dark:border-slate-700 divide-y divide-slate-100 dark:divide-slate-800 max-h-52 overflow-y-auto text-xs">
-                  {matchingCatalogItems.length === 0 ? (
-                    <div className="p-3 text-center text-slate-400">لا توجد أصناف مطابقة.</div>
-                  ) : (
-                    matchingCatalogItems.map((it) => (
-                      <button
-                        key={`${it.productId}_${it.variantId}`}
-                        type="button"
-                        onClick={() => addItemToDraft(it)}
-                        className="w-full px-3 py-2 text-right hover:bg-teal-50/60 dark:hover:bg-teal-950/30 flex items-center justify-between gap-2"
-                      >
-                        <div>
-                          <span className="font-bold">{it.productName}</span>
-                          <span className="text-slate-500 mr-1.5">({it.variantName})</span>
-                          {it.barcode && (
-                            <span className="mr-2 text-[11px] font-mono-tabular text-slate-400">
-                              {it.barcode}
-                            </span>
-                          )}
-                        </div>
-                        <div className="inline-flex items-center gap-2 shrink-0">
-                          <span className="tabular-nums font-bold text-teal-700 dark:text-teal-400">
-                            {formatMoney(it.price)}
-                          </span>
-                          <Plus className="w-3.5 h-3.5 text-teal-700" />
-                        </div>
-                      </button>
-                    ))
-                  )}
-                </div>
-              )}
 
               <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
                 <table className="w-full text-xs text-right">

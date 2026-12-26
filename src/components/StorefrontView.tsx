@@ -120,6 +120,59 @@ interface PublicPaymentMethod {
   isDefault?: boolean;
 }
 
+const ProductImageOrLogo: React.FC<{
+  src?: string;
+  alt: string;
+  logoUrl?: string;
+  companyName?: string;
+  imgClassName?: string;
+  logoPaddingClassName?: string;
+  iconClassName?: string;
+}> = ({
+  src,
+  alt,
+  logoUrl,
+  companyName,
+  imgClassName = 'w-full h-full object-cover',
+  logoPaddingClassName = 'p-4',
+  iconClassName = 'w-8 h-8',
+}) => {
+  const [imgFailed, setImgFailed] = useState(false);
+  const [logoFailed, setLogoFailed] = useState(false);
+  const trimmedSrc = (src || '').trim();
+  const trimmedLogo = (logoUrl || '').trim();
+
+  if (trimmedSrc && !imgFailed) {
+    return (
+      <img
+        src={trimmedSrc}
+        alt={alt}
+        loading="lazy"
+        className={imgClassName}
+        onError={() => setImgFailed(true)}
+      />
+    );
+  }
+  if (trimmedLogo && !logoFailed) {
+    return (
+      <div className={`w-full h-full flex items-center justify-center bg-white/95 dark:bg-slate-900/90 ${logoPaddingClassName}`}>
+        <img
+          src={trimmedLogo}
+          alt={companyName || alt}
+          loading="lazy"
+          className="max-w-full max-h-full object-contain opacity-90"
+          onError={() => setLogoFailed(true)}
+        />
+      </div>
+    );
+  }
+  return (
+    <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-slate-100 to-slate-200 dark:from-slate-800 dark:to-slate-900 text-slate-400">
+      <Package className={iconClassName} />
+    </div>
+  );
+};
+
 interface StoreBootstrapPayload {
   success: boolean;
   storeDisabled: boolean;
@@ -1195,21 +1248,15 @@ export const StorefrontView: React.FC = () => {
           onClick={() => openProductModal(prod)}
           className="relative w-full h-32 sm:h-36 bg-slate-100 dark:bg-slate-800 overflow-hidden text-right block"
         >
-          {prod.imageUrl ? (
-            <img
-              src={prod.imageUrl}
-              alt={prod.name}
-              loading="lazy"
-              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-              onError={(e) => {
-                (e.currentTarget as HTMLImageElement).style.display = 'none';
-              }}
-            />
-          ) : (
-            <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-slate-100 to-slate-200 dark:from-slate-800 dark:to-slate-900 text-slate-400">
-              <Package className="w-8 h-8" />
-            </div>
-          )}
+          <ProductImageOrLogo
+            src={prod.imageUrl}
+            alt={prod.name}
+            logoUrl={company?.logoDataUrl}
+            companyName={company?.name}
+            imgClassName="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+            logoPaddingClassName="p-4"
+            iconClassName="w-8 h-8"
+          />
 
           {/* Discount & Combo badges — compact corner markers */}
           {disc && (
@@ -3010,13 +3057,15 @@ export const StorefrontView: React.FC = () => {
               </button>
               <div className="grid grid-cols-1 sm:grid-cols-2">
                 <div className="h-56 sm:h-full min-h-[240px] bg-slate-100 dark:bg-slate-800 relative">
-                  {activeProduct.imageUrl ? (
-                    <img src={activeProduct.imageUrl} alt={activeProduct.name} className="w-full h-full object-cover" />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-slate-400">
-                      <Package className="w-12 h-12" />
-                    </div>
-                  )}
+                  <ProductImageOrLogo
+                    src={activeProduct.imageUrl}
+                    alt={activeProduct.name}
+                    logoUrl={company.logoDataUrl}
+                    companyName={company.name}
+                    imgClassName="w-full h-full object-cover"
+                    logoPaddingClassName="p-8"
+                    iconClassName="w-12 h-12"
+                  />
                   {activeProductDisc && (
                     <span className="absolute top-3 right-3 px-2 py-1 rounded-lg bg-rose-600 text-white text-xs font-bold">
                       خصم {activeProductDisc.discountPercent}%
@@ -3265,13 +3314,15 @@ export const StorefrontView: React.FC = () => {
                     {cart.map((item) => (
                       <div key={item.key} className="flex items-center gap-2.5 bg-slate-50 dark:bg-slate-800/70 rounded-xl p-2.5">
                         <div className="w-12 h-12 rounded-lg overflow-hidden bg-slate-200 shrink-0">
-                          {item.imageUrl ? (
-                            <img src={item.imageUrl} alt={item.name} className="w-full h-full object-cover" />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center text-slate-400">
-                              <Package className="w-5 h-5" />
-                            </div>
-                          )}
+                          <ProductImageOrLogo
+                            src={item.imageUrl}
+                            alt={item.name}
+                            logoUrl={company.logoDataUrl}
+                            companyName={company.name}
+                            imgClassName="w-full h-full object-cover"
+                            logoPaddingClassName="p-1.5"
+                            iconClassName="w-5 h-5"
+                          />
                         </div>
                         <div className="flex-1 min-w-0">
                           <div className="text-xs font-bold truncate">{item.name}</div>

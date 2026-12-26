@@ -428,6 +428,15 @@ export const InstallmentsView: React.FC = () => {
     for (const p of products) {
       if (!p.active) continue;
       if (!p.branchIds.includes(invBranchId)) continue;
+      if (
+        invWarehouseId &&
+        Array.isArray(p.warehouseIds) &&
+        p.warehouseIds.length > 0 &&
+        !p.warehouseIds.includes(invWarehouseId) &&
+        !p.variants.some((vr) => Math.abs(Number(vr.stockByWarehouse?.[invWarehouseId] ?? 0)) > 0.0005)
+      ) {
+        continue;
+      }
       for (const v of p.variants) {
         const stock = getVariantWarehouseStock(v, invWarehouseId || undefined, invBranchId, warehouses);
         out.push({

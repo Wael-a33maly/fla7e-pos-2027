@@ -1,13 +1,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { INITIAL_SEED } from '../data/seedData';
-import { cacheTenantBundleOffline, getOrCreateDeviceId, offlineDb } from '../db/dexieDb';
+import { cacheAllTenantsOffline, cacheTenantBundleOffline, getOrCreateDeviceId, offlineDb } from '../db/dexieDb';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
+import {
+  resolveEffectiveUserAuthMode,
+  syncOfflineUserCredentialConfig,
+} from '../services/offlineAuth';
 import { DEFAULT_ROLE_TEMPLATES, ROLE_PERMISSIONS, hasPermission } from '../services/permissions';
 import { enqueueOfflineOperation, getPendingSyncItems, processSyncQueue } from '../services/syncEngine';
 import { mergeInvoicePrintTemplates, resolveInvoiceCategory } from '../services/printTemplates';
-import { classifyPaymentMethodType } from '../utils/accountingEngine';
+import { classifyPaymentMethodType, mergeChartOfAccounts } from '../utils/accountingEngine';
 import {
+  canUserAccessAccountSecurity,
   getNextSequentialVoucherNumber,
   isDateInLockedPeriod,
   validateCompoundJournalLines,
@@ -40,6 +45,13 @@ import {
   resolveDefaultWarehouseForBranch,
 } from '../utils/warehouseHelpers';
 import {
+  applyUiThemeToDocument,
+  cacheUiTheme,
+  normalizeUiTheme,
+  readCachedUiTheme,
+} from '../utils/themeEngine';
+import { getShiftCloseBlockers, isCashStoreOrder, isOrderInDriverCustody } from '../utils/driverHelpers';
+import {
   AccountingVoucher,
   ApiKeyRecord,
   AppNotification,
@@ -48,7 +60,9 @@ import {
   Category,
   ConflictRecord,
   Customer,
+  DriverSettlement,
   Expense,
+  FiscalYearArchiveMeta,
   InstallmentItem,
   InstallmentPlan,
   Invoice,
@@ -60,12 +74,15 @@ import {
   PermissionKey,
   PrintJob,
   Product,
+  ProductBatch,
   PurchaseInvoice,
+  PurchaseOrder,
   PushRule,
   PushSubscriptionRecord,
   RoleTemplate,
   SalesRep,
   SalesRepCommissionScheme,
+  SerialNumberRecord,
   Shift,
   StoreCoupon,
   StoreCustomerAccount,
@@ -112,6 +129,8 @@ export type NavTab =
   | 'settings'
   | 'print_templates'
   | 'store_admin'
+  | 'drivers'
+  | 'driver_portal'
   | 'quotations'
   | 'loyalty'
   | 'installments'
@@ -132,6 +151,7 @@ interface PosContextValue {
   setActiveSubTab: (subTab: string | null) => void;
   navigateTo: (tab: NavTab, subTab?: string | null) => void;
   darkMode: boolean;
+  setDarkMode: (dark: boolean) => void;
   toggleDarkMode: () => void;
   tenants: Tenant[];
   currentTenant: Tenant;
@@ -147,6 +167,9 @@ interface PosContextValue {
   login: (userId: string, serverSessionId?: string) => void;
   logout: () => void;
   isSuperAdmin: boolean;
+  activeFiscalArchiveId: string | null;
+  activeFiscalArchiveMeta: FiscalYearArchiveMeta | null;
+  switchFiscalArchive: (archiveId: string | null) => Promise<void>;
   isBranchManager: boolean;
   isSalesRep: boolean;
   linkedSalesRepId: string | null;
@@ -170,10 +193,17 @@ interface PosContextValue {
   invoices: Invoice[];
   suppliers: Supplier[];
   purchases: PurchaseInvoice[];
+  purchaseOrders: PurchaseOrder[];
   warehouseInvoices: WarehouseInvoice[];
+  productBatches: ProductBatch[];
+  serialRecords: SerialNumberRecord[];
   expenses: Expense[];
   accountingVouchers: AccountingVoucher[];
   installmentPlans: InstallmentPlan[];
+  savePurchaseOrders: (next: PurchaseOrder[]) => void;
+  saveProductBatches: (next: ProductBatch[]) => void;
+  saveSerialRecords: (next: SerialNumberRecord[]) => void;
+  restoreTenantBackup: (payload: unknown, force?: boolean) => Promise<{ ok: boolean; message: string; checksumMismatch?: boolean }>;
   expenseCategories: string[];
   labelTemplates: LabelTemplate[];
   printJobs: PrintJob[];
@@ -207,6 +237,24 @@ interface PosContextValue {
   completeInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt'> & { createdAt?: string }) => Promise<Invoice | null>;
   holdInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt' | 'status'>) => void;
   resumeHeldInvoice: (invoiceId: string) => Invoice | null;
+  updateInvoice: (
+    invoiceId: string,
+    patch: {
+      items: Invoice['items'];
+      subtotal: number;
+      discount: number;
+      tax: number;
+      netTotal: number;
+      payments: Invoice['payments'];
+      changeAmount: number;
+      invoiceCategory?: Invoice['invoiceCategory'];
+      customerId?: string;
+      customerName?: string;
+      salesRepId?: string;
+      salesRepName?: string;
+      invoiceNotes?: string;
+    }
+  ) => { ok: boolean; error?: string };
   deleteOrVoidInvoice: (invoiceId: string) => void;
   addQuickCustomer: (
     name: string,
@@ -395,6 +443,7 @@ interface PosContextValue {
   storeCoupons: StoreCoupon[];
   storeDeliveryZones: StoreDeliveryZone[];
   storeDrivers: StoreDriver[];
+  driverSettlements: DriverSettlement[];
   storeCustomers: StoreCustomerAccount[];
   storeOrders: StoreOrder[];
   updateStoreSettings: (next: StoreSettings) => void;
@@ -416,6 +465,12 @@ interface PosContextValue {
     opts?: { paymentStatus?: StorePaymentStatus; driverId?: string }
   ) => Invoice | null;
   markOnlineOrderPaid: (orderId: string) => void;
+  settleDriverCustody: (
+    driverId: string,
+    shiftId: string,
+    orderIds: string[],
+    opts?: { notes?: string }
+  ) => DriverSettlement | null;
   unacceptedNewStoreOrdersCount: number;
   getAuthHeaders: (extra?: Record<string, string>) => Record<string, string>;
 }
@@ -435,7 +490,17 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveTabState(tab);
     setActiveSubTab(subTab ?? null);
   }, []);
-  const [darkMode, setDarkMode] = useState<boolean>(() => localStorage.getItem('mizan_dark') === '1');
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    const stored = localStorage.getItem('mizan_dark');
+    if (stored === '1') return true;
+    if (stored === '0') return false;
+    const cachedTheme = readCachedUiTheme();
+    if (cachedTheme.colorMode === 'dark') return true;
+    if (cachedTheme.colorMode === 'system' && typeof window !== 'undefined' && window.matchMedia) {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches;
+    }
+    return false;
+  });
   const [simulatedOffline, setSimulatedOffline] = useState<boolean>(false);
   const { isOnline } = useOnlineStatus(simulatedOffline);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -454,7 +519,16 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => localStorage.getItem('mizan_logged_in') !== '0');
   const sessionIdRef = useRef<string>(localStorage.getItem('mizan_session_id') || '');
   const sessionRegisteredRef = useRef<boolean>(false);
+  const [activeFiscalArchiveId, setActiveFiscalArchiveId] = useState<string | null>(
+    () => localStorage.getItem('mizan_active_fiscal_archive_id') || null
+  );
+  const activeFiscalArchiveIdRef = useRef<string | null>(
+    localStorage.getItem('mizan_active_fiscal_archive_id') || null
+  );
   const syncInFlightRef = useRef<boolean>(false);
+  const syncFailureCountRef = useRef<number>(0);
+  const nextAutoSyncAllowedAtRef = useRef<number>(0);
+  const prevOnlineForSyncRef = useRef<boolean>(isOnline);
   const [roleTemplates, setRoleTemplates] = useState<RoleTemplate[]>(() => {
     try {
       const raw = localStorage.getItem('mizan_role_templates_v2');
@@ -480,7 +554,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [invoices, setInvoices] = useState<Invoice[]>(INITIAL_SEED.invoices);
   const [suppliers, setSuppliers] = useState<Supplier[]>(INITIAL_SEED.suppliers);
   const [purchases, setPurchases] = useState<PurchaseInvoice[]>(INITIAL_SEED.purchases);
+  const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
   const [warehouseInvoices, setWarehouseInvoices] = useState<WarehouseInvoice[]>(INITIAL_SEED.warehouseInvoices);
+  const [productBatches, setProductBatches] = useState<ProductBatch[]>([]);
+  const [serialRecords, setSerialRecords] = useState<SerialNumberRecord[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>(INITIAL_SEED.expenses);
   const [accountingVouchers, setAccountingVouchers] = useState<AccountingVoucher[]>(INITIAL_SEED.accountingVouchers);
   const [installmentPlans, setInstallmentPlans] = useState<InstallmentPlan[]>([]);
@@ -507,10 +584,15 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     INITIAL_SEED.storeDeliveryZones || []
   );
   const [storeDrivers, setStoreDrivers] = useState<StoreDriver[]>(INITIAL_SEED.storeDrivers || []);
+  const [driverSettlements, setDriverSettlements] = useState<DriverSettlement[]>(
+    INITIAL_SEED.driverSettlements || []
+  );
   const [storeCustomers, setStoreCustomers] = useState<StoreCustomerAccount[]>(
     INITIAL_SEED.storeCustomers || []
   );
   const [storeOrders, setStoreOrders] = useState<StoreOrder[]>(INITIAL_SEED.storeOrders || []);
+  const storeOrdersRef = useRef<StoreOrder[]>(storeOrders);
+  storeOrdersRef.current = storeOrders;
   const knownNewOrderIdsRef = useRef<Set<string>>(new Set());
   const storeOrdersInitializedRef = useRef<boolean>(false);
   const stateRevisionRef = useRef<number>(0);
@@ -572,19 +654,129 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const refreshAllTenants = useCallback(async () => {
+    if (!simulatedOffline && navigator.onLine) {
+      try {
+        const res = await fetch('/api/v1/tenants');
+        if (res.ok) {
+          const json = await res.json();
+          if (Array.isArray(json.data) && json.data.length > 0) {
+            setTenants(json.data);
+            void cacheAllTenantsOffline(json.data).catch(() => {});
+            return;
+          }
+        }
+      } catch {
+        // Fallback to IndexedDB below
+      }
+    }
     try {
-      const res = await fetch('/api/v1/tenants');
-      if (res.ok) {
-        const json = await res.json();
-        if (Array.isArray(json.data)) setTenants(json.data);
+      const cachedTenants = await offlineDb.tenants.toArray();
+      if (cachedTenants.length > 0) {
+        setTenants(cachedTenants);
       }
     } catch {
-      // ignore offline
+      // ignore IndexedDB errors
     }
-  }, []);
+  }, [simulatedOffline]);
 
-  // Hydrate tenant from server or IndexedDB fallback
-  const hydrateTenant = useCallback(async (tenantId: string) => {
+  // Hydrate tenant from server, standalone closed fiscal archive (Super Admin only), or IndexedDB fallback
+  const hydrateTenant = useCallback(async (tenantId: string, archiveOverride?: string | null) => {
+    const requestedArchiveId =
+      archiveOverride !== undefined ? archiveOverride : activeFiscalArchiveIdRef.current;
+
+    if (requestedArchiveId && !simulatedOffline && navigator.onLine) {
+      const uid = currentUserId || localStorage.getItem('mizan_current_user_id') || '';
+      const sid = sessionIdRef.current || localStorage.getItem('mizan_session_id') || '';
+      if (uid && sid) {
+        try {
+          const arcRes = await fetch(
+            `/api/v1/admin/fiscal-archives/${encodeURIComponent(requestedArchiveId)}/state?tenantId=${encodeURIComponent(tenantId)}`,
+            {
+              headers: {
+                'X-Tenant-ID': tenantId,
+                'X-User-ID': uid,
+                'X-Session-ID': sid,
+              },
+            }
+          );
+          if (arcRes.ok) {
+            const json = await arcRes.json();
+            if (Number.isFinite(Number(json?.revision))) {
+              stateRevisionRef.current = Number(json.revision);
+            }
+            const d = json.data;
+            if (d?.tenant) {
+              setTenants((prev) => prev.map((t) => (t.id === d.tenant.id ? d.tenant : t)));
+            }
+            const loadedBranches: Branch[] = d?.branches || [];
+            const whNorm = normalizeWarehousesForBranches(d?.warehouses, loadedBranches);
+            const loadedWarehouses = whNorm.warehouses;
+            const prodRec = reconcileProductsWithWarehouses(d?.products || [], loadedWarehouses, loadedBranches);
+
+            setBranches(loadedBranches);
+            setWarehouses(loadedWarehouses);
+            setUsers(d?.users || []);
+            setCategories(d?.categories || []);
+            setUnits(d?.units || []);
+            setProducts(prodRec.products);
+            setPaymentMethods(d?.paymentMethods || []);
+            setSalesReps(d?.salesReps || []);
+            setCustomers(d?.customers || []);
+            setShifts(d?.shifts || []);
+            setInvoices(d?.invoices || []);
+            setSuppliers(d?.suppliers || []);
+            setPurchases(d?.purchases || []);
+            setWarehouseInvoices(d?.warehouseInvoices || []);
+            setExpenses(d?.expenses || []);
+            setAccountingVouchers(d?.accountingVouchers || []);
+            setLabelTemplates(d?.labelTemplates || []);
+            setPrintJobs(d?.printJobs || []);
+            if (Array.isArray(d?.pushRules)) setPushRules(d.pushRules);
+            setPushSubscriptions([]);
+            setNotifications(d?.notifications || []);
+            setApiKeys([]);
+            setWebhooks([]);
+            setAuditLogs(d?.auditLogs || []);
+            setConflicts([]);
+            if (d?.storeSettings) setStoreSettings({ ...DEFAULT_STORE_SETTINGS, ...d.storeSettings });
+            setStoreSlides(Array.isArray(d?.storeSlides) ? d.storeSlides : []);
+            setStoreOffers(Array.isArray(d?.storeOffers) ? d.storeOffers : []);
+            setStoreCoupons(Array.isArray(d?.storeCoupons) ? d.storeCoupons : []);
+            setStoreDeliveryZones(Array.isArray(d?.storeDeliveryZones) ? d.storeDeliveryZones : []);
+            setStoreDrivers(Array.isArray(d?.storeDrivers) ? d.storeDrivers : []);
+            setDriverSettlements(Array.isArray(d?.driverSettlements) ? d.driverSettlements : []);
+            setStoreCustomers(Array.isArray(d?.storeCustomers) ? d.storeCustomers : []);
+            setStoreOrders(Array.isArray(d?.storeOrders) ? d.storeOrders : []);
+            setInstallmentPlans(Array.isArray(d?.installmentPlans) ? d.installmentPlans : []);
+            setPurchaseOrders(Array.isArray(d?.purchaseOrders) ? d.purchaseOrders : []);
+            setProductBatches(Array.isArray(d?.productBatches) ? d.productBatches : []);
+            setSerialRecords(Array.isArray(d?.serialRecords) ? d.serialRecords : []);
+            if (Array.isArray(d?.roleTemplates) && d.roleTemplates.length > 0) {
+              setRoleTemplates(d.roleTemplates as RoleTemplate[]);
+            }
+            if (loadedBranches.length) {
+              setCurrentBranchId((prev) =>
+                loadedBranches.some((b: Branch) => b.id === prev) ? prev : loadedBranches[0].id
+              );
+            }
+            // Do NOT touch IndexedDB offline cache when viewing a closed fiscal year file
+            return;
+          }
+          // Non-authorized or missing archive: cleanly revert to live current year
+          if (arcRes.status === 401 || arcRes.status === 403 || arcRes.status === 404) {
+            activeFiscalArchiveIdRef.current = null;
+            setActiveFiscalArchiveId(null);
+            localStorage.removeItem('mizan_active_fiscal_archive_id');
+          }
+        } catch {
+          // On network error, revert to normal flow safely
+          activeFiscalArchiveIdRef.current = null;
+          setActiveFiscalArchiveId(null);
+          localStorage.removeItem('mizan_active_fiscal_archive_id');
+        }
+      }
+    }
+
     await refreshSyncQueue(tenantId);
     if (!simulatedOffline && navigator.onLine) {
       try {
@@ -640,6 +832,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (Array.isArray(d.storeCoupons)) setStoreCoupons(d.storeCoupons);
           if (Array.isArray(d.storeDeliveryZones)) setStoreDeliveryZones(d.storeDeliveryZones);
           if (Array.isArray(d.storeDrivers)) setStoreDrivers(d.storeDrivers);
+          if (Array.isArray(d.driverSettlements)) setDriverSettlements(d.driverSettlements);
           if (Array.isArray(d.storeCustomers)) setStoreCustomers(d.storeCustomers);
           if (Array.isArray(d.storeOrders)) {
             const incomingOrders = d.storeOrders as StoreOrder[];
@@ -647,14 +840,17 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             knownNewOrderIdsRef.current = new Set(incomingOrders.map((o) => o.id));
             storeOrdersInitializedRef.current = true;
           }
+          let hydratedInstallmentPlans: InstallmentPlan[] = [];
           if (Array.isArray(d.installmentPlans)) {
             const serverPlans = d.installmentPlans as InstallmentPlan[];
             const instKey = buildScopedStorageKey('installment_plans_v1', tenantId);
             const localPlans = readStorageJson<InstallmentPlan[]>(instKey, []);
             if (serverPlans.length > 0) {
+              hydratedInstallmentPlans = serverPlans;
               setInstallmentPlans(serverPlans);
               writeStorageJson(instKey, serverPlans);
             } else if (Array.isArray(localPlans) && localPlans.length > 0) {
+              hydratedInstallmentPlans = localPlans;
               setInstallmentPlans(localPlans);
               if (currentUserId && sessionIdRef.current) {
                 fetch('/api/v1/installments', {
@@ -674,6 +870,94 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setRoleTemplates(d.roleTemplates as RoleTemplate[]);
           }
 
+          // Hydrate & perform one-time localStorage -> server migration for Purchase Orders, Batches, and Serials
+          const poKey = buildScopedStorageKey('purchase_orders_v1', tenantId);
+          const serverPOs = Array.isArray(d.purchaseOrders) ? (d.purchaseOrders as PurchaseOrder[]) : [];
+          const localPOs = readStorageJson<PurchaseOrder[]>(poKey, []);
+          const effectivePOs = serverPOs.length > 0 ? serverPOs : localPOs.map((x) => ({ ...x, tenantId }));
+          setPurchaseOrders(effectivePOs);
+          if (serverPOs.length > 0) {
+            writeStorageJson(poKey, serverPOs);
+          } else if (localPOs.length > 0 && currentUserId && sessionIdRef.current) {
+            fetch('/api/v1/purchase-orders', {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Tenant-ID': tenantId,
+                'X-User-ID': currentUserId,
+                'X-Session-ID': sessionIdRef.current,
+              },
+              body: JSON.stringify({ purchaseOrders: effectivePOs }),
+            }).catch(() => {});
+          }
+
+          const batchKey = buildScopedStorageKey('product_batches_v1', tenantId);
+          const serialKey = buildScopedStorageKey('serial_records_v1', tenantId);
+          const serverBatches = Array.isArray(d.productBatches) ? (d.productBatches as ProductBatch[]) : [];
+          const serverSerials = Array.isArray(d.serialRecords) ? (d.serialRecords as SerialNumberRecord[]) : [];
+          const localBatches = readStorageJson<ProductBatch[]>(batchKey, []);
+          const localSerials = readStorageJson<SerialNumberRecord[]>(serialKey, []);
+          const effectiveBatches = serverBatches.length > 0 ? serverBatches : localBatches.map((x) => ({ ...x, tenantId }));
+          const effectiveSerials = serverSerials.length > 0 ? serverSerials : localSerials.map((x) => ({ ...x, tenantId }));
+          setProductBatches(effectiveBatches);
+          setSerialRecords(effectiveSerials);
+          if (serverBatches.length > 0) writeStorageJson(batchKey, serverBatches);
+          if (serverSerials.length > 0) writeStorageJson(serialKey, serverSerials);
+          if ((serverBatches.length === 0 && localBatches.length > 0) || (serverSerials.length === 0 && localSerials.length > 0)) {
+            if (currentUserId && sessionIdRef.current) {
+              fetch('/api/v1/inventory-pro', {
+                method: 'PUT',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Tenant-ID': tenantId,
+                  'X-User-ID': currentUserId,
+                  'X-Session-ID': sessionIdRef.current,
+                },
+                body: JSON.stringify({ productBatches: effectiveBatches, serialRecords: effectiveSerials }),
+              }).catch(() => {});
+            }
+          }
+
+          // Preserve any un-synced local offline queue records overlaid on top of server bootstrap before sync finishes
+          const pendingQueue = await getPendingSyncItems(tenantId);
+          let finalShifts: Shift[] = d.shifts || [];
+          let finalInvoices: Invoice[] = d.invoices || [];
+          let finalExpenses: Expense[] = d.expenses || [];
+          if (pendingQueue.length > 0) {
+            const shiftIds = new Set(finalShifts.map((s) => s.id));
+            const invKeys = new Set(finalInvoices.flatMap((i) => [i.id, i.uuid].filter(Boolean)));
+            const expIds = new Set(finalExpenses.map((e) => e.id));
+            for (const qItem of pendingQueue) {
+              if (qItem.entityType === 'shift') {
+                const qs = qItem.payload as Shift;
+                if (qs?.id) {
+                  if (!shiftIds.has(qs.id)) {
+                    finalShifts = [qs, ...finalShifts];
+                    shiftIds.add(qs.id);
+                  } else if (qs.status === 'closed') {
+                    finalShifts = finalShifts.map((s) => (s.id === qs.id ? qs : s));
+                  }
+                }
+              } else if (qItem.entityType === 'invoice') {
+                const qi = qItem.payload as Invoice;
+                if (qi?.id && !invKeys.has(qi.id) && !(qi.uuid && invKeys.has(qi.uuid))) {
+                  finalInvoices = [qi, ...finalInvoices];
+                  invKeys.add(qi.id);
+                  if (qi.uuid) invKeys.add(qi.uuid);
+                }
+              } else if (qItem.entityType === 'expense') {
+                const qe = qItem.payload as Expense;
+                if (qe?.id && !expIds.has(qe.id)) {
+                  finalExpenses = [qe, ...finalExpenses];
+                  expIds.add(qe.id);
+                }
+              }
+            }
+            setShifts(finalShifts);
+            setInvoices(finalInvoices);
+            setExpenses(finalExpenses);
+          }
+
           if (loadedBranches.length) {
             setCurrentBranchId((prev) => (loadedBranches.some((b: Branch) => b.id === prev) ? prev : loadedBranches[0].id));
           }
@@ -686,6 +970,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           await cacheTenantBundleOffline({
             tenantId,
+            tenant: d.tenant,
+            users: d.users || [],
             products: prodRec.products,
             categories: d.categories || [],
             units: d.units || [],
@@ -694,10 +980,24 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             paymentMethods: d.paymentMethods || [],
             salesReps: d.salesReps || INITIAL_SEED.salesReps,
             customers: d.customers || [],
-            shifts: d.shifts || [],
-            invoices: d.invoices || [],
+            suppliers: d.suppliers || [],
+            shifts: finalShifts,
+            invoices: finalInvoices,
+            purchases: d.purchases || [],
+            warehouseInvoices: d.warehouseInvoices || [],
+            expenses: finalExpenses,
+            accountingVouchers: d.accountingVouchers || [],
+            installmentPlans: hydratedInstallmentPlans,
             labelTemplates: d.labelTemplates || [],
             notifications: d.notifications || [],
+            storeOrders: d.storeOrders || [],
+            storeDrivers: d.storeDrivers || [],
+            driverSettlements: d.driverSettlements || [],
+            storeDeliveryZones: d.storeDeliveryZones || [],
+            purchaseOrders: effectivePOs,
+            productBatches: effectiveBatches,
+            serialRecords: effectiveSerials,
+            conflicts: d.conflicts || [],
           });
           return;
         }
@@ -706,8 +1006,39 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    // Offline fallback from IndexedDB
-    const [p, c, u, b, wh, pm, sr, cu, sh, inv, tpl, ntf] = await Promise.all([
+    // Complete 100% Offline Cold-Boot Fallback from IndexedDB
+    const [
+      tList,
+      uList,
+      p,
+      c,
+      u,
+      b,
+      wh,
+      pm,
+      sr,
+      cu,
+      sup,
+      sh,
+      inv,
+      pur,
+      whInv,
+      exp,
+      accV,
+      instList,
+      tpl,
+      ntf,
+      stOrd,
+      stDrv,
+      drvSet,
+      stZones,
+      poList,
+      batList,
+      serList,
+      cnfList,
+    ] = await Promise.all([
+      offlineDb.tenants.toArray(),
+      offlineDb.users.where('tenantId').equals(tenantId).toArray(),
       offlineDb.products.where('tenantId').equals(tenantId).toArray(),
       offlineDb.categories.where('tenantId').equals(tenantId).toArray(),
       offlineDb.units.where('tenantId').equals(tenantId).toArray(),
@@ -716,11 +1047,33 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       offlineDb.paymentMethods.where('tenantId').equals(tenantId).toArray(),
       offlineDb.salesReps.where('tenantId').equals(tenantId).toArray(),
       offlineDb.customers.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.suppliers.where('tenantId').equals(tenantId).toArray(),
       offlineDb.shifts.where('tenantId').equals(tenantId).toArray(),
       offlineDb.invoices.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.purchases.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.warehouseInvoices.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.expenses.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.accountingVouchers.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.installmentPlans.where('tenantId').equals(tenantId).toArray(),
       offlineDb.labelTemplates.where('tenantId').equals(tenantId).toArray(),
       offlineDb.notifications.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.storeOrders.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.storeDrivers.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.driverSettlements.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.storeDeliveryZones.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.purchaseOrders.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.productBatches.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.serialRecords.where('tenantId').equals(tenantId).toArray(),
+      offlineDb.conflicts.where('tenantId').equals(tenantId).toArray(),
     ]);
+    if (tList.length) setTenants(tList);
+    if (uList.length) {
+      setUsers(uList);
+      setCurrentUserId((prev) => {
+        const saved = localStorage.getItem('mizan_current_user_id') || prev;
+        return uList.some((usr) => usr.id === saved) ? saved : uList[0].id;
+      });
+    }
     if (b.length) {
       setBranches(b);
       setCurrentBranchId(b[0].id);
@@ -736,11 +1089,25 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (pm.length) setPaymentMethods(pm);
     if (sr.length) setSalesReps(sr);
     if (cu.length) setCustomers(cu);
+    if (sup.length) setSuppliers(sup);
     if (sh.length) setShifts(sh);
     if (inv.length) setInvoices(inv);
+    if (pur.length) setPurchases(pur);
+    if (whInv.length) setWarehouseInvoices(whInv);
+    if (exp.length) setExpenses(exp);
+    if (accV.length) setAccountingVouchers(accV);
+    if (instList.length) setInstallmentPlans(instList);
     if (tpl.length) setLabelTemplates(tpl);
     if (ntf.length) setNotifications(ntf);
-  }, [refreshSyncQueue, simulatedOffline]);
+    if (stOrd.length) setStoreOrders(stOrd);
+    if (stDrv.length) setStoreDrivers(stDrv);
+    if (drvSet.length) setDriverSettlements(drvSet);
+    if (stZones.length) setStoreDeliveryZones(stZones);
+    if (poList.length) setPurchaseOrders(poList);
+    if (batList.length) setProductBatches(batList);
+    if (serList.length) setSerialRecords(serList);
+    if (cnfList.length) setConflicts(cnfList);
+  }, [currentUserId, refreshSyncQueue, simulatedOffline]);
 
   useEffect(() => {
     refreshAllTenants();
@@ -756,13 +1123,21 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...raw.settings,
         allowNegativeStock: raw.settings.allowNegativeStock ?? true,
         installmentsEnabled: raw.settings.installmentsEnabled ?? true,
+        posShowQuickShortcuts: raw.settings.posShowQuickShortcuts ?? true,
         invoiceSystemMode: raw.settings.invoiceSystemMode || 'thermal_only',
         defaultPrintFormat: raw.settings.defaultPrintFormat || 'thermal',
         invoicePrintTemplates: mergeInvoicePrintTemplates(raw.settings.invoicePrintTemplates),
         salesRepCommissionSchemes: raw.settings.salesRepCommissionSchemes || [],
+        uiTheme: normalizeUiTheme(raw.settings.uiTheme),
       },
     };
   }, [tenants, currentTenantId]);
+
+  // Apply persisted tenant UI theme tokens immediately whenever theme or darkMode changes
+  useEffect(() => {
+    const applied = applyUiThemeToDocument(currentTenant?.settings?.uiTheme, darkMode);
+    cacheUiTheme(applied);
+  }, [currentTenant?.settings?.uiTheme, darkMode]);
 
   const salesRepCommissionSchemes = useMemo(
     () => currentTenant?.settings?.salesRepCommissionSchemes || [],
@@ -783,6 +1158,50 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [branches, currentBranchId, currentUser.branchId]);
 
   const isSuperAdmin = currentUser.role === 'super_admin';
+
+  // Ensure non-Super-Admin users can never stay inside a closed fiscal year file
+  useEffect(() => {
+    if (isLoggedIn && !isSuperAdmin && activeFiscalArchiveId) {
+      activeFiscalArchiveIdRef.current = null;
+      setActiveFiscalArchiveId(null);
+      localStorage.removeItem('mizan_active_fiscal_archive_id');
+      void hydrateTenant(currentTenantId, null);
+    }
+  }, [activeFiscalArchiveId, currentTenantId, hydrateTenant, isLoggedIn, isSuperAdmin]);
+
+  const activeFiscalArchiveMeta = useMemo<FiscalYearArchiveMeta | null>(() => {
+    if (!activeFiscalArchiveId || !isSuperAdmin) return null;
+    const list = currentTenant?.settings?.fiscalArchives || [];
+    return list.find((a) => a.id === activeFiscalArchiveId) || null;
+  }, [activeFiscalArchiveId, currentTenant?.settings?.fiscalArchives, isSuperAdmin]);
+
+  const switchFiscalArchive = useCallback(
+    async (archiveId: string | null) => {
+      if (archiveId && !isSuperAdmin) {
+        notifyToast('error', 'الوصول إلى ملفات السنوات المالية المغلقة متاح للمدير العام فقط.');
+        return;
+      }
+      const next = archiveId || null;
+      activeFiscalArchiveIdRef.current = next;
+      setActiveFiscalArchiveId(next);
+      if (next) {
+        localStorage.setItem('mizan_active_fiscal_archive_id', next);
+      } else {
+        localStorage.removeItem('mizan_active_fiscal_archive_id');
+      }
+      await hydrateTenant(currentTenantId, next);
+      if (next) {
+        const meta = (currentTenant?.settings?.fiscalArchives || []).find((a) => a.id === next);
+        notifyToast(
+          'info',
+          `تم فتح ملف السنة المالية المغلقة (${meta?.fiscalYearLabel || ''}) بشكل مستقل.`
+        );
+      } else {
+        notifyToast('success', 'تم العودة إلى السنة المالية الحالية بنجاح.');
+      }
+    },
+    [currentTenant?.settings?.fiscalArchives, currentTenantId, hydrateTenant, isSuperAdmin, notifyToast]
+  );
 
   useEffect(() => {
     setExcelExportContext({
@@ -1038,7 +1457,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
 
-    const timer = window.setInterval(checkSession, 2500);
+    const timer = window.setInterval(checkSession, 15000);
     window.addEventListener('focus', checkSession);
     window.addEventListener('storage', handleStorage);
     document.addEventListener('visibilitychange', handleVisibility);
@@ -1067,6 +1486,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem('mizan_logged_in', '1');
       localStorage.setItem('mizan_current_user_id', userId);
       setIsLoggedIn(true);
+      if (found?.role === 'driver') {
+        setActiveTab('driver_portal');
+        setActiveSubTab(null);
+      }
       if (!serverSessionId) {
         void registerServerSession(userId);
       }
@@ -1079,6 +1502,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const sid = sessionIdRef.current;
     sessionRegisteredRef.current = false;
     sessionIdRef.current = '';
+    activeFiscalArchiveIdRef.current = null;
+    setActiveFiscalArchiveId(null);
+    localStorage.removeItem('mizan_active_fiscal_archive_id');
     localStorage.removeItem('mizan_session_id');
     localStorage.setItem('mizan_logged_in', '0');
     setIsLoggedIn(false);
@@ -1165,14 +1591,152 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         headers['X-User-ID'] = currentUserId;
         headers['X-Session-ID'] = sessionIdRef.current;
       }
+      if (activeFiscalArchiveIdRef.current) {
+        headers['X-Fiscal-Archive-Id'] = activeFiscalArchiveIdRef.current;
+      }
       return headers;
     },
     [currentTenant.id, currentUserId]
   );
 
+  const syncPartialToOfflineCache = useCallback(
+    async (partial: Record<string, unknown>, deletedIds?: Record<string, string[]>) => {
+      if (activeFiscalArchiveIdRef.current) return;
+      try {
+        const tenantId = currentTenant.id;
+        const syncTable = async <T extends { id: string }>(
+          table: { where: (idx: string) => { equals: (val: string) => { delete: () => Promise<unknown> } }; bulkPut: (rows: T[]) => Promise<unknown> },
+          rows?: unknown
+        ) => {
+          if (!Array.isArray(rows)) return;
+          await table.where('tenantId').equals(tenantId).delete();
+          if (rows.length > 0) await table.bulkPut(rows as T[]);
+        };
+        if (Array.isArray(partial.tenants)) {
+          await offlineDb.tenants.bulkPut(partial.tenants as Tenant[]);
+        }
+        const sanitizedOfflineUsers = Array.isArray(partial.users)
+          ? (partial.users as User[]).map((u) => {
+              const { password: _pwd, ...rest } = u;
+              const mode = resolveEffectiveUserAuthMode(u);
+              return {
+                ...rest,
+                authMode: mode,
+                pinCode: '',
+                hasPin: mode === 'password' ? false : Boolean(u.hasPin || (u.pinCode && u.pinCode.trim())),
+                hasPassword: mode === 'pin' ? false : Boolean(u.hasPassword || (typeof u.password === 'string' && u.password.length > 0)),
+              };
+            })
+          : undefined;
+        await Promise.all([
+          syncTable<User>(offlineDb.users, sanitizedOfflineUsers),
+          syncTable<Product>(offlineDb.products, partial.products),
+          syncTable<Category>(offlineDb.categories, partial.categories),
+          syncTable<Unit>(offlineDb.units, partial.units),
+          syncTable<Branch>(offlineDb.branches, partial.branches),
+          syncTable<Warehouse>(offlineDb.warehouses, partial.warehouses),
+          syncTable<PaymentMethod>(offlineDb.paymentMethods, partial.paymentMethods),
+          syncTable<SalesRep>(offlineDb.salesReps, partial.salesReps),
+          syncTable<Customer>(offlineDb.customers, partial.customers),
+          syncTable<Supplier>(offlineDb.suppliers, partial.suppliers),
+          syncTable<Shift>(offlineDb.shifts, partial.shifts),
+          syncTable<Invoice>(offlineDb.invoices, partial.invoices),
+          syncTable<PurchaseInvoice>(offlineDb.purchases, partial.purchases),
+          syncTable<PurchaseOrder>(offlineDb.purchaseOrders, partial.purchaseOrders),
+          syncTable<WarehouseInvoice>(offlineDb.warehouseInvoices, partial.warehouseInvoices),
+          syncTable<ProductBatch>(offlineDb.productBatches, partial.productBatches),
+          syncTable<SerialNumberRecord>(offlineDb.serialRecords, partial.serialRecords),
+          syncTable<Expense>(offlineDb.expenses, partial.expenses),
+          syncTable<AccountingVoucher>(offlineDb.accountingVouchers, partial.accountingVouchers),
+          syncTable<InstallmentPlan>(offlineDb.installmentPlans, partial.installmentPlans),
+          syncTable<LabelTemplate>(offlineDb.labelTemplates, partial.labelTemplates),
+          syncTable<AppNotification>(offlineDb.notifications, partial.notifications),
+          syncTable<StoreOrder>(offlineDb.storeOrders, partial.storeOrders),
+          syncTable<StoreDriver>(offlineDb.storeDrivers, partial.storeDrivers),
+          syncTable<DriverSettlement>(offlineDb.driverSettlements, partial.driverSettlements),
+          syncTable<StoreDeliveryZone>(offlineDb.storeDeliveryZones, partial.storeDeliveryZones),
+          syncTable<ConflictRecord>(offlineDb.conflicts, partial.conflicts),
+        ]);
+        if (deletedIds) {
+          if (deletedIds.invoices?.length) await offlineDb.invoices.bulkDelete(deletedIds.invoices);
+          if (deletedIds.customers?.length) await offlineDb.customers.bulkDelete(deletedIds.customers);
+        }
+      } catch {
+        // ignore IndexedDB cache write errors
+      }
+    },
+    [currentTenant.id]
+  );
+
+  const enqueueStatePatchOffline = useCallback(
+    async (
+      partial: Record<string, unknown>,
+      options?: { deletedIds?: Record<string, string[]>; actionLabel?: string }
+    ) => {
+      await enqueueOfflineOperation({
+        uuid: uuidv4(),
+        tenantId: currentTenant.id,
+        entityType: 'state_patch',
+        payload: {
+          patch: partial,
+          expectedRevision: stateRevisionRef.current,
+          deletedIds: options?.deletedIds,
+          actionLabel: options?.actionLabel,
+        },
+        deviceId,
+        createdAt: new Date().toISOString(),
+      });
+      await refreshSyncQueue(currentTenant.id);
+    },
+    [currentTenant.id, deviceId, refreshSyncQueue]
+  );
+
   const persistSnapshotToServer = useCallback(
-    async (partial: Record<string, unknown>) => {
-      if (!isOnline) return;
+    async (
+      partial: Record<string, unknown>,
+      options?: { deletedIds?: Record<string, string[]>; actionLabel?: string }
+    ) => {
+      const archiveId = activeFiscalArchiveIdRef.current;
+      if (archiveId) {
+        if (!isOnline) {
+          notifyToast('error', 'يلزم الاتصال بالخادم لحفظ التعديلات داخل ملف السنة المالية المغلقة.');
+          return;
+        }
+        try {
+          const res = await fetch(
+            `/api/v1/admin/fiscal-archives/${encodeURIComponent(archiveId)}/state`,
+            {
+              method: 'PUT',
+              headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify(partial),
+            }
+          );
+          if (res.status === 401) {
+            const errJson = await res.json().catch(() => ({}));
+            if (errJson?.code === 'SESSION_REPLACED') {
+              forceRemoteLogout(errJson.activeDeviceLabel);
+            }
+            return;
+          }
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => ({}));
+            notifyToast('error', errJson?.message || 'تعذّر حفظ التعديل داخل ملف السنة المالية المغلقة.');
+            return;
+          }
+          const okJson = await res.json().catch(() => null);
+          if (okJson && Number.isFinite(Number(okJson.revision))) {
+            stateRevisionRef.current = Number(okJson.revision);
+          }
+        } catch {
+          notifyToast('error', 'فشل الاتصال بالخادم أثناء الحفظ في ملف السنة المالية المغلقة.');
+        }
+        return;
+      }
+      void syncPartialToOfflineCache(partial, options?.deletedIds);
+      if (!isOnline) {
+        await enqueueStatePatchOffline(partial, options);
+        return;
+      }
       try {
         const headers: Record<string, string> = getAuthHeaders({
           'Content-Type': 'application/json',
@@ -1199,12 +1763,170 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (okJson?.conflictWarning) {
             notifyToast('info', String(okJson.conflictWarning));
           }
+        } else if (res.status >= 500) {
+          await enqueueStatePatchOffline(partial, options);
         }
       } catch {
-        // Offline safe
+        // Offline / transient network failure: preserve mutation in sync queue
+        await enqueueStatePatchOffline(partial, options);
       }
     },
-    [currentTenant.id, currentUserId, forceRemoteLogout, isOnline, notifyToast]
+    [enqueueStatePatchOffline, forceRemoteLogout, getAuthHeaders, isOnline, notifyToast, syncPartialToOfflineCache]
+  );
+
+  const savePurchaseOrders = useCallback(
+    (next: PurchaseOrder[]) => {
+      const normalized = next.map((po) => ({ ...po, tenantId: currentTenant.id }));
+      setPurchaseOrders(normalized);
+      if (activeFiscalArchiveIdRef.current) {
+        void persistSnapshotToServer({ purchaseOrders: normalized }, { actionLabel: 'أوامر الشراء' });
+        return;
+      }
+      writeStorageJson(buildScopedStorageKey('purchase_orders_v1', currentTenant.id), normalized);
+      offlineDb.purchaseOrders
+        .where('tenantId')
+        .equals(currentTenant.id)
+        .delete()
+        .then(() => {
+          if (normalized.length) return offlineDb.purchaseOrders.bulkPut(normalized);
+        })
+        .catch(() => {});
+      if (isOnline) {
+        fetch('/api/v1/purchase-orders', {
+          method: 'PUT',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ purchaseOrders: normalized }),
+        })
+          .then(async (res) => {
+            if (res.status === 401) {
+              const errJson = await res.json().catch(() => ({}));
+              if (errJson?.code === 'SESSION_REPLACED') forceRemoteLogout(errJson.activeDeviceLabel);
+              return;
+            }
+            if (!res.ok && res.status >= 500) {
+              return enqueueStatePatchOffline({ purchaseOrders: normalized }, { actionLabel: 'أوامر الشراء' });
+            }
+          })
+          .catch(() => enqueueStatePatchOffline({ purchaseOrders: normalized }, { actionLabel: 'أوامر الشراء' }));
+      } else {
+        void enqueueStatePatchOffline({ purchaseOrders: normalized }, { actionLabel: 'أوامر الشراء' });
+      }
+    },
+    [currentTenant.id, enqueueStatePatchOffline, forceRemoteLogout, getAuthHeaders, isOnline, persistSnapshotToServer]
+  );
+
+  const saveProductBatches = useCallback(
+    (next: ProductBatch[]) => {
+      const normalized = next.map((b) => ({ ...b, tenantId: currentTenant.id }));
+      setProductBatches(normalized);
+      if (activeFiscalArchiveIdRef.current) {
+        void persistSnapshotToServer({ productBatches: normalized }, { actionLabel: 'التشغيلات' });
+        return;
+      }
+      writeStorageJson(buildScopedStorageKey('product_batches_v1', currentTenant.id), normalized);
+      offlineDb.productBatches
+        .where('tenantId')
+        .equals(currentTenant.id)
+        .delete()
+        .then(() => {
+          if (normalized.length) return offlineDb.productBatches.bulkPut(normalized);
+        })
+        .catch(() => {});
+      if (isOnline) {
+        fetch('/api/v1/inventory-pro', {
+          method: 'PUT',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ productBatches: normalized }),
+        })
+          .then(async (res) => {
+            if (res.status === 401) {
+              const errJson = await res.json().catch(() => ({}));
+              if (errJson?.code === 'SESSION_REPLACED') forceRemoteLogout(errJson.activeDeviceLabel);
+              return;
+            }
+            if (!res.ok && res.status >= 500) {
+              return enqueueStatePatchOffline({ productBatches: normalized }, { actionLabel: 'التشغيلات' });
+            }
+          })
+          .catch(() => enqueueStatePatchOffline({ productBatches: normalized }, { actionLabel: 'التشغيلات' }));
+      } else {
+        void enqueueStatePatchOffline({ productBatches: normalized }, { actionLabel: 'التشغيلات' });
+      }
+    },
+    [currentTenant.id, enqueueStatePatchOffline, forceRemoteLogout, getAuthHeaders, isOnline, persistSnapshotToServer]
+  );
+
+  const saveSerialRecords = useCallback(
+    (next: SerialNumberRecord[]) => {
+      const normalized = next.map((sr) => ({ ...sr, tenantId: currentTenant.id }));
+      setSerialRecords(normalized);
+      if (activeFiscalArchiveIdRef.current) {
+        void persistSnapshotToServer({ serialRecords: normalized }, { actionLabel: 'الأرقام التسلسلية' });
+        return;
+      }
+      writeStorageJson(buildScopedStorageKey('serial_records_v1', currentTenant.id), normalized);
+      offlineDb.serialRecords
+        .where('tenantId')
+        .equals(currentTenant.id)
+        .delete()
+        .then(() => {
+          if (normalized.length) return offlineDb.serialRecords.bulkPut(normalized);
+        })
+        .catch(() => {});
+      if (isOnline) {
+        fetch('/api/v1/inventory-pro', {
+          method: 'PUT',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ serialRecords: normalized }),
+        })
+          .then(async (res) => {
+            if (res.status === 401) {
+              const errJson = await res.json().catch(() => ({}));
+              if (errJson?.code === 'SESSION_REPLACED') forceRemoteLogout(errJson.activeDeviceLabel);
+              return;
+            }
+            if (!res.ok && res.status >= 500) {
+              return enqueueStatePatchOffline({ serialRecords: normalized }, { actionLabel: 'الأرقام التسلسلية' });
+            }
+          })
+          .catch(() => enqueueStatePatchOffline({ serialRecords: normalized }, { actionLabel: 'الأرقام التسلسلية' }));
+      } else {
+        void enqueueStatePatchOffline({ serialRecords: normalized }, { actionLabel: 'الأرقام التسلسلية' });
+      }
+    },
+    [currentTenant.id, enqueueStatePatchOffline, forceRemoteLogout, getAuthHeaders, isOnline, persistSnapshotToServer]
+  );
+
+  const restoreTenantBackup = useCallback(
+    async (payload: unknown, force = false): Promise<{ ok: boolean; message: string; checksumMismatch?: boolean }> => {
+      if (!isOnline) {
+        return { ok: false, message: 'يلزم الاتصال بالخادم لاستعادة النسخة الاحتياطية.' };
+      }
+      try {
+        const res = await fetch('/api/v1/admin/backup/restore', {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ ...(payload as Record<string, unknown>), force }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return {
+            ok: false,
+            checksumMismatch: Boolean(json?.checksumMismatch),
+            message: String(json?.message || 'تعذر استعادة النسخة الاحتياطية.'),
+          };
+        }
+        await hydrateTenant(currentTenant.id);
+        notifyToast('success', String(json?.message || 'تمت استعادة النسخة الاحتياطية بنجاح.'));
+        return { ok: true, message: String(json?.message || 'تمت استعادة النسخة الاحتياطية بنجاح.') };
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'فشل الاتصال بالخادم أثناء الاستعادة.',
+        };
+      }
+    },
+    [currentTenant.id, getAuthHeaders, hydrateTenant, isOnline, notifyToast]
   );
 
   const resetRoleTemplatesAndUsers = useCallback(
@@ -1275,42 +1997,93 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [currentBranch.id, currentTenant.id, persistSnapshotToServer, pushRules]
   );
 
+  const executeSyncQueue = useCallback(
+    async (isManualTrigger: boolean) => {
+      if (!isOnline) {
+        if (isManualTrigger) {
+          notifyToast('warning', 'الاتصال غير متاح حالياً — ستتم المزامنة تلقائياً فور عودة الإنترنت.');
+        }
+        return;
+      }
+      if (syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
+      setIsSyncing(true);
+      try {
+        const res = await processSyncQueue(currentTenant.id, getAuthHeaders());
+        await refreshSyncQueue(currentTenant.id);
+        if (res.sessionReplaced) {
+          syncFailureCountRef.current = 0;
+          forceRemoteLogout(res.activeDeviceLabel);
+          return;
+        }
+        if (res.conflicts.length > 0) {
+          setConflicts(res.conflicts);
+          void offlineDb.conflicts
+            .where('tenantId')
+            .equals(currentTenant.id)
+            .delete()
+            .then(() => offlineDb.conflicts.bulkPut(res.conflicts))
+            .catch(() => {});
+          const unresolvedCount = res.conflicts.filter((c) => !c.resolved).length;
+          if (unresolvedCount > 0) {
+            notifyToast('warning', `تم رصد ${unresolvedCount} تعارض أثناء المزامنة (الخادم هو المصدر النهائي).`);
+          }
+        }
+        if (res.errorMessage) {
+          syncFailureCountRef.current += 1;
+          const backoffMs = Math.min(60_000, 5_000 * Math.pow(2, syncFailureCountRef.current - 1));
+          nextAutoSyncAllowedAtRef.current = Date.now() + backoffMs;
+          if (isManualTrigger || syncFailureCountRef.current === 1) {
+            notifyToast('error', res.errorMessage);
+            triggerNotification('sync.failed', 'فشل مزامنة العمليات', res.errorMessage, 'dashboard');
+          }
+        } else {
+          syncFailureCountRef.current = 0;
+          nextAutoSyncAllowedAtRef.current = 0;
+          if (res.syncedCount > 0 || res.duplicateCount > 0 || res.conflicts.length > 0) {
+            if (res.syncedCount > 0) {
+              notifyToast('success', `تمت مزامنة ${res.syncedCount} عملية معلّقة مع الخادم بنجاح.`);
+            }
+            await hydrateTenant(currentTenant.id);
+          }
+        }
+      } finally {
+        syncInFlightRef.current = false;
+        setIsSyncing(false);
+      }
+    },
+    [currentTenant.id, forceRemoteLogout, getAuthHeaders, hydrateTenant, isOnline, notifyToast, refreshSyncQueue, triggerNotification]
+  );
+
   const syncNow = useCallback(async () => {
-    if (!isOnline) {
-      notifyToast('warning', 'الاتصال غير متاح حالياً — ستتم المزامنة تلقائياً فور عودة الإنترنت.');
+    syncFailureCountRef.current = 0;
+    nextAutoSyncAllowedAtRef.current = 0;
+    await executeSyncQueue(true);
+  }, [executeSyncQueue]);
+
+  // Reset backoff immediately when connectivity transitions from offline -> online
+  useEffect(() => {
+    if (!prevOnlineForSyncRef.current && isOnline) {
+      syncFailureCountRef.current = 0;
+      nextAutoSyncAllowedAtRef.current = 0;
+    }
+    prevOnlineForSyncRef.current = isOnline;
+  }, [isOnline]);
+
+  // Auto-sync when connectivity returns (with exponential backoff guard to avoid infinite loops on server errors)
+  useEffect(() => {
+    if (!isOnline || syncQueueItems.length === 0 || isSyncing || syncInFlightRef.current) return;
+    if (syncFailureCountRef.current >= 5) return;
+    const delayMs = Math.max(0, nextAutoSyncAllowedAtRef.current - Date.now());
+    if (delayMs === 0) {
+      void executeSyncQueue(false);
       return;
     }
-    if (syncInFlightRef.current) return;
-    syncInFlightRef.current = true;
-    setIsSyncing(true);
-    try {
-      const res = await processSyncQueue(currentTenant.id);
-      await refreshSyncQueue(currentTenant.id);
-      if (res.conflicts.length > 0) {
-        setConflicts(res.conflicts);
-        notifyToast('warning', `تم رصد ${res.conflicts.length} تعارض أثناء المزامنة (الخادم هو المصدر النهائي).`);
-      }
-      if (res.errorMessage) {
-        notifyToast('error', res.errorMessage);
-        triggerNotification('sync.failed', 'فشل مزامنة العمليات', res.errorMessage, 'dashboard');
-      } else if (res.syncedCount > 0 || res.duplicateCount > 0) {
-        if (res.syncedCount > 0) {
-          notifyToast('success', `تمت مزامنة ${res.syncedCount} عملية معلّقة مع الخادم بنجاح وربطها بالورديات.`);
-        }
-        await hydrateTenant(currentTenant.id);
-      }
-    } finally {
-      syncInFlightRef.current = false;
-      setIsSyncing(false);
-    }
-  }, [currentTenant.id, hydrateTenant, isOnline, notifyToast, refreshSyncQueue, triggerNotification]);
-
-  // Auto-sync when connectivity returns
-  useEffect(() => {
-    if (isOnline && syncQueueItems.length > 0 && !isSyncing && !syncInFlightRef.current) {
-      syncNow();
-    }
-  }, [isOnline, syncQueueItems.length, isSyncing, syncNow]);
+    const timer = window.setTimeout(() => {
+      void executeSyncQueue(false);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [executeSyncQueue, isOnline, isSyncing, syncQueueItems.length]);
 
   const requestPushPermission = useCallback(async () => {
     if (!('Notification' in window)) {
@@ -1373,6 +2146,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setCurrentUserId(found.id);
           if (found.branchId !== 'all') {
             setCurrentBranchId(found.branchId);
+          }
+          if (found.role === 'driver') {
+            setActiveTab('driver_portal');
+            setActiveSubTab(null);
           }
           notifyToast('info', `تم تسجيل الدخول كـ ${found.name}`);
         });
@@ -1487,6 +2264,33 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return false;
       }
 
+      // Enforce shift close blockers: unpaid online orders & unsettled driver custody
+      const blockers = getShiftCloseBlockers(
+        target.branchId,
+        shiftId,
+        storeOrders,
+        invoices,
+        currentTenant.settings.decimals
+      );
+      if (!blockers.canClose) {
+        const parts: string[] = [];
+        if (blockers.unpaidOnlineOrders.length > 0) {
+          parts.push(
+            `${blockers.unpaidOnlineOrders.length} طلب أونلاين غير مدفوع (${formatMoney(blockers.unpaidOnlineTotal)})`
+          );
+        }
+        if (blockers.unsettledDriverOrders.length > 0) {
+          parts.push(
+            `${blockers.unsettledDriverOrders.length} طلب في ذمة السائقين (${formatMoney(blockers.unsettledDriverTotal)})`
+          );
+        }
+        notifyToast(
+          'error',
+          `لا يمكن إغلاق الوردية لوجود: ${parts.join('، ')}. يرجى تحصيل/تسوية الطلبات والعهد أولاً.`
+        );
+        return false;
+      }
+
       // Reconcile shift totals from all linked branch invoices (including offline-created ones) and expenses
       const linkedInvoices = invoices.filter(
         (i) => i.shiftId === shiftId && i.branchId === target.branchId && i.status === 'completed'
@@ -1581,7 +2385,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
       return true;
     },
-    [can, currentBranch.id, currentTenant.id, currentUser.id, deviceId, expenses, formatMoney, invoices, isBranchManager, isOnline, isSuperAdmin, notifyToast, paymentMethods, persistSnapshotToServer, refreshSyncQueue, shifts, triggerNotification]
+    [can, currentBranch.id, currentTenant.id, currentTenant.settings.decimals, currentUser.id, deviceId, expenses, formatMoney, invoices, isBranchManager, isOnline, isSuperAdmin, notifyToast, paymentMethods, persistSnapshotToServer, refreshSyncQueue, shifts, storeOrders, triggerNotification]
   );
 
   const completeInvoice = useCallback(
@@ -1780,6 +2584,59 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setShifts(nextShifts);
       setInvoices(nextInvoices);
 
+      // Apply local FEFO batch deductions & Serial/IMEI status transitions immediately
+      const batchDeltas = new Map<string, number>();
+      const serialUpdates = new Map<string, 'sold' | 'in_stock'>();
+      for (const it of fullInvoice.items) {
+        if (it.batchId) {
+          const prev = batchDeltas.get(it.batchId) || 0;
+          batchDeltas.set(it.batchId, prev + (fullInvoice.type === 'return' ? it.qty : -it.qty));
+        }
+        if (Array.isArray(it.serialIds) && it.serialIds.length > 0) {
+          for (const sid of it.serialIds) {
+            serialUpdates.set(sid, fullInvoice.type === 'return' ? 'in_stock' : 'sold');
+          }
+        }
+      }
+      if (batchDeltas.size > 0) {
+        const nextBatches = productBatches.map((b) => {
+          const delta = batchDeltas.get(b.id);
+          return delta ? { ...b, qty: Math.max(0, Number((b.qty + delta).toFixed(3))) } : b;
+        });
+        setProductBatches(nextBatches);
+        writeStorageJson(buildScopedStorageKey('product_batches_v1', currentTenant.id), nextBatches);
+        offlineDb.productBatches.bulkPut(nextBatches).catch(() => {});
+      }
+      if (serialUpdates.size > 0) {
+        const nextSerials = serialRecords.map((sr) => {
+          const nextSt = serialUpdates.get(sr.id);
+          return nextSt
+            ? {
+                ...sr,
+                status: nextSt,
+                invoiceRef: fullInvoice.invoiceNumber,
+                customerName: fullInvoice.customerName || sr.customerName,
+              }
+            : sr;
+        });
+        setSerialRecords(nextSerials);
+        writeStorageJson(buildScopedStorageKey('serial_records_v1', currentTenant.id), nextSerials);
+        offlineDb.serialRecords.bulkPut(nextSerials).catch(() => {});
+      }
+
+      if (activeFiscalArchiveIdRef.current) {
+        await persistSnapshotToServer(
+          {
+            invoices: [fullInvoice, ...invoices],
+            products: nextProducts,
+            shifts: nextShifts,
+          },
+          { actionLabel: 'فاتورة داخل سنة مغلقة' }
+        );
+        notifyToast('success', `تم حفظ الفاتورة ${fullInvoice.invoiceNumber} داخل ملف السنة المالية المغلقة.`);
+        return fullInvoice;
+      }
+
       await offlineDb.invoices.put(fullInvoice);
       await offlineDb.products.bulkPut(nextProducts);
       const updatedShift = nextShifts.find((s) => s.id === targetShift.id);
@@ -1807,21 +2664,32 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('warning', `تم إصدار الفاتورة ${fullInvoice.invoiceNumber} دون اتصال وأُضيفت لطابور المزامنة.`);
       } else {
         try {
-          const saleHeaders: Record<string, string> = {
+          const saleHeaders = getAuthHeaders({
             'Content-Type': 'application/json',
-            'X-Tenant-ID': currentTenant.id,
             'Idempotency-Key': uuid,
-          };
-          if (sessionRegisteredRef.current && currentUserId && sessionIdRef.current) {
-            saleHeaders['X-User-ID'] = currentUserId;
-            saleHeaders['X-Session-ID'] = sessionIdRef.current;
-          }
+          });
           const saleRes = await fetch('/api/v1/sales', {
             method: 'POST',
             headers: saleHeaders,
             body: JSON.stringify(fullInvoice),
           });
-          if (!saleRes.ok) throw new Error(`HTTP ${saleRes.status}`);
+          if (saleRes.status === 401) {
+            const errJson = await saleRes.json().catch(() => ({}));
+            if (errJson?.code === 'SESSION_REPLACED') {
+              forceRemoteLogout(errJson.activeDeviceLabel);
+              return fullInvoice;
+            }
+            notifyToast('error', errJson?.message || 'انتهت الجلسة، يرجى تسجيل الدخول.');
+            return fullInvoice;
+          }
+          if (!saleRes.ok) {
+            if (saleRes.status >= 400 && saleRes.status < 500) {
+              const errJson = await saleRes.json().catch(() => ({}));
+              notifyToast('error', errJson?.message || `تعذر اعتماد الفاتورة (${saleRes.status}).`);
+              return fullInvoice;
+            }
+            throw new Error(`HTTP ${saleRes.status}`);
+          }
           notifyToast('success', `تم إكمال الفاتورة ${fullInvoice.invoiceNumber} بنجاح.`);
         } catch {
           const fallbackInv: Invoice = {
@@ -1846,7 +2714,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return fullInvoice;
     },
-    [can, currentBranch.id, currentBranch.name, currentTenant.id, currentTenant.settings.allowNegativeStock, currentTenant.settings.offlineSingleInvoiceNumber, currentUser.id, currentUser.name, currentUserId, customers, deviceId, formatMoney, invoices, isOnline, isSuperAdmin, notifyToast, paymentMethods, products, refreshSyncQueue, shifts, triggerNotification, warehouses]
+    [can, currentBranch.id, currentBranch.name, currentTenant.id, currentTenant.settings.allowNegativeStock, currentTenant.settings.offlineSingleInvoiceNumber, currentUser.id, currentUser.name, customers, deviceId, forceRemoteLogout, formatMoney, getAuthHeaders, invoices, isOnline, isSuperAdmin, notifyToast, paymentMethods, productBatches, products, refreshSyncQueue, serialRecords, shifts, triggerNotification, warehouses]
   );
 
   const holdInvoice = useCallback(
@@ -1898,7 +2766,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const next = invoices.filter((i) => i.id !== invoiceId);
       setInvoices(next);
       offlineDb.invoices.delete(invoiceId).catch(() => {});
-      persistSnapshotToServer({ invoices: next });
+      persistSnapshotToServer(
+        { invoices: next },
+        { deletedIds: { invoices: [invoiceId] }, actionLabel: 'استرجاع فاتورة معلّقة' }
+      );
       return target;
     },
     [can, currentBranch.id, currentUser.id, invoices, isBranchManager, isSuperAdmin, notifyToast, persistSnapshotToServer]
@@ -2049,18 +2920,294 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
         setInstallmentPlans(nextPlans);
         writeStorageJson(buildScopedStorageKey('installment_plans_v1', currentTenant.id), nextPlans);
+        offlineDb.installmentPlans
+          .where('tenantId')
+          .equals(currentTenant.id)
+          .delete()
+          .then(() => {
+            if (nextPlans.length) return offlineDb.installmentPlans.bulkPut(nextPlans);
+          })
+          .catch(() => {});
         if (isOnline) {
           fetch('/api/v1/installments', {
             method: 'PUT',
             headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ plans: nextPlans }),
-          }).catch(() => {});
+          })
+            .then((res) => {
+              if (!res.ok && res.status >= 500) {
+                return enqueueStatePatchOffline({ installmentPlans: nextPlans }, { actionLabel: 'إلغاء خطة تقسيط' });
+              }
+            })
+            .catch(() => enqueueStatePatchOffline({ installmentPlans: nextPlans }, { actionLabel: 'إلغاء خطة تقسيط' }));
+        } else {
+          void enqueueStatePatchOffline({ installmentPlans: nextPlans }, { actionLabel: 'إلغاء خطة تقسيط' });
         }
       }
 
       notifyToast('info', `تم إلغاء الفاتورة ${target.invoiceNumber} وعكس أثرها المالي والمخزني.`);
     },
-    [can, currentBranch.id, currentTenant.id, currentTenant.settings.allowNegativeStock, currentUser.id, customers, installmentPlans, invoices, isBranchManager, isSuperAdmin, notifyToast, paymentMethods, persistSnapshotToServer, products, shifts, warehouses]
+    [can, currentBranch.id, currentTenant.id, currentTenant.settings.allowNegativeStock, currentUser.id, customers, enqueueStatePatchOffline, getAuthHeaders, installmentPlans, invoices, isBranchManager, isOnline, isSuperAdmin, notifyToast, paymentMethods, persistSnapshotToServer, products, shifts, warehouses]
+  );
+
+  const updateInvoice = useCallback(
+    (
+      invoiceId: string,
+      patch: {
+        items: Invoice['items'];
+        subtotal: number;
+        discount: number;
+        tax: number;
+        netTotal: number;
+        payments: Invoice['payments'];
+        changeAmount: number;
+        invoiceCategory?: Invoice['invoiceCategory'];
+        customerId?: string;
+        customerName?: string;
+        salesRepId?: string;
+        salesRepName?: string;
+        invoiceNotes?: string;
+      }
+    ): { ok: boolean; error?: string } => {
+      if (!can('invoice.edit')) {
+        const msg = 'ليس لديك صلاحية تعديل الفواتير أو المرتجعات.';
+        notifyToast('error', msg);
+        return { ok: false, error: msg };
+      }
+      const target = invoices.find((i) => i.id === invoiceId);
+      if (!target) {
+        const msg = 'لم يتم العثور على الفاتورة المطلوبة.';
+        notifyToast('error', msg);
+        return { ok: false, error: msg };
+      }
+      if (target.status !== 'completed') {
+        const msg = 'لا يمكن تعديل فاتورة ملغاة أو غير مكتملة.';
+        notifyToast('error', msg);
+        return { ok: false, error: msg };
+      }
+      if (!isSuperAdmin && target.branchId !== currentBranch.id) {
+        const msg = 'غير مصرح لك بتعديل فاتورة تابعة لفرع آخر.';
+        notifyToast('error', msg);
+        return { ok: false, error: msg };
+      }
+      if (
+        !isSuperAdmin &&
+        target.userId !== currentUser.id &&
+        !(isBranchManager && target.branchId === currentBranch.id)
+      ) {
+        const msg = 'غير مصرح لك بتعديل فاتورة لمستخدم آخر.';
+        notifyToast('error', msg);
+        return { ok: false, error: msg };
+      }
+
+      const targetShift = shifts.find((s) => s.id === target.shiftId);
+      if (!targetShift || targetShift.status !== 'open') {
+        const msg = 'لا يمكن تعديل فاتورة أو مرتجع تابع لوردية مغلقة.';
+        notifyToast('error', msg);
+        return { ok: false, error: msg };
+      }
+
+      const linkedPlan = installmentPlans.find(
+        (p) => p.invoiceId === target.id && p.status !== 'cancelled'
+      );
+      if (linkedPlan && linkedPlan.totalPaidInstallments > 0.001) {
+        const msg = `لا يمكن تعديل الفاتورة ${target.invoiceNumber} من هنا لوجود خطة تقسيط نشطة (${linkedPlan.planNumber}) بأقساط محصّلة.`;
+        notifyToast('error', msg);
+        return { ok: false, error: msg };
+      }
+
+      if (!patch.items || patch.items.length === 0) {
+        const msg = 'يجب أن تحتوي الفاتورة على صنف واحد على الأقل.';
+        notifyToast('error', msg);
+        return { ok: false, error: msg };
+      }
+      if (patch.items.some((it) => !Number.isFinite(it.qty) || it.qty <= 0)) {
+        const msg = 'كميات جميع الأصناف يجب أن تكون أكبر من صفر.';
+        notifyToast('error', msg);
+        return { ok: false, error: msg };
+      }
+
+      const isRet = target.type === 'return';
+      const decimals = currentTenant.settings.decimals ?? 3;
+      const round = (n: number) => Number(n.toFixed(decimals));
+      const newNet = round(Math.max(0, patch.netTotal));
+      const oldNet = round(target.netTotal);
+
+      // Step 1: Reverse old stock impact, then Step 2: apply new stock impact
+      const stockDeltaByVariant = new Map<string, number>();
+      for (const it of target.items) {
+        const key = `${it.productId}::${it.variantId}`;
+        // Sale originally deducted qty -> reverse adds qty. Return originally added qty -> reverse subtracts qty.
+        stockDeltaByVariant.set(key, (stockDeltaByVariant.get(key) || 0) + (isRet ? -it.qty : it.qty));
+      }
+      for (const it of patch.items) {
+        const key = `${it.productId}::${it.variantId}`;
+        stockDeltaByVariant.set(key, (stockDeltaByVariant.get(key) || 0) + (isRet ? it.qty : -it.qty));
+      }
+
+      let nextProducts = products;
+      let stockError: string | null = null;
+      const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
+
+      nextProducts = products.map((prod) => {
+        const hasChange = prod.variants.some((v) => {
+          const d = stockDeltaByVariant.get(`${prod.id}::${v.id}`) || 0;
+          return Math.abs(d) > 0.0001;
+        });
+        if (!hasChange) return prod;
+        return {
+          ...prod,
+          variants: prod.variants.map((v) => {
+            const delta = stockDeltaByVariant.get(`${prod.id}::${v.id}`) || 0;
+            if (Math.abs(delta) <= 0.0001) return v;
+            const res = applyWarehouseStockChange(
+              v,
+              warehouses,
+              target.branchId,
+              target.warehouseId,
+              delta,
+              { allowNegative: allowNeg }
+            );
+            if (!allowNeg && res.previousQty + delta < -0.0001) {
+              stockError = `الرصيد غير كافٍ للصنف ${prod.name} (${v.name}).`;
+            }
+            return res.variant;
+          }),
+        };
+      });
+
+      if (stockError) {
+        notifyToast('error', stockError);
+        return { ok: false, error: stockError };
+      }
+
+      const oldCat = target.invoiceCategory || 'cash';
+      const newCat = patch.invoiceCategory || oldCat;
+      const oldCashPaid =
+        oldCat === 'credit' || oldCat === 'cash_under_collection'
+          ? 0
+          : target.payments
+              .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods) === 'cash')
+              .reduce((sum, p) => sum + p.amount, 0);
+      const newCashPaid =
+        newCat === 'credit' || newCat === 'cash_under_collection'
+          ? 0
+          : patch.payments
+              .filter((p) => classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods) === 'cash')
+              .reduce((sum, p) => sum + p.amount, 0);
+
+      const netDelta = round(newNet - oldNet);
+      const cashDelta = round(newCashPaid - oldCashPaid);
+
+      const updatedInvoice: Invoice = {
+        ...target,
+        items: patch.items,
+        subtotal: round(patch.subtotal),
+        discount: round(patch.discount),
+        tax: round(patch.tax),
+        netTotal: newNet,
+        payments: patch.payments,
+        invoiceCategory: newCat,
+        customerId: patch.customerId ?? null,
+        customerName: patch.customerName ?? null,
+        salesRepId: patch.salesRepId,
+        salesRepName: patch.salesRepName,
+        invoiceNotes: patch.invoiceNotes,
+        collectedAmount:
+          newCat === 'cash'
+            ? newNet
+            : Math.min(newNet, round(Number(target.collectedAmount || 0))),
+        syncStatus: 'pending',
+      };
+
+      const nextInvoices = invoices.map((i) => (i.id === invoiceId ? updatedInvoice : i));
+
+      const nextShifts = shifts.map((s) => {
+        if (s.id !== target.shiftId) return s;
+        return {
+          ...s,
+          totalSales: isRet ? s.totalSales : Math.max(0, round(s.totalSales + netDelta)),
+          totalReturns: isRet ? Math.max(0, round(s.totalReturns + netDelta)) : s.totalReturns,
+          expectedCash: isRet
+            ? round(s.expectedCash - cashDelta)
+            : round(s.expectedCash + cashDelta),
+          events: [
+            ...s.events,
+            {
+              id: `ev_${Date.now()}`,
+              type: 'expense' as const,
+              description: `تعديل ${isRet ? 'مرتجع' : 'فاتورة'} ${target.invoiceNumber} بواسطة ${currentUser.name}`,
+              amount: isRet ? -netDelta : netDelta,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        };
+      });
+
+      // Adjust customer totalSpent & loyaltyPoints
+      let nextCustomers = customers;
+      const oldCustId = target.customerId;
+      const newCustId = patch.customerId;
+      if (oldCustId || newCustId) {
+        const oldSpent = isRet ? -oldNet : oldNet;
+        const newSpent = isRet ? -newNet : newNet;
+        nextCustomers = customers.map((c) => {
+          let deltaSpent = 0;
+          if (oldCustId && c.id === oldCustId) deltaSpent -= oldSpent;
+          if (newCustId && c.id === newCustId) deltaSpent += newSpent;
+          if (Math.abs(deltaSpent) < 0.0001) return c;
+          const deltaPts = Math.round(deltaSpent * 10);
+          const updatedCustomer: Customer = {
+            ...c,
+            totalSpent: Math.max(0, round(c.totalSpent + deltaSpent)),
+            loyaltyPoints: Math.max(0, c.loyaltyPoints + deltaPts),
+          };
+          offlineDb.customers.put(updatedCustomer).catch(() => {});
+          return updatedCustomer;
+        });
+        setCustomers(nextCustomers);
+      }
+
+      setProducts(nextProducts);
+      setShifts(nextShifts);
+      setInvoices(nextInvoices);
+      offlineDb.products.bulkPut(nextProducts).catch(() => {});
+      offlineDb.invoices.put(updatedInvoice).catch(() => {});
+      const updatedShift = nextShifts.find((s) => s.id === target.shiftId);
+      if (updatedShift) offlineDb.shifts.put(updatedShift).catch(() => {});
+
+      persistSnapshotToServer({
+        invoices: nextInvoices,
+        products: nextProducts,
+        shifts: nextShifts,
+        customers: nextCustomers,
+      });
+
+      notifyToast(
+        'success',
+        `تم حفظ تعديلات ${isRet ? 'المرتجع' : 'الفاتورة'} ${target.invoiceNumber} وتحديث المخزون والوردية.`
+      );
+      return { ok: true };
+    },
+    [
+      can,
+      currentBranch.id,
+      currentTenant.settings.allowNegativeStock,
+      currentTenant.settings.decimals,
+      currentUser.id,
+      currentUser.name,
+      customers,
+      installmentPlans,
+      invoices,
+      isBranchManager,
+      isSuperAdmin,
+      notifyToast,
+      paymentMethods,
+      persistSnapshotToServer,
+      products,
+      shifts,
+      warehouses,
+    ]
   );
 
   const addQuickCustomer = useCallback(
@@ -2167,7 +3314,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const next = customers.filter((c) => c.id !== customerId);
       setCustomers(next);
       offlineDb.customers.delete(customerId).catch(() => {});
-      persistSnapshotToServer({ customers: next });
+      persistSnapshotToServer(
+        { customers: next },
+        { deletedIds: { customers: [customerId] }, actionLabel: 'حذف عميل' }
+      );
       notifyToast('info', 'تم حذف العميل.');
     },
     [can, customers, notifyToast, persistSnapshotToServer]
@@ -2434,7 +3584,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (updatedShift) {
         offlineDb.shifts.put(updatedShift).catch(() => {});
       }
-      persistSnapshotToServer({ expenses: nextExpenses, shifts: nextShifts });
+      persistSnapshotToServer(
+        { expenses: nextExpenses, shifts: nextShifts },
+        { deletedIds: { expenses: [expenseId] }, actionLabel: 'حذف مصروف' }
+      );
       notifyToast('info', 'تم حذف المصروف وإعادة المبلغ لصندوق الوردية.');
     },
     [can, currentBranch.id, currentUser.id, expenses, isBranchManager, isSuperAdmin, notifyToast, persistSnapshotToServer, shifts]
@@ -2541,6 +3694,64 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return null;
       }
 
+      // Enforce Chart of Accounts rules (inactive, aggregate, securityLevel, accountSide)
+      const mergedCoa = mergeChartOfAccounts(currentTenant.settings.chartOfAccounts);
+      const coaById = new Map(mergedCoa.map((a) => [a.id, a]));
+      const sideChecks: Array<{ id?: string; side: 'debit' | 'credit'; amount: number }> =
+        draft.lines && draft.lines.length > 0
+          ? draft.lines
+              .filter((ln) => Number(ln.debit || 0) > 0 || Number(ln.credit || 0) > 0)
+              .map((ln) => ({
+                id: ln.accountId,
+                side: Number(ln.debit || 0) > 0 ? 'debit' : 'credit',
+                amount: Number(ln.debit || 0) > 0 ? Number(ln.debit) : Number(ln.credit),
+              }))
+          : [
+              ...(draft.toAccountId ? [{ id: draft.toAccountId, side: 'debit' as const, amount: resolvedAmount }] : []),
+              ...(draft.fromAccountId ? [{ id: draft.fromAccountId, side: 'credit' as const, amount: resolvedAmount }] : []),
+            ];
+
+      const limitWarnings: string[] = [];
+      for (const sc of sideChecks) {
+        if (!sc.id) continue;
+        const acc = coaById.get(sc.id);
+        if (!acc) continue;
+        if (acc.active === false) {
+          notifyToast('error', `لا يمكن الترحيل إلى الحساب غير الفعّال: (${acc.code} - ${acc.name}).`);
+          return null;
+        }
+        if (acc.accountKind === 'aggregate') {
+          notifyToast('error', `الحساب (${acc.code} - ${acc.name}) تجميعي للعرض فقط ولا يقبل الترحيل المباشر.`);
+          return null;
+        }
+        if (
+          !canUserAccessAccountSecurity(acc.securityLevel, {
+            role: currentUser.role,
+            isSuperAdmin,
+            isBranchManager,
+          })
+        ) {
+          notifyToast('error', `درجة سرية الحساب (${acc.code} - ${acc.name}) أعلى من صلاحيات حسابك.`);
+          return null;
+        }
+        if (acc.accountSide === 'debit' && sc.side === 'credit') {
+          notifyToast('error', `الحساب (${acc.code} - ${acc.name}) مضبوط كـ «مدين فقط» ولا يقبل قيداً دائناً.`);
+          return null;
+        }
+        if (acc.accountSide === 'credit' && sc.side === 'debit') {
+          notifyToast('error', `الحساب (${acc.code} - ${acc.name}) مضبوط كـ «دائن فقط» ولا يقبل قيداً مديناً.`);
+          return null;
+        }
+        if (
+          acc.maxLimit &&
+          acc.maxLimit > 0 &&
+          acc.maxLimitSide === sc.side &&
+          sc.amount > acc.maxLimit
+        ) {
+          limitWarnings.push(`${acc.code} (${acc.name})`);
+        }
+      }
+
       const full: AccountingVoucher = {
         ...draft,
         amount: resolvedAmount,
@@ -2554,11 +3765,21 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const next = [full, ...accountingVouchers];
       setAccountingVouchers(next);
       persistSnapshotToServer({ accountingVouchers: next });
-      const label = full.type === 'receipt' ? 'سند القبض' : full.type === 'payment' ? 'سند الصرف' : 'سند اليومية';
+      const label =
+        full.type === 'receipt'
+          ? 'سند القبض'
+          : full.type === 'payment'
+          ? 'سند الصرف'
+          : full.type === 'opening'
+          ? 'سند القيد الافتتاحي'
+          : 'سند اليومية';
       notifyToast('success', `تم اعتماد ${label} (${full.voucherNumber}) بقيمة ${formatMoney(full.amount)}.`);
+      if (limitWarnings.length > 0) {
+        notifyToast('error', `تحذير الحد الأعلى: تجاوز القيد الحد المحدد للحساب: ${limitWarnings.join('، ')}.`);
+      }
       return full;
     },
-    [accountingVouchers, can, currentBranch.id, currentTenant.id, currentTenant.settings.accountingPeriodLockDate, currentTenant.settings.decimals, currentUser.id, currentUser.name, formatMoney, isSuperAdmin, notifyToast, persistSnapshotToServer]
+    [accountingVouchers, can, currentBranch.id, currentTenant.id, currentTenant.settings.accountingPeriodLockDate, currentTenant.settings.chartOfAccounts, currentTenant.settings.decimals, currentUser.id, currentUser.name, currentUser.role, formatMoney, isBranchManager, isSuperAdmin, notifyToast, persistSnapshotToServer]
   );
 
   const reverseAccountingVoucher = useCallback(
@@ -2668,11 +3889,81 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setInvoices(nextInvoices);
       }
 
+      let nextPlans = installmentPlans;
+      let plansChanged = false;
+      nextPlans = installmentPlans.map((plan) => {
+        const hasVoucher = plan.installments.some((it) =>
+          (it.payments || []).some((p) => p.voucherId === target.id)
+        );
+        if (!hasVoucher) return plan;
+        plansChanged = true;
+        const nextItems = plan.installments.map((it) => {
+          const remainingPays = (it.payments || []).filter((p) => p.voucherId !== target.id);
+          if (remainingPays.length === (it.payments || []).length) return it;
+          const nextPaid = roundMoney(
+            remainingPays.reduce((s, p) => s + Number(p.amount || 0), 0),
+            currentTenant.settings.decimals
+          );
+          return {
+            ...it,
+            paidAmount: nextPaid,
+            status:
+              nextPaid >= it.amount - 0.0009
+                ? ('paid' as const)
+                : nextPaid > 0.0009
+                ? ('partial' as const)
+                : ('unpaid' as const),
+            paidAt: nextPaid >= it.amount - 0.0009 ? it.paidAt : undefined,
+            payments: remainingPays,
+          };
+        });
+        return recalcInstallmentPlanTotals(
+          {
+            ...plan,
+            installments: nextItems,
+            updatedAt: nowIso,
+          },
+          currentTenant.settings.decimals
+        );
+      });
+      if (plansChanged) {
+        setInstallmentPlans(nextPlans);
+        writeStorageJson(buildScopedStorageKey('installment_plans_v1', currentTenant.id), nextPlans);
+        offlineDb.installmentPlans
+          .where('tenantId')
+          .equals(currentTenant.id)
+          .delete()
+          .then(() => {
+            if (nextPlans.length) return offlineDb.installmentPlans.bulkPut(nextPlans);
+          })
+          .catch(() => {});
+        if (isOnline) {
+          fetch('/api/v1/installments', {
+            method: 'PUT',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ plans: nextPlans }),
+          })
+            .then(async (res) => {
+              if (res.status === 401) {
+                const errJson = await res.json().catch(() => ({}));
+                if (errJson?.code === 'SESSION_REPLACED') forceRemoteLogout(errJson.activeDeviceLabel);
+                return;
+              }
+              if (!res.ok && res.status >= 500) {
+                return enqueueStatePatchOffline({ installmentPlans: nextPlans }, { actionLabel: 'عكس تحصيل أقساط' });
+              }
+            })
+            .catch(() => enqueueStatePatchOffline({ installmentPlans: nextPlans }, { actionLabel: 'عكس تحصيل أقساط' }));
+        } else {
+          void enqueueStatePatchOffline({ installmentPlans: nextPlans }, { actionLabel: 'عكس تحصيل أقساط' });
+        }
+      }
+
       persistSnapshotToServer({ accountingVouchers: nextVouchers, invoices: nextInvoices });
       notifyToast('success', `تم إلغاء السند ${target.voucherNumber} وإنشاء القيد العكسي ${revNumber}.`);
       return revVoucher;
     },
-    [accountingVouchers, can, currentTenant.id, currentTenant.settings.accountingPeriodLockDate, currentUser.id, currentUser.name, invoices, notifyToast, persistSnapshotToServer]
+    [accountingVouchers, can, currentTenant.id, currentTenant.settings.accountingPeriodLockDate, currentTenant.settings.decimals, currentUser.id, currentUser.name, enqueueStatePatchOffline, forceRemoteLogout, getAuthHeaders, installmentPlans, invoices, isOnline, notifyToast, persistSnapshotToServer]
   );
 
   const deleteAccountingVoucher = useCallback(
@@ -2762,22 +4053,46 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (plansChanged) {
         setInstallmentPlans(nextPlans);
         writeStorageJson(buildScopedStorageKey('installment_plans_v1', currentTenant.id), nextPlans);
+        offlineDb.installmentPlans
+          .where('tenantId')
+          .equals(currentTenant.id)
+          .delete()
+          .then(() => {
+            if (nextPlans.length) return offlineDb.installmentPlans.bulkPut(nextPlans);
+          })
+          .catch(() => {});
         if (isOnline) {
           fetch('/api/v1/installments', {
             method: 'PUT',
             headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ plans: nextPlans }),
-          }).catch(() => {});
+          })
+            .then(async (res) => {
+              if (res.status === 401) {
+                const errJson = await res.json().catch(() => ({}));
+                if (errJson?.code === 'SESSION_REPLACED') forceRemoteLogout(errJson.activeDeviceLabel);
+                return;
+              }
+              if (!res.ok && res.status >= 500) {
+                return enqueueStatePatchOffline({ installmentPlans: nextPlans }, { actionLabel: 'تحديث خطط التقسيط' });
+              }
+            })
+            .catch(() => enqueueStatePatchOffline({ installmentPlans: nextPlans }, { actionLabel: 'تحديث خطط التقسيط' }));
+        } else {
+          void enqueueStatePatchOffline({ installmentPlans: nextPlans }, { actionLabel: 'تحديث خطط التقسيط' });
         }
       }
 
-      persistSnapshotToServer({
-        accountingVouchers: next,
-        ...(target.linkedInvoiceId ? { invoices: nextInvoices } : {}),
-      });
+      persistSnapshotToServer(
+        {
+          accountingVouchers: next,
+          ...(target.linkedInvoiceId ? { invoices: nextInvoices } : {}),
+        },
+        { deletedIds: { accountingVouchers: [voucherId] }, actionLabel: 'حذف سند محاسبي' }
+      );
       notifyToast('info', `تم إلغاء السند ${target.voucherNumber} وعكس أثره المحاسبي.`);
     },
-    [accountingVouchers, can, canAccessRecord, currentTenant.id, currentTenant.settings.decimals, installmentPlans, invoices, notifyToast, persistSnapshotToServer]
+    [accountingVouchers, can, canAccessRecord, currentTenant.id, currentTenant.settings.decimals, enqueueStatePatchOffline, getAuthHeaders, installmentPlans, invoices, isOnline, notifyToast, persistSnapshotToServer]
   );
 
   const collectInvoice = useCallback(
@@ -2910,15 +4225,31 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (next: InstallmentPlan[]) => {
       setInstallmentPlans(next);
       writeStorageJson(installmentsStorageKey, next);
+      offlineDb.installmentPlans
+        .where('tenantId')
+        .equals(currentTenant.id)
+        .delete()
+        .then(() => {
+          if (next.length) return offlineDb.installmentPlans.bulkPut(next);
+        })
+        .catch(() => {});
       if (isOnline) {
         fetch('/api/v1/installments', {
           method: 'PUT',
           headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ plans: next }),
-        }).catch(() => {});
+        })
+          .then((res) => {
+            if (!res.ok && res.status >= 500) {
+              return enqueueStatePatchOffline({ installmentPlans: next }, { actionLabel: 'خطط التقسيط' });
+            }
+          })
+          .catch(() => enqueueStatePatchOffline({ installmentPlans: next }, { actionLabel: 'خطط التقسيط' }));
+      } else {
+        void enqueueStatePatchOffline({ installmentPlans: next }, { actionLabel: 'خطط التقسيط' });
       }
     },
-    [getAuthHeaders, installmentsStorageKey, isOnline]
+    [currentTenant.id, enqueueStatePatchOffline, getAuthHeaders, installmentsStorageKey, isOnline]
   );
 
   const createInstallmentPlan = useCallback(
@@ -4440,12 +5771,30 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [branches, categories, notifyToast, persistSnapshotToServer, units, warehouses]
   );
 
+  const variantHasNonZeroStock = (v: Product['variants'][number]): boolean => {
+    const branchHas = Object.values(v.stockByBranch || {}).some((q) => Math.abs(Number(q || 0)) > 0.0005);
+    const whHas = Object.values(v.stockByWarehouse || {}).some((q) => Math.abs(Number(q || 0)) > 0.0005);
+    return branchHas || whHas;
+  };
+
   const deleteProduct = useCallback(
     (productId: string) => {
+      const target = products.find((p) => p.id === productId);
+      if (!target) return;
+      if (target.variants.some((v) => variantHasNonZeroStock(v))) {
+        notifyToast(
+          'error',
+          `لا يمكن حذف المنتج "${target.name}" نهائياً لوجود رصيد مخزني مسجل له. قم بتصفير أو تسوية أرصدته أولاً.`
+        );
+        return;
+      }
       const next = products.filter((p) => p.id !== productId);
       setProducts(next);
       offlineDb.products.delete(productId).catch(() => {});
-      persistSnapshotToServer({ products: next });
+      persistSnapshotToServer(
+        { products: next },
+        { deletedIds: { products: [productId] }, actionLabel: 'حذف منتج' }
+      );
       notifyToast('info', 'تم حذف المنتج.');
     },
     [notifyToast, persistSnapshotToServer, products]
@@ -4453,11 +5802,26 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteVariantSafely = useCallback(
     (productId: string, variantId: string) => {
+      const targetProd = products.find((p) => p.id === productId);
+      const targetVar = targetProd?.variants.find((v) => v.id === variantId);
+      if (!targetProd || !targetVar) return;
+      if (targetProd.variants.length <= 1) {
+        notifyToast('error', 'لا يمكن حذف التباين الوحيد للمنتج.');
+        return;
+      }
+      if (variantHasNonZeroStock(targetVar)) {
+        notifyToast(
+          'error',
+          `لا يمكن حذف التباين "${targetVar.name}" نهائياً لوجود رصيد مخزني مسجل له. قم بتصفير أو تسوية رصيده أولاً.`
+        );
+        return;
+      }
       const next = products.map((p) => {
         if (p.id !== productId) return p;
         return { ...p, variants: p.variants.filter((v) => v.id !== variantId) };
       });
       setProducts(next);
+      offlineDb.products.bulkPut(next).catch(() => {});
       persistSnapshotToServer({ products: next });
       notifyToast('info', 'تم حذف التباين مع الحفاظ على ثبات باركودات باقي التباينات.');
     },
@@ -4541,20 +5905,49 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('error', 'لا يمكن حذف آخر فرع في الشركة.');
         return;
       }
-      const nextBranches = branches.filter((b) => b.id !== branchId);
+      const targetBranch = branches.find((b) => b.id === branchId);
       const removedWhIds = new Set(warehouses.filter((w) => w.branchId === branchId).map((w) => w.id));
+      const branchHasStock = products.some((p) =>
+        p.variants.some(
+          (v) =>
+            Math.abs(Number(v.stockByBranch?.[branchId] || 0)) > 0.0005 ||
+            Array.from(removedWhIds).some((wId) => Math.abs(Number(v.stockByWarehouse?.[wId] || 0)) > 0.0005)
+        )
+      );
+      if (branchHasStock) {
+        notifyToast(
+          'error',
+          `لا يمكن حذف فرع "${targetBranch?.name || ''}" نهائياً لوجود أرصدة أصناف مسجلة به أو بمخازنه. قم بتحويل أو تصفير الأرصدة أولاً.`
+        );
+        return;
+      }
+      const nextBranches = branches.filter((b) => b.id !== branchId);
       const nextWarehouses = warehouses.filter((w) => w.branchId !== branchId);
+      const nextProducts = products.map((p) => {
+        const hasBranch = p.branchIds.includes(branchId);
+        const hasWh = Boolean(p.warehouseIds?.some((id) => removedWhIds.has(id)));
+        const hasStoreBr = Boolean(p.storeBranchIds?.includes(branchId));
+        if (!hasBranch && !hasWh && !hasStoreBr) return p;
+        return {
+          ...p,
+          branchIds: p.branchIds.filter((id) => id !== branchId),
+          warehouseIds: p.warehouseIds ? p.warehouseIds.filter((id) => !removedWhIds.has(id)) : p.warehouseIds,
+          storeBranchIds: p.storeBranchIds ? p.storeBranchIds.filter((id) => id !== branchId) : p.storeBranchIds,
+        };
+      });
       setBranches(nextBranches);
       setWarehouses(nextWarehouses);
+      setProducts(nextProducts);
       if (currentBranchId === branchId && nextBranches[0]) {
         setCurrentBranchId(nextBranches[0].id);
       }
       offlineDb.branches.delete(branchId).catch(() => {});
       removedWhIds.forEach((id) => offlineDb.warehouses.delete(id).catch(() => {}));
-      persistSnapshotToServer({ branches: nextBranches, warehouses: nextWarehouses });
-      notifyToast('info', 'تم حذف الفرع والمخازن التابعة له.');
+      offlineDb.products.bulkPut(nextProducts).catch(() => {});
+      persistSnapshotToServer({ branches: nextBranches, warehouses: nextWarehouses, products: nextProducts });
+      notifyToast('info', 'تم حذف الفرع والمخازن التابعة له وتحديث ارتباط المنتجات.');
     },
-    [branches, currentBranchId, notifyToast, persistSnapshotToServer, warehouses]
+    [branches, currentBranchId, notifyToast, persistSnapshotToServer, products, warehouses]
   );
 
   const upsertWarehouse = useCallback(
@@ -4604,10 +5997,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
       const hasStock = products.some((p) =>
-        p.variants.some((v) => Math.abs(v.stockByWarehouse?.[warehouseId] || 0) > 0.0005)
+        p.variants.some(
+          (v) =>
+            Math.abs(Number(v.stockByWarehouse?.[warehouseId] || 0)) > 0.0005 ||
+            Math.abs(getVariantWarehouseStock(v, warehouseId, target.branchId, warehouses)) > 0.0005
+        )
       );
       if (hasStock) {
-        notifyToast('error', 'لا يمكن حذف مخزن يحتوي على أرصدة أصناف. يرجى تحويل الرصيد لمخزن آخر أولاً.');
+        notifyToast('error', 'لا يمكن حذف مخزن يحتوي على أرصدة أصناف نهائياً. يرجى تحويل الرصيد لمخزن آخر أولاً.');
         return;
       }
       const usedInDocs =
@@ -4689,6 +6086,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const full: PurchaseInvoice = {
         ...purchase,
         invoiceDate: effectiveInvoiceDate,
+        supplierInvoiceNo: purchase.supplierInvoiceNo?.trim() || undefined,
+        paymentMethodName: purchase.paymentMethodName?.trim() || undefined,
         notes: purchase.notes?.trim() || undefined,
         warehouseId: resolvedWh?.id || purchase.warehouseId,
         warehouseName: resolvedWh?.name || purchase.warehouseName,
@@ -4698,19 +6097,66 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         userName: currentUser.name,
         createdAt: effectiveCreatedAt,
       };
-      let settledNegativeCount = 0;
+      const mergeProductWarehouseScope = (
+        prod: Product,
+        branchId?: string,
+        warehouseId?: string
+      ): { branchIds: string[]; warehouseIds: string[] | undefined } => {
+        const nextBranchIds =
+          branchId && !prod.branchIds.includes(branchId)
+            ? [...prod.branchIds, branchId]
+            : prod.branchIds;
+        if (!warehouseId) {
+          return { branchIds: nextBranchIds, warehouseIds: prod.warehouseIds };
+        }
+        const baseWhIds =
+          prod.warehouseIds && prod.warehouseIds.length > 0
+            ? [...prod.warehouseIds]
+            : prod.branchIds
+                .map((bId) => resolveDefaultWarehouseForBranch(warehouses, bId)?.id)
+                .filter((id): id is string => Boolean(id));
+        if (!baseWhIds.includes(warehouseId)) {
+          baseWhIds.push(warehouseId);
+        }
+        return { branchIds: nextBranchIds, warehouseIds: baseWhIds };
+      };
+
       const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
+      if (full.type === 'purchase_return' && !allowNeg) {
+        const reqMap = new Map<string, { qty: number; name: string }>();
+        for (const it of full.items) {
+          const key = `${it.productId}::${it.variantId}`;
+          const prev = reqMap.get(key);
+          reqMap.set(key, {
+            qty: (prev?.qty || 0) + Math.abs(it.qty),
+            name: `${it.productName}${it.variantName ? ` (${it.variantName})` : ''}`,
+          });
+        }
+        for (const [key, req] of reqMap.entries()) {
+          const [pId, vId] = key.split('::');
+          const prod = products.find((p) => p.id === pId);
+          const v = prod?.variants.find((vr) => vr.id === vId);
+          const avail = v ? getVariantWarehouseStock(v, full.warehouseId, full.branchId, warehouses) : 0;
+          if (req.qty > avail + 0.0001) {
+            notifyToast(
+              'error',
+              `لا يمكن حفظ مرتجع المشتريات: كمية "${req.name}" المطلوبة (${req.qty}) تتجاوز المتاح في ${resolvedWh?.name || 'المخزن'} (${avail}).`
+            );
+            return false;
+          }
+        }
+      }
+
+      let settledNegativeCount = 0;
       const nextPurchases = [full, ...purchases];
       const nextProducts = products.map((prod) => {
         const items = full.items.filter((i) => i.productId === prod.id);
         if (!items.length) return prod;
-        const nextWhIds =
-          full.warehouseId && !prod.warehouseIds?.includes(full.warehouseId)
-            ? [...(prod.warehouseIds || []), full.warehouseId]
-            : prod.warehouseIds;
+        const scoped = mergeProductWarehouseScope(prod, full.branchId, full.warehouseId);
         return {
           ...prod,
-          warehouseIds: nextWhIds,
+          branchIds: scoped.branchIds,
+          warehouseIds: scoped.warehouseIds,
           variants: prod.variants.map((v) => {
             const matched = items.filter((i) => i.variantId === v.id);
             if (!matched.length) return v;
@@ -4800,6 +6246,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const patchedUpdated: PurchaseInvoice = {
         ...updated,
         invoiceDate: effectiveInvoiceDate,
+        supplierInvoiceNo: updated.supplierInvoiceNo?.trim() || undefined,
+        paymentMethodName: updated.paymentMethodName?.trim() || undefined,
         notes: updated.notes?.trim() || undefined,
         createdAt: effectiveCreatedAt,
         warehouseId: resolvedNewWh?.id || updated.warehouseId,
@@ -4808,13 +6256,81 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
 
       const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
+      if (patchedUpdated.type === 'purchase_return' && !allowNeg) {
+        const reqMap = new Map<string, { qty: number; name: string }>();
+        for (const it of patchedUpdated.items) {
+          const key = `${it.productId}::${it.variantId}`;
+          const prev = reqMap.get(key);
+          reqMap.set(key, {
+            qty: (prev?.qty || 0) + Math.abs(it.qty),
+            name: `${it.productName}${it.variantName ? ` (${it.variantName})` : ''}`,
+          });
+        }
+        for (const [key, req] of reqMap.entries()) {
+          const [pId, vId] = key.split('::');
+          const prod = products.find((p) => p.id === pId);
+          const v = prod?.variants.find((vr) => vr.id === vId);
+          if (!v) continue;
+          const oldQty = existing.items
+            .filter((i) => i.productId === pId && i.variantId === vId)
+            .reduce((sum, i) => sum + i.qty, 0);
+          let simulatedVar = v;
+          if (oldQty > 0) {
+            const reverseDelta = existing.type === 'purchase' ? -oldQty : oldQty;
+            simulatedVar = applyWarehouseStockChange(
+              v,
+              warehouses,
+              existing.branchId,
+              existing.warehouseId,
+              reverseDelta,
+              { allowNegative: allowNeg }
+            ).variant;
+          }
+          const avail = getVariantWarehouseStock(
+            simulatedVar,
+            patchedUpdated.warehouseId,
+            patchedUpdated.branchId,
+            warehouses
+          );
+          if (req.qty > avail + 0.0001) {
+            notifyToast(
+              'error',
+              `لا يمكن تعديل مرتجع المشتريات: كمية "${req.name}" المطلوبة (${req.qty}) تتجاوز المتاح في ${resolvedNewWh?.name || 'المخزن'} (${avail}).`
+            );
+            return false;
+          }
+        }
+      }
+
       const nextProducts = products.map((prod) => {
         const oldItems = existing.items.filter((i) => i.productId === prod.id);
         const newItems = patchedUpdated.items.filter((i) => i.productId === prod.id);
         if (!oldItems.length && !newItems.length) return prod;
 
+        let nextBranchIds = prod.branchIds;
+        let nextWarehouseIds = prod.warehouseIds;
+        if (newItems.length > 0) {
+          if (patchedUpdated.branchId && !nextBranchIds.includes(patchedUpdated.branchId)) {
+            nextBranchIds = [...nextBranchIds, patchedUpdated.branchId];
+          }
+          if (patchedUpdated.warehouseId) {
+            const baseWhIds =
+              nextWarehouseIds && nextWarehouseIds.length > 0
+                ? [...nextWarehouseIds]
+                : prod.branchIds
+                    .map((bId) => resolveDefaultWarehouseForBranch(warehouses, bId)?.id)
+                    .filter((id): id is string => Boolean(id));
+            if (!baseWhIds.includes(patchedUpdated.warehouseId)) {
+              baseWhIds.push(patchedUpdated.warehouseId);
+            }
+            nextWarehouseIds = baseWhIds;
+          }
+        }
+
         return {
           ...prod,
+          branchIds: nextBranchIds,
+          warehouseIds: nextWarehouseIds,
           variants: prod.variants.map((v) => {
             const oldQty = oldItems
               .filter((i) => i.variantId === v.id)
@@ -4907,7 +6423,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setPurchases(nextPurchases);
       setProducts(nextProducts);
       offlineDb.products.bulkPut(nextProducts).catch(() => {});
-      persistSnapshotToServer({ purchases: nextPurchases, products: nextProducts });
+      persistSnapshotToServer(
+        { purchases: nextPurchases, products: nextProducts },
+        { deletedIds: { purchases: [purchaseId] }, actionLabel: 'حذف فاتورة مشتريات' }
+      );
       notifyToast('info', 'تم حذف الفاتورة وعكس أثرها المخزني.');
     },
     [can, canAccessRecord, currentTenant.settings.allowNegativeStock, notifyToast, persistSnapshotToServer, products, purchases, warehouses]
@@ -4976,9 +6495,48 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
 
+      if (draft.type === 'waste' && !allowNeg && sourceWh) {
+        const reqMap = new Map<string, { qty: number; name: string }>();
+        for (const item of draft.items) {
+          const key = `${item.productId}::${item.variantId}`;
+          const prev = reqMap.get(key);
+          reqMap.set(key, {
+            qty: (prev?.qty || 0) + Math.abs(item.qty),
+            name: `${item.productName}${item.variantName ? ` (${item.variantName})` : ''}`,
+          });
+        }
+        for (const [key, req] of reqMap.entries()) {
+          const [pId, vId] = key.split('::');
+          const prod = products.find((p) => p.id === pId);
+          const v = prod?.variants.find((vr) => vr.id === vId);
+          const avail = v ? getVariantWarehouseStock(v, sourceWh.id, draft.branchId, warehouses) : 0;
+          if (req.qty > avail + 0.0001) {
+            notifyToast(
+              'error',
+              `كمية الهالك لصنف "${req.name}" (${req.qty}) تتجاوز المتاح في ${sourceWh.name} (${avail}).`
+            );
+            return null;
+          }
+        }
+      }
+
+      const effectiveCreatedAt = resolvePurchaseTimestamp(draft.voucherDate);
+      const effectiveVoucherDate =
+        draft.voucherDate && /^\d{4}-\d{2}-\d{2}$/.test(draft.voucherDate.trim())
+          ? draft.voucherDate.trim()
+          : effectiveCreatedAt.slice(0, 10);
+      if (isDateInLockedPeriod(effectiveVoucherDate, currentTenant.settings.accountingPeriodLockDate)) {
+        notifyToast(
+          'error',
+          `التاريخ ${effectiveVoucherDate} يقع ضمن فترة محاسبية مقفلة حتى ${currentTenant.settings.accountingPeriodLockDate}.`
+        );
+        return null;
+      }
+
       let settledNegativeCount = 0;
       const full: WarehouseInvoice = {
         ...draft,
+        voucherDate: effectiveVoucherDate,
         warehouseId: sourceWh?.id || draft.warehouseId,
         warehouseName: sourceWh?.name || draft.warehouseName,
         ...(draft.type === 'transfer' && targetWh
@@ -4992,15 +6550,23 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         tenantId: currentTenant.id,
         userId: currentUser.id,
         userName: currentUser.name,
-        createdAt: new Date().toISOString(),
+        createdAt: effectiveCreatedAt,
       };
 
       const nextProducts = products.map((prod) => {
         const items = full.items.filter((i) => i.productId === prod.id);
         if (!items.length) return prod;
 
-        let nextBranchIds = prod.branchIds;
-        let nextWarehouseIds = prod.warehouseIds ? [...prod.warehouseIds] : [];
+        let nextBranchIds =
+          full.branchId && !prod.branchIds.includes(full.branchId)
+            ? [...prod.branchIds, full.branchId]
+            : prod.branchIds;
+        const nextWarehouseIds =
+          prod.warehouseIds && prod.warehouseIds.length > 0
+            ? [...prod.warehouseIds]
+            : prod.branchIds
+                .map((bId) => resolveDefaultWarehouseForBranch(warehouses, bId)?.id)
+                .filter((id): id is string => Boolean(id));
         if (full.warehouseId && !nextWarehouseIds.includes(full.warehouseId)) {
           nextWarehouseIds.push(full.warehouseId);
         }
@@ -5135,7 +6701,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return full;
     },
-    [branches, can, currentBranch, currentTenant.id, currentTenant.settings.allowNegativeStock, currentUser.id, currentUser.name, isSuperAdmin, notifyToast, persistSnapshotToServer, products, triggerNotification, warehouseInvoices, warehouses]
+    [branches, can, currentBranch, currentTenant.id, currentTenant.settings.accountingPeriodLockDate, currentTenant.settings.allowNegativeStock, currentUser.id, currentUser.name, isSuperAdmin, notifyToast, persistSnapshotToServer, products, triggerNotification, warehouseInvoices, warehouses]
   );
 
   const deleteWarehouseInvoice = useCallback(
@@ -5202,7 +6768,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setWarehouseInvoices(nextWarehouseInvoices);
       setProducts(nextProducts);
       offlineDb.products.bulkPut(nextProducts).catch(() => {});
-      persistSnapshotToServer({ warehouseInvoices: nextWarehouseInvoices, products: nextProducts });
+      persistSnapshotToServer(
+        { warehouseInvoices: nextWarehouseInvoices, products: nextProducts },
+        { deletedIds: { warehouseInvoices: [invoiceId] }, actionLabel: 'حذف سند مخزني' }
+      );
       notifyToast('info', `تم حذف السند المخزني ${target.referenceNo} وعكس أثره على المخازن.`);
     },
     [can, canAccessRecord, currentTenant.settings.allowNegativeStock, notifyToast, persistSnapshotToServer, products, warehouseInvoices, warehouses]
@@ -5223,7 +6792,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (supplierId: string) => {
       const next = suppliers.filter((s) => s.id !== supplierId);
       setSuppliers(next);
-      persistSnapshotToServer({ suppliers: next });
+      offlineDb.suppliers.delete(supplierId).catch(() => {});
+      persistSnapshotToServer(
+        { suppliers: next },
+        { deletedIds: { suppliers: [supplierId] }, actionLabel: 'حذف مورد' }
+      );
       notifyToast('info', 'تم حذف المورد.');
     },
     [notifyToast, persistSnapshotToServer, suppliers]
@@ -5245,15 +6818,44 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return;
         }
       }
-      const sanitizedUser: User = {
+      const resolvedAuthMode = resolveEffectiveUserAuthMode(user);
+      const cleanPin = String(user.pinCode || '').trim();
+      const rawPassword = typeof user.password === 'string' ? user.password : '';
+      const nextHasPin =
+        resolvedAuthMode === 'password'
+          ? false
+          : Boolean((cleanPin && /^\d{4,10}$/.test(cleanPin)) || user.hasPin);
+      const nextHasPassword =
+        resolvedAuthMode === 'pin'
+          ? false
+          : Boolean(rawPassword.length > 0 || user.hasPassword);
+
+      const userForServer: User = {
         ...user,
         branchId: user.role === 'super_admin' ? 'all' : user.branchId === 'all' ? currentBranch.id : user.branchId,
         salesRepId: user.salesRepId?.trim() || undefined,
+        authMode: resolvedAuthMode,
+        pinCode: resolvedAuthMode === 'password' ? '' : cleanPin,
+        hasPin: nextHasPin,
+        password: resolvedAuthMode === 'pin' ? undefined : rawPassword || undefined,
+        hasPassword: nextHasPassword,
       };
-      const exists = users.some((u) => u.id === sanitizedUser.id);
-      const next = exists ? users.map((u) => (u.id === sanitizedUser.id ? sanitizedUser : u)) : [...users, sanitizedUser];
-      setUsers(next);
-      persistSnapshotToServer({ users: next });
+      void syncOfflineUserCredentialConfig(userForServer);
+
+      const sanitizedForState: User = {
+        ...userForServer,
+        pinCode: '',
+        password: undefined,
+      };
+      const exists = users.some((u) => u.id === userForServer.id);
+      const nextForServer = exists
+        ? users.map((u) => (u.id === userForServer.id ? userForServer : u))
+        : [...users, userForServer];
+      const nextForState = exists
+        ? users.map((u) => (u.id === sanitizedForState.id ? sanitizedForState : u))
+        : [...users, sanitizedForState];
+      setUsers(nextForState);
+      persistSnapshotToServer({ users: nextForServer });
       notifyToast('success', exists ? 'تم تحديث بيانات وصلاحيات المستخدم.' : 'تم إنشاء المستخدم بنجاح.');
     },
     [currentBranch.id, isBranchManager, isSuperAdmin, notifyToast, persistSnapshotToServer, users]
@@ -5473,10 +7075,32 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [currentTenant.id, hydrateTenant, notifyToast]
   );
 
-  const resolveConflict = useCallback((conflictId: string) => {
-    setConflicts((prev) => prev.map((c) => (c.id === conflictId ? { ...c, resolved: true } : c)));
-    notifyToast('success', 'تم اعتماد قرار الخادم وإغلاق التعارض.');
-  }, [notifyToast]);
+  const resolveConflict = useCallback(
+    (conflictId: string) => {
+      const next = conflicts.map((c) => (c.id === conflictId ? { ...c, resolved: true } : c));
+      setConflicts(next);
+      const resolvedItem = next.find((c) => c.id === conflictId);
+      if (resolvedItem) {
+        offlineDb.conflicts.put(resolvedItem).catch(() => {});
+      }
+      if (isOnline) {
+        fetch(`/api/v1/conflicts/${encodeURIComponent(conflictId)}/resolve`, {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        })
+          .then((res) => {
+            if (!res.ok) {
+              return enqueueStatePatchOffline({ conflicts: next }, { actionLabel: 'حل تعارض مزامنة' });
+            }
+          })
+          .catch(() => enqueueStatePatchOffline({ conflicts: next }, { actionLabel: 'حل تعارض مزامنة' }));
+      } else {
+        void enqueueStatePatchOffline({ conflicts: next }, { actionLabel: 'حل تعارض مزامنة' });
+      }
+      notifyToast('success', 'تم اعتماد قرار الخادم وإغلاق التعارض.');
+    },
+    [conflicts, enqueueStatePatchOffline, getAuthHeaders, isOnline, notifyToast]
+  );
 
   // =========================================================================
   // E-COMMERCE STORE ACTIONS & REAL-TIME NEW ORDER SOUND NOTIFICATION
@@ -5491,16 +7115,16 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         activeController?.abort();
         const controller = new AbortController();
         activeController = controller;
-        const res = await fetch('/api/v1/bootstrap', {
+        const res = await fetch('/api/v1/store/orders', {
           headers: { 'X-Tenant-ID': currentTenant.id },
           signal: controller.signal,
         });
         if (!res.ok || !active) return;
         const json = await res.json();
         if (Number.isFinite(Number(json?.revision))) {
-          stateRevisionRef.current = Number(json.revision);
+          stateRevisionRef.current = Math.max(stateRevisionRef.current, Number(json.revision));
         }
-        const incoming = (json?.data?.storeOrders || []) as StoreOrder[];
+        const incoming = (json?.storeOrders || []) as StoreOrder[];
         if (!Array.isArray(incoming)) return;
 
         if (storeOrdersInitializedRef.current) {
@@ -5523,7 +7147,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         knownNewOrderIdsRef.current = new Set(incoming.map((o) => o.id));
         storeOrdersInitializedRef.current = true;
-        setStoreOrders(incoming);
+        if (JSON.stringify(incoming) !== JSON.stringify(storeOrdersRef.current)) {
+          setStoreOrders(incoming);
+        }
       } catch {
         // ignore transient errors
       }
@@ -5871,34 +7497,82 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateStoreOrderStatus = useCallback(
     (orderId: string, status: StoreOrderStatus, driverId?: string) => {
-      const driver = driverId ? storeDrivers.find((d) => d.id === driverId) : undefined;
-      let nextDrivers = storeDrivers;
       const targetOrder = storeOrders.find((o) => o.id === orderId);
+      if (!targetOrder) return;
+      const nowIso = new Date().toISOString();
+      const effectiveDriverId = driverId !== undefined ? driverId || undefined : targetOrder.driverId;
+      const driver = effectiveDriverId ? storeDrivers.find((d) => d.id === effectiveDriverId) : undefined;
+
+      // Completing an order automatically marks it paid and converts/links it into the branch's active open shift
+      if (status === 'completed' && targetOrder.status !== 'completed') {
+        const branchOpenShift =
+          shifts.find((s) => s.status === 'open' && s.branchId === targetOrder.branchId) ||
+          shifts.find((s) => s.status === 'open');
+        if (!branchOpenShift && !targetOrder.linkedInvoiceId) {
+          notifyToast(
+            'warning',
+            'لا توجد وردية مفتوحة لإصدار الفاتورة وخصم المخزون للطلب — افتح وردية أو استخدم شاشة إكمال الطلبات أولاً.'
+          );
+          return;
+        }
+        if (branchOpenShift && !targetOrder.linkedInvoiceId) {
+          // Use inline conversion directly with paymentStatus: 'paid' so invoice, stock & shift stay 100% consistent
+          const inv = acceptAndCompleteOnlineOrderRef.current?.(orderId, branchOpenShift.id, {
+            paymentStatus: 'paid',
+            driverId: effectiveDriverId,
+          });
+          if (inv) return;
+        }
+        // If already linked to an invoice and still unpaid, mark paid cleanly into its shift
+        if (targetOrder.linkedInvoiceId && targetOrder.paymentStatus !== 'paid') {
+          markOnlineOrderPaidRef.current?.(orderId);
+        }
+      }
+
+      let nextDrivers = storeDrivers;
       const nextOrders = storeOrders.map((o) => {
         if (o.id !== orderId) return o;
-        if (status === 'completed' && o.status !== 'completed' && (driver || o.driverId)) {
-          const dId = driver?.id || o.driverId;
+        if (status === 'completed' && o.status !== 'completed' && effectiveDriverId) {
           nextDrivers = storeDrivers.map((d) =>
-            d.id === dId ? { ...d, totalDelivered: (d.totalDelivered || 0) + 1 } : d
+            d.id === effectiveDriverId ? { ...d, totalDelivered: (d.totalDelivered || 0) + 1 } : d
           );
         }
         return {
           ...o,
           status,
-          driverId: driver ? driver.id : o.driverId,
-          driverName: driver ? driver.name : o.driverName,
-          updatedAt: new Date().toISOString(),
+          paymentStatus: status === 'completed' ? ('paid' as const) : o.paymentStatus,
+          paidAt: status === 'completed' ? o.paidAt || nowIso : o.paidAt,
+          completedAt: status === 'completed' ? o.completedAt || nowIso : o.completedAt,
+          assignedToDriverAt:
+            driver && driver.id !== o.driverId ? nowIso : o.assignedToDriverAt,
+          pickedUpAt: status === 'out_for_delivery' ? o.pickedUpAt || nowIso : o.pickedUpAt,
+          driverId: driver ? driver.id : driverId === '' ? undefined : o.driverId,
+          driverName: driver ? driver.name : driverId === '' ? undefined : o.driverName,
+          updatedAt: nowIso,
         };
       });
       setStoreOrders(nextOrders);
       if (nextDrivers !== storeDrivers) setStoreDrivers(nextDrivers);
       persistSnapshotToServer({ storeOrders: nextOrders, storeDrivers: nextDrivers });
-      if (targetOrder) {
-        notifyToast('success', `تم تحديث حالة الطلب ${targetOrder.orderNumber}.`);
-      }
+      notifyToast(
+        'success',
+        status === 'completed'
+          ? `تم إكمال الطلب ${targetOrder.orderNumber} وتحويله إلى مدفوع.`
+          : `تم تحديث حالة الطلب ${targetOrder.orderNumber}.`
+      );
     },
-    [notifyToast, persistSnapshotToServer, storeDrivers, storeOrders]
+    [notifyToast, persistSnapshotToServer, shifts, storeDrivers, storeOrders]
   );
+
+  const acceptAndCompleteOnlineOrderRef = useRef<
+    | ((
+        orderId: string,
+        shiftId: string,
+        opts?: { paymentStatus?: StorePaymentStatus; driverId?: string }
+      ) => Invoice | null)
+    | null
+  >(null);
+  const markOnlineOrderPaidRef = useRef<((orderId: string) => void) | null>(null);
 
   const acceptAndCompleteOnlineOrder = useCallback(
     (
@@ -6098,19 +7772,23 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       });
 
+      const nowCompletionIso = new Date().toISOString();
       const nextOrders = storeOrders.map((o) =>
         o.id === order.id
           ? {
               ...o,
               status: 'completed' as const,
               paymentStatus: effectivePayStatus,
+              paidAt: isActuallyPaid ? o.paidAt || nowCompletionIso : o.paidAt,
+              completedAt: o.completedAt || nowCompletionIso,
+              assignedToDriverAt: driver && driver.id !== o.driverId ? nowCompletionIso : o.assignedToDriverAt,
               driverId: driver?.id || o.driverId,
               driverName: driver?.name || o.driverName,
               linkedInvoiceId: invoiceId,
               linkedShiftId: shift.id,
               acceptedByUserId: currentUser.id,
               acceptedByUserName: currentUser.name,
-              updatedAt: new Date().toISOString(),
+              updatedAt: nowCompletionIso,
             }
           : o
       );
@@ -6202,7 +7880,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const nextOrders = storeOrders.map((o) =>
         o.id === orderId
-          ? { ...o, paymentStatus: 'paid' as const, updatedAt: nowIso }
+          ? { ...o, paymentStatus: 'paid' as const, paidAt: o.paidAt || nowIso, updatedAt: nowIso }
           : o
       );
 
@@ -6286,173 +7964,545 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ]
   );
 
-  const value: PosContextValue = {
-    activeTab,
-    setActiveTab,
-    activeSubTab,
-    setActiveSubTab,
-    navigateTo,
-    darkMode,
-    toggleDarkMode,
-    tenants,
-    currentTenant,
-    switchTenant,
-    branches,
-    currentBranch,
-    switchBranch,
-    warehouses,
-    users,
-    currentUser,
-    switchUser,
-    isLoggedIn,
-    login,
-    logout,
-    isSuperAdmin,
-    isBranchManager,
-    isSalesRep,
-    linkedSalesRepId,
-    canAccessShift,
-    canAccessRecord,
-    roleTemplates,
-    addRoleTemplate,
-    updateRoleTemplate,
-    deleteRoleTemplate,
-    resetRoleTemplatesAndUsers,
-    can,
-    categories,
-    units,
-    products,
-    paymentMethods,
-    salesReps,
-    salesRepCommissionSchemes,
-    customers,
-    shifts,
-    invoices,
-    suppliers,
-    purchases,
-    warehouseInvoices,
-    expenses,
-    accountingVouchers,
-    installmentPlans,
-    expenseCategories,
-    labelTemplates,
-    printJobs,
-    pushRules,
-    pushSubscriptions,
-    notifications,
-    apiKeys,
-    webhooks,
-    auditLogs,
-    conflicts,
-    syncQueueItems,
-    isOnline,
-    simulatedOffline,
-    setSimulatedOffline,
-    isSyncing,
-    syncNow,
-    deviceId,
-    swUpdateAvailable,
-    applySwUpdate,
-    pushPermission,
-    requestPushPermission,
-    toasts,
-    notifyToast,
-    dismissToast,
-    formatMoney,
-    openShift,
-    closeShift,
-    completeInvoice,
-    holdInvoice,
-    resumeHeldInvoice,
-    deleteOrVoidInvoice,
-    addQuickCustomer,
-    upsertCustomer,
-    deleteCustomer,
-    upsertSalesRep,
-    deleteSalesRep,
-    upsertCommissionScheme,
-    deleteCommissionScheme,
-    addExpense,
-    deleteExpense,
-    addExpenseCategory,
-    deleteExpenseCategory,
-    addAccountingVoucher,
-    reverseAccountingVoucher,
-    deleteAccountingVoucher,
-    collectInvoice,
-    createInstallmentPlan,
-    createStandaloneInstallmentInvoice,
-    collectInstallmentPayment,
-    collectBulkInstallmentPayments,
-    updateInstallmentSchedule,
-    updateInstallmentInvoice,
-    cancelInstallmentPlan,
-    upsertProduct,
-    importProductsBulk,
-    deleteProduct,
-    deleteVariantSafely,
-    upsertCategory,
-    deleteCategory,
-    upsertUnit,
-    deleteUnit,
-    upsertBranch,
-    deleteBranch,
-    upsertWarehouse,
-    deleteWarehouse,
-    addPurchase,
-    updatePurchase,
-    deletePurchase,
-    addWarehouseInvoice,
-    deleteWarehouseInvoice,
-    upsertSupplier,
-    deleteSupplier,
-    upsertUser,
-    deleteUser,
-    upsertLabelTemplate,
-    deleteLabelTemplate,
-    logPrintJob,
-    markNotificationRead,
-    markAllNotificationsRead,
-    deleteNotification,
-    clearReadNotifications,
-    togglePushRule,
-    triggerNotification,
-    revokePushSubscription,
-    createApiKey,
-    revokeApiKey,
-    addWebhook,
-    updateTenantSettings,
-    updatePaymentMethods,
-    createNewTenant,
-    resetTenantData,
-    resolveConflict,
-    refreshAllTenants,
-    storeSettings,
-    storeSlides,
-    storeOffers,
-    storeCoupons,
-    storeDeliveryZones,
-    storeDrivers,
-    storeCustomers,
-    storeOrders,
-    updateStoreSettings,
-    upsertStoreSlide,
-    deleteStoreSlide,
-    upsertStoreOffer,
-    deleteStoreOffer,
-    upsertStoreCoupon,
-    deleteStoreCoupon,
-    upsertStoreDeliveryZone,
-    importStoreDeliveryZonesBulk,
-    deleteStoreDeliveryZone,
-    upsertStoreDriver,
-    deleteStoreDriver,
-    updateStoreOrderStatus,
-    acceptAndCompleteOnlineOrder,
-    markOnlineOrderPaid,
-    unacceptedNewStoreOrdersCount,
-    getAuthHeaders,
-  };
+  acceptAndCompleteOnlineOrderRef.current = acceptAndCompleteOnlineOrder;
+  markOnlineOrderPaidRef.current = markOnlineOrderPaid;
+
+  const settleDriverCustody = useCallback(
+    (
+      driverId: string,
+      shiftId: string,
+      orderIds: string[],
+      opts?: { notes?: string }
+    ): DriverSettlement | null => {
+      if (!isSuperAdmin && !can('drivers.settle') && !can('shift.close')) {
+        notifyToast('error', 'ليست لديك صلاحية تسوية عهدة السائقين.');
+        return null;
+      }
+      const driver = storeDrivers.find((d) => d.id === driverId);
+      if (!driver) {
+        notifyToast('error', 'السائق غير موجود.');
+        return null;
+      }
+      const shift = shifts.find((s) => s.id === shiftId && s.status === 'open');
+      if (!shift) {
+        notifyToast('error', 'يجب اختيار وردية مفتوحة للفرع لتسوية عهدة السائق معها.');
+        return null;
+      }
+      const targetOrders = storeOrders.filter(
+        (o) => orderIds.includes(o.id) && o.driverId === driverId && isOrderInDriverCustody(o)
+      );
+      if (targetOrders.length === 0) {
+        notifyToast('warning', 'لا توجد طلبات غير مسواة محددة لهذا السائق.');
+        return null;
+      }
+      const nowIso = new Date().toISOString();
+      const settlementId = `dset_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const decimals = currentTenant.settings.decimals;
+
+      let cashCollected = 0;
+      let electronicCollected = 0;
+      let totalOrderValue = 0;
+      for (const o of targetOrders) {
+        totalOrderValue += o.netTotal || 0;
+        if (isCashStoreOrder(o)) cashCollected += o.netTotal || 0;
+        else electronicCollected += o.netTotal || 0;
+      }
+      totalOrderValue = roundMoney(totalOrderValue, decimals);
+      cashCollected = roundMoney(cashCollected, decimals);
+      electronicCollected = roundMoney(electronicCollected, decimals);
+
+      const targetIdSet = new Set(targetOrders.map((o) => o.id));
+      let newlyPaidSales = 0;
+      let newlyPaidCash = 0;
+      let newlyPaidCount = 0;
+
+      // Mark orders settled (and paid/completed if still in_transit COD) without double-counting already paid orders
+      const nextOrders = storeOrders.map((o) => {
+        if (!targetIdSet.has(o.id)) return o;
+        const wasPaid = o.paymentStatus === 'paid';
+        if (!wasPaid) {
+          newlyPaidSales += o.netTotal || 0;
+          if (isCashStoreOrder(o)) newlyPaidCash += o.netTotal || 0;
+          newlyPaidCount += 1;
+        }
+        return {
+          ...o,
+          status: 'completed' as const,
+          paymentStatus: 'paid' as const,
+          paidAt: o.paidAt || nowIso,
+          completedAt: o.completedAt || nowIso,
+          driverSettledAt: nowIso,
+          driverSettledShiftId: shift.id,
+          driverSettledByUserId: currentUser.id,
+          driverSettledByUserName: currentUser.name,
+          driverSettlementId: settlementId,
+          updatedAt: nowIso,
+        };
+      });
+
+      const nextInvoices = invoices.map((inv) => {
+        if (!inv.onlineOrderId || !targetIdSet.has(inv.onlineOrderId)) return inv;
+        if (isOnlineInvoicePaid(inv)) return inv;
+        const matchedOrd = targetOrders.find((o) => o.id === inv.onlineOrderId);
+        const pmMatch =
+          paymentMethods.find((pm) =>
+            matchedOrd && isCashStoreOrder(matchedOrd) ? pm.type === 'cash' : pm.type !== 'cash'
+          ) || paymentMethods[0];
+        return {
+          ...inv,
+          invoiceCategory: 'cash' as const,
+          collectionStatus: 'collected' as const,
+          collectedAmount: inv.netTotal,
+          onlinePaymentStatus: 'paid' as const,
+          payments: [
+            {
+              paymentMethodId: pmMatch?.id || 'pm_cash',
+              methodName: matchedOrd?.paymentMethodLabel || 'نقداً عند التسوية',
+              amount: inv.netTotal,
+            },
+          ],
+          invoiceNotes: (inv.invoiceNotes || '').replace(' — غير محتسب مالياً حتى الدفع الفعلي', ''),
+        };
+      });
+
+      const nextShifts = shifts.map((s) => {
+        if (s.id !== shift.id) return s;
+        return {
+          ...s,
+          totalSales: roundMoney(s.totalSales + newlyPaidSales, decimals),
+          expectedCash: roundMoney(s.expectedCash + newlyPaidCash, decimals),
+          invoiceCount: s.invoiceCount + newlyPaidCount,
+          events: [
+            ...s.events,
+            {
+              id: `ev_dset_${Date.now().toString(36)}`,
+              type: 'sale' as const,
+              description: `تسوية عهدة السائق ${driver.name} (${targetOrders.length} طلب · نقدي ${formatMoney(cashCollected)} · إلكتروني ${formatMoney(electronicCollected)})`,
+              amount: newlyPaidCash,
+              createdAt: nowIso,
+            },
+          ],
+        };
+      });
+
+      const settlement: DriverSettlement = {
+        id: settlementId,
+        tenantId: currentTenant.id,
+        branchId: shift.branchId,
+        driverId: driver.id,
+        driverName: driver.name,
+        shiftId: shift.id,
+        cashierUserId: currentUser.id,
+        cashierUserName: currentUser.name,
+        orderIds: Array.from(targetIdSet),
+        orderCount: targetOrders.length,
+        totalOrderValue,
+        cashCollected,
+        electronicCollected,
+        settledAmount: cashCollected,
+        notes: opts?.notes?.trim() || undefined,
+        settledAt: nowIso,
+      };
+
+      const nextSettlements = [settlement, ...driverSettlements];
+      setStoreOrders(nextOrders);
+      setInvoices(nextInvoices);
+      setShifts(nextShifts);
+      setDriverSettlements(nextSettlements);
+
+      persistSnapshotToServer({
+        storeOrders: nextOrders,
+        invoices: nextInvoices,
+        shifts: nextShifts,
+        driverSettlements: nextSettlements,
+      });
+
+      notifyToast(
+        'success',
+        `تمت تسوية عهدة السائق ${driver.name} (${targetOrders.length} طلب · إجمالي ${formatMoney(totalOrderValue)}) مع الوردية.`
+      );
+      return settlement;
+    },
+    [
+      can,
+      currentTenant.id,
+      currentTenant.settings.decimals,
+      currentUser.id,
+      currentUser.name,
+      driverSettlements,
+      formatMoney,
+      invoices,
+      isSuperAdmin,
+      notifyToast,
+      paymentMethods,
+      persistSnapshotToServer,
+      shifts,
+      storeDrivers,
+      storeOrders,
+    ]
+  );
+
+  const value = useMemo<PosContextValue>(
+    () => ({
+      activeTab,
+      setActiveTab,
+      activeSubTab,
+      setActiveSubTab,
+      navigateTo,
+      darkMode,
+      setDarkMode,
+      toggleDarkMode,
+      tenants,
+      currentTenant,
+      switchTenant,
+      branches,
+      currentBranch,
+      switchBranch,
+      warehouses,
+      users,
+      currentUser,
+      switchUser,
+      isLoggedIn,
+      login,
+      logout,
+      isSuperAdmin,
+      activeFiscalArchiveId,
+      activeFiscalArchiveMeta,
+      switchFiscalArchive,
+      isBranchManager,
+      isSalesRep,
+      linkedSalesRepId,
+      canAccessShift,
+      canAccessRecord,
+      roleTemplates,
+      addRoleTemplate,
+      updateRoleTemplate,
+      deleteRoleTemplate,
+      resetRoleTemplatesAndUsers,
+      can,
+      categories,
+      units,
+      products,
+      paymentMethods,
+      salesReps,
+      salesRepCommissionSchemes,
+      customers,
+      shifts,
+      invoices,
+      suppliers,
+      purchases,
+      purchaseOrders,
+      warehouseInvoices,
+      productBatches,
+      serialRecords,
+      expenses,
+      accountingVouchers,
+      installmentPlans,
+      savePurchaseOrders,
+      saveProductBatches,
+      saveSerialRecords,
+      restoreTenantBackup,
+      expenseCategories,
+      labelTemplates,
+      printJobs,
+      pushRules,
+      pushSubscriptions,
+      notifications,
+      apiKeys,
+      webhooks,
+      auditLogs,
+      conflicts,
+      syncQueueItems,
+      isOnline,
+      simulatedOffline,
+      setSimulatedOffline,
+      isSyncing,
+      syncNow,
+      deviceId,
+      swUpdateAvailable,
+      applySwUpdate,
+      pushPermission,
+      requestPushPermission,
+      toasts,
+      notifyToast,
+      dismissToast,
+      formatMoney,
+      openShift,
+      closeShift,
+      completeInvoice,
+      holdInvoice,
+      resumeHeldInvoice,
+      updateInvoice,
+      deleteOrVoidInvoice,
+      addQuickCustomer,
+      upsertCustomer,
+      deleteCustomer,
+      upsertSalesRep,
+      deleteSalesRep,
+      upsertCommissionScheme,
+      deleteCommissionScheme,
+      addExpense,
+      deleteExpense,
+      addExpenseCategory,
+      deleteExpenseCategory,
+      addAccountingVoucher,
+      reverseAccountingVoucher,
+      deleteAccountingVoucher,
+      collectInvoice,
+      createInstallmentPlan,
+      createStandaloneInstallmentInvoice,
+      collectInstallmentPayment,
+      collectBulkInstallmentPayments,
+      updateInstallmentSchedule,
+      updateInstallmentInvoice,
+      cancelInstallmentPlan,
+      upsertProduct,
+      importProductsBulk,
+      deleteProduct,
+      deleteVariantSafely,
+      upsertCategory,
+      deleteCategory,
+      upsertUnit,
+      deleteUnit,
+      upsertBranch,
+      deleteBranch,
+      upsertWarehouse,
+      deleteWarehouse,
+      addPurchase,
+      updatePurchase,
+      deletePurchase,
+      addWarehouseInvoice,
+      deleteWarehouseInvoice,
+      upsertSupplier,
+      deleteSupplier,
+      upsertUser,
+      deleteUser,
+      upsertLabelTemplate,
+      deleteLabelTemplate,
+      logPrintJob,
+      markNotificationRead,
+      markAllNotificationsRead,
+      deleteNotification,
+      clearReadNotifications,
+      togglePushRule,
+      triggerNotification,
+      revokePushSubscription,
+      createApiKey,
+      revokeApiKey,
+      addWebhook,
+      updateTenantSettings,
+      updatePaymentMethods,
+      createNewTenant,
+      resetTenantData,
+      resolveConflict,
+      refreshAllTenants,
+      storeSettings,
+      storeSlides,
+      storeOffers,
+      storeCoupons,
+      storeDeliveryZones,
+      storeDrivers,
+      driverSettlements,
+      storeCustomers,
+      storeOrders,
+      updateStoreSettings,
+      upsertStoreSlide,
+      deleteStoreSlide,
+      upsertStoreOffer,
+      deleteStoreOffer,
+      upsertStoreCoupon,
+      deleteStoreCoupon,
+      upsertStoreDeliveryZone,
+      importStoreDeliveryZonesBulk,
+      deleteStoreDeliveryZone,
+      upsertStoreDriver,
+      deleteStoreDriver,
+      updateStoreOrderStatus,
+      acceptAndCompleteOnlineOrder,
+      markOnlineOrderPaid,
+      settleDriverCustody,
+      unacceptedNewStoreOrdersCount,
+      getAuthHeaders,
+    }),
+    [
+      activeTab,
+      setActiveTab,
+      activeSubTab,
+      navigateTo,
+      darkMode,
+      toggleDarkMode,
+      tenants,
+      currentTenant,
+      switchTenant,
+      branches,
+      currentBranch,
+      switchBranch,
+      warehouses,
+      users,
+      currentUser,
+      switchUser,
+      isLoggedIn,
+      login,
+      logout,
+      isSuperAdmin,
+      activeFiscalArchiveId,
+      activeFiscalArchiveMeta,
+      switchFiscalArchive,
+      isBranchManager,
+      isSalesRep,
+      linkedSalesRepId,
+      canAccessShift,
+      canAccessRecord,
+      roleTemplates,
+      addRoleTemplate,
+      updateRoleTemplate,
+      deleteRoleTemplate,
+      resetRoleTemplatesAndUsers,
+      can,
+      categories,
+      units,
+      products,
+      paymentMethods,
+      salesReps,
+      salesRepCommissionSchemes,
+      customers,
+      shifts,
+      invoices,
+      suppliers,
+      purchases,
+      purchaseOrders,
+      warehouseInvoices,
+      productBatches,
+      serialRecords,
+      expenses,
+      accountingVouchers,
+      installmentPlans,
+      savePurchaseOrders,
+      saveProductBatches,
+      saveSerialRecords,
+      restoreTenantBackup,
+      expenseCategories,
+      labelTemplates,
+      printJobs,
+      pushRules,
+      pushSubscriptions,
+      notifications,
+      apiKeys,
+      webhooks,
+      auditLogs,
+      conflicts,
+      syncQueueItems,
+      isOnline,
+      simulatedOffline,
+      isSyncing,
+      syncNow,
+      deviceId,
+      swUpdateAvailable,
+      applySwUpdate,
+      pushPermission,
+      requestPushPermission,
+      toasts,
+      notifyToast,
+      dismissToast,
+      formatMoney,
+      openShift,
+      closeShift,
+      completeInvoice,
+      holdInvoice,
+      resumeHeldInvoice,
+      updateInvoice,
+      deleteOrVoidInvoice,
+      addQuickCustomer,
+      upsertCustomer,
+      deleteCustomer,
+      upsertSalesRep,
+      deleteSalesRep,
+      upsertCommissionScheme,
+      deleteCommissionScheme,
+      addExpense,
+      deleteExpense,
+      addExpenseCategory,
+      deleteExpenseCategory,
+      addAccountingVoucher,
+      reverseAccountingVoucher,
+      deleteAccountingVoucher,
+      collectInvoice,
+      createInstallmentPlan,
+      createStandaloneInstallmentInvoice,
+      collectInstallmentPayment,
+      collectBulkInstallmentPayments,
+      updateInstallmentSchedule,
+      updateInstallmentInvoice,
+      cancelInstallmentPlan,
+      upsertProduct,
+      importProductsBulk,
+      deleteProduct,
+      deleteVariantSafely,
+      upsertCategory,
+      deleteCategory,
+      upsertUnit,
+      deleteUnit,
+      upsertBranch,
+      deleteBranch,
+      upsertWarehouse,
+      deleteWarehouse,
+      addPurchase,
+      updatePurchase,
+      deletePurchase,
+      addWarehouseInvoice,
+      deleteWarehouseInvoice,
+      upsertSupplier,
+      deleteSupplier,
+      upsertUser,
+      deleteUser,
+      upsertLabelTemplate,
+      deleteLabelTemplate,
+      logPrintJob,
+      markNotificationRead,
+      markAllNotificationsRead,
+      deleteNotification,
+      clearReadNotifications,
+      togglePushRule,
+      triggerNotification,
+      revokePushSubscription,
+      createApiKey,
+      revokeApiKey,
+      addWebhook,
+      updateTenantSettings,
+      updatePaymentMethods,
+      createNewTenant,
+      resetTenantData,
+      resolveConflict,
+      refreshAllTenants,
+      storeSettings,
+      storeSlides,
+      storeOffers,
+      storeCoupons,
+      storeDeliveryZones,
+      storeDrivers,
+      driverSettlements,
+      storeCustomers,
+      storeOrders,
+      updateStoreSettings,
+      upsertStoreSlide,
+      deleteStoreSlide,
+      upsertStoreOffer,
+      deleteStoreOffer,
+      upsertStoreCoupon,
+      deleteStoreCoupon,
+      upsertStoreDeliveryZone,
+      importStoreDeliveryZonesBulk,
+      deleteStoreDeliveryZone,
+      upsertStoreDriver,
+      deleteStoreDriver,
+      updateStoreOrderStatus,
+      acceptAndCompleteOnlineOrder,
+      markOnlineOrderPaid,
+      settleDriverCustody,
+      unacceptedNewStoreOrdersCount,
+      getAuthHeaders,
+    ]
+  );
 
   return <PosContext.Provider value={value}>{children}</PosContext.Provider>;
 };

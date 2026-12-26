@@ -31,8 +31,10 @@ import {
   Landmark,
   Layers,
   LayoutDashboard,
+  Lock,
   MapPin,
   Package,
+  Palette,
   Pin,
   Printer,
   Receipt,
@@ -190,19 +192,18 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         tab: 'store_admin',
         subTab: 'orders',
         isDefaultForTab: true,
-        label: 'لوحة الطلبات',
-        keywords: 'online order طلب اونلاين متجر',
+        label: 'الطلبات والتجهيز',
+        keywords: 'online order kanban fulfillment طلب اونلاين متجر تجهيز',
         icon: ShoppingBag,
         permission: 'store.view',
       },
       {
-        id: 'store_fulfillment',
-        tab: 'store_admin',
-        subTab: 'fulfillment',
-        label: 'لوحة التجهيز (Kanban)',
-        keywords: 'kanban fulfillment تجهيز طلبات مراحل',
-        icon: Columns3,
-        permission: 'store.view',
+        id: 'drivers_system',
+        tab: 'drivers',
+        label: 'السائقون والعهد والعمولات',
+        keywords: 'driver custody settlement commission سائق عهدة تسوية عمولة توصيل',
+        icon: Truck,
+        permission: 'drivers.view',
       },
       {
         id: 'store_offers',
@@ -226,9 +227,9 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         id: 'store_delivery',
         tab: 'store_admin',
         subTab: 'delivery',
-        label: 'التوصيل والسائقون',
-        keywords: 'delivery driver سائق مناطق توصيل',
-        icon: Truck,
+        label: 'مناطق التوصيل (مرجع)',
+        keywords: 'delivery zones مناطق توصيل',
+        icon: MapPin,
         permission: 'store.delivery',
       },
       {
@@ -624,21 +625,21 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         permission: 'accounting.payment',
       },
       {
-        id: 'acc_journal',
-        tab: 'accounting',
-        subTab: 'journal',
-        label: 'سند يومية (بسيط)',
-        keywords: 'journal قيد يومية بسيط',
-        icon: ArrowLeftRight,
-        permission: 'accounting.journal',
-      },
-      {
         id: 'acc_journal_compound',
         tab: 'accounting',
         subTab: 'journal_compound',
         label: 'قيد يومية مركّب',
-        keywords: 'compound journal قيد مركب متعدد اسطر',
+        keywords: 'compound journal قيد يومية مركب متعدد اسطر',
         icon: Layers,
+        permission: 'accounting.journal',
+      },
+      {
+        id: 'acc_opening',
+        tab: 'accounting',
+        subTab: 'opening',
+        label: 'سند قيد افتتاحي',
+        keywords: 'opening balance voucher قيد افتتاحي ارصدة بداية',
+        icon: FilePlus2,
         permission: 'accounting.journal',
       },
       {
@@ -746,6 +747,24 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
             keywords: 'bank reconciliation مطابقة بنك تسوية بنكية',
             icon: ClipboardCheck,
             anyPermissions: ['accounting.closing_reports', 'accounting.view'],
+          },
+          {
+            id: 'acc_period_compare',
+            tab: 'accounting',
+            subTab: 'period_compare',
+            label: 'مقارنة فترتين',
+            keywords: 'compare period مقارنة فترتين سنوية',
+            icon: ArrowLeftRight,
+            anyPermissions: ['accounting.closing_reports', 'accounting.view'],
+          },
+          {
+            id: 'acc_fiscal_rollover',
+            tab: 'accounting',
+            subTab: 'fiscal_rollover',
+            label: 'إقفال وتدوير السنة المالية',
+            keywords: 'fiscal rollover closing اقفال تدوير سنة مالية',
+            icon: Lock,
+            permission: 'accounting.closing_reports',
           },
         ],
       },
@@ -1101,6 +1120,15 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
             keywords: 'company logo شركة شعار هوية',
             icon: Store,
             anyPermissions: ['settings.company', 'settings.manage'],
+          },
+          {
+            id: 'set_appearance',
+            tab: 'settings',
+            subTab: 'appearance',
+            label: 'المظهر والثيم',
+            keywords: 'theme appearance color glass ios مظهر ثيم الوان زجاج خط',
+            icon: Palette,
+            anyPermissions: ['settings.company', 'settings.invoicing', 'settings.payments', 'settings.manage', 'tenant.super_admin'],
           },
           {
             id: 'set_printing',
@@ -1606,13 +1634,22 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
 
   const renderSidebarContent = (isCollapsed: boolean) => (
     <div
-      className={`h-full flex flex-col bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 transition-all duration-200 overscroll-contain ${
+      className={`ui-sidebar-root h-full flex flex-col bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 transition-all duration-200 overscroll-contain ${
         isCollapsed ? 'w-[74px]' : 'w-72 max-w-[85vw]'
       }`}
     >
       {/* Brand Header */}
-      <div className="h-16 px-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2.5 overflow-hidden">
+      <div className="ui-sb-divider h-16 px-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            navigateTo('dashboard');
+            onCloseMobile();
+          }}
+          title="الانتقال إلى لوحة التحكم الرئيسية"
+          aria-label="الانتقال إلى لوحة التحكم الرئيسية"
+          className="flex items-center gap-2.5 overflow-hidden min-w-0 text-right rounded-lg p-1 -m-1 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+        >
           {currentTenant.settings.logoDataUrl ? (
             <div className="w-9 h-9 rounded-lg bg-white border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
               <img
@@ -1627,23 +1664,23 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
             </div>
           )}
           {!isCollapsed && (
-            <span className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+            <span className="ui-sb-title text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
               {currentTenant.name}
             </span>
           )}
-        </div>
+        </button>
 
         <button
           onClick={onToggleCollapse}
           title={isCollapsed ? 'توسيع القائمة' : 'طي القائمة'}
-          className="hidden lg:flex p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+          className="ui-sb-icon-btn hidden lg:flex p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
         >
           {isCollapsed ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
         </button>
 
         <button
           onClick={onCloseMobile}
-          className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+          className="ui-sb-icon-btn lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
         >
           <X className="w-5 h-5" />
         </button>
@@ -1671,19 +1708,19 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                 }
               }}
               placeholder="بحث سريع في القوائم..."
-              className="w-full h-8 pr-8 pl-12 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900"
+              className="ui-sb-search w-full h-8 pr-8 pl-12 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900"
             />
             {searchQuery ? (
               <button
                 type="button"
                 onClick={() => setSearchQuery('')}
-                className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                className="ui-sb-muted absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
                 title="مسح البحث"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             ) : (
-              <kbd className="absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-mono-tabular px-1 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-500 border border-slate-300/60 dark:border-slate-700">
+              <kbd className="ui-sb-muted absolute left-2 top-1/2 -translate-y-1/2 text-[11px] font-mono-tabular px-1 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-500 border border-slate-300/60 dark:border-slate-700">
                 Alt+/
               </kbd>
             )}
@@ -1691,11 +1728,12 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
 
           {!searchQuery && (
             <div className="space-y-1.5">
-              <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold">
+              <div className="ui-sb-segment grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold">
                 <button
                   type="button"
+                  data-active={sidebarMode === 'cashier' ? 'true' : 'false'}
                   onClick={() => toggleSidebarMode('cashier')}
-                  className={`py-1 rounded-md transition-colors ${
+                  className={`ui-sb-segment-btn py-1 rounded-md transition-colors ${
                     sidebarMode === 'cashier'
                       ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm'
                       : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
@@ -1705,8 +1743,9 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-active={sidebarMode === 'admin' ? 'true' : 'false'}
                   onClick={() => toggleSidebarMode('admin')}
-                  className={`py-1 rounded-md transition-colors ${
+                  className={`ui-sb-segment-btn py-1 rounded-md transition-colors ${
                     sidebarMode === 'admin'
                       ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm'
                       : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
@@ -1715,14 +1754,14 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                   وضع الإدارة
                 </button>
               </div>
-              <div className="px-0.5 flex items-center justify-between text-[11px] text-slate-400">
+              <div className="ui-sb-muted px-0.5 flex items-center justify-between text-[11px] text-slate-400">
                 <span className="font-semibold">
                   {sidebarMode === 'cashier' ? 'القائمة المختصرة' : 'القائمة الكاملة'}
                 </span>
                 <button
                   type="button"
                   onClick={collapseAll}
-                  className="text-teal-700 dark:text-teal-400 font-semibold hover:underline"
+                  className="ui-sb-title text-teal-700 dark:text-teal-400 font-semibold hover:underline"
                 >
                   طي الكل
                 </button>
@@ -1750,7 +1789,8 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                 return (
                   <div
                     key={item.id}
-                    className={`group flex items-center gap-1 rounded-lg transition-colors ${
+                    data-active={active ? 'true' : 'false'}
+                    className={`ui-sb-item group flex items-center gap-1 rounded-lg transition-colors ${
                       active
                         ? 'bg-teal-700 text-white'
                         : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -1758,6 +1798,15 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                   >
                     <button
                       type="button"
+                      onMouseEnter={() => {
+                        if (item.tab === 'pos') void import('./PosTerminalView');
+                        else if (item.tab === 'reports' || item.tab === 'sales_report' || item.tab === 'inventory_report') void import('./ReportsView');
+                        else if (item.tab === 'warehouse' || item.tab === 'warehouse_report') void import('./WarehouseView');
+                        else if (item.tab === 'accounting' || item.tab === 'accounting_report') void import('./AccountingView');
+                      }}
+                      onFocus={() => {
+                        if (item.tab === 'pos') void import('./PosTerminalView');
+                      }}
                       onClick={() => {
                         navigateTo(item.tab, item.subTab ?? null);
                         setSearchQuery('');
@@ -1816,7 +1865,8 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                   return (
                     <div
                       key={`pin_${item.id}`}
-                      className={`group flex items-center rounded-lg transition-colors ${
+                      data-active={active ? 'true' : 'false'}
+                      className={`ui-sb-item group flex items-center rounded-lg transition-colors ${
                         active
                           ? 'bg-teal-700 text-white'
                           : 'text-slate-700 dark:text-slate-200 hover:bg-amber-50 dark:hover:bg-amber-950/20'
@@ -1824,6 +1874,12 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                     >
                       <button
                         type="button"
+                        onMouseEnter={() => {
+                          if (item.tab === 'pos') void import('./PosTerminalView');
+                        }}
+                        onFocus={() => {
+                          if (item.tab === 'pos') void import('./PosTerminalView');
+                        }}
                         onClick={() => {
                           navigateTo(item.tab, item.subTab ?? null);
                           onCloseMobile();
@@ -1882,7 +1938,8 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                       onCloseMobile();
                     }}
                     aria-label={group.label}
-                    className={`relative w-full flex items-center justify-center px-2 py-2.5 rounded-lg transition-colors ${
+                    data-active={groupHasActive ? 'true' : 'false'}
+                    className={`ui-sb-item relative w-full flex items-center justify-center px-2 py-2.5 rounded-lg transition-colors ${
                       groupHasActive
                         ? 'bg-teal-700 text-white'
                         : hoveredFlyout?.groupId === group.id
@@ -1913,8 +1970,9 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                     <div key={item.id} className="space-y-0.5">
                       <button
                         type="button"
+                        data-group-active={active ? 'true' : 'false'}
                         onClick={() => toggleGroup(item.id)}
-                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg ${
+                        className={`ui-sb-group w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg ${
                           depth > 0 ? 'text-[11px]' : 'text-xs'
                         } font-semibold transition-colors ${
                           active
@@ -1927,19 +1985,19 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                           <span className="truncate">{item.label}</span>
                         </span>
                         <span className="flex items-center gap-1 shrink-0">
-                          <span className="text-[11px] font-normal text-slate-400 tabular-nums">
+                          <span className="ui-sb-muted text-[11px] font-normal text-slate-400 tabular-nums">
                             {item.children.length}
                           </span>
                           {subOpen ? (
-                            <ChevronDown className="w-3 h-3 text-slate-400" />
+                            <ChevronDown className="ui-sb-muted w-3 h-3 text-slate-400" />
                           ) : (
-                            <ChevronLeft className="w-3 h-3 text-slate-400" />
+                            <ChevronLeft className="ui-sb-muted w-3 h-3 text-slate-400" />
                           )}
                         </span>
                       </button>
 
                       {subOpen && (
-                        <div className="mr-3 pr-2 border-r border-slate-200 dark:border-slate-700/80 space-y-0.5 py-0.5">
+                        <div className="ui-sb-branch-line mr-3 pr-2 border-r border-slate-200 dark:border-slate-700/80 space-y-0.5 py-0.5">
                           {item.children.map((sub) => renderTreeLeaf(sub, depth + 1))}
                         </div>
                       )}
@@ -1953,7 +2011,8 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                 return (
                   <div
                     key={item.id}
-                    className={`group flex items-center rounded-lg transition-colors ${
+                    data-active={active ? 'true' : 'false'}
+                    className={`ui-sb-item group flex items-center rounded-lg transition-colors ${
                       active
                         ? 'bg-teal-700 text-white'
                         : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -1961,6 +2020,15 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                   >
                     <button
                       type="button"
+                      onMouseEnter={() => {
+                        if (item.tab === 'pos') void import('./PosTerminalView');
+                        else if (item.tab === 'reports' || item.tab === 'sales_report' || item.tab === 'inventory_report') void import('./ReportsView');
+                        else if (item.tab === 'warehouse' || item.tab === 'warehouse_report') void import('./WarehouseView');
+                        else if (item.tab === 'accounting' || item.tab === 'accounting_report') void import('./AccountingView');
+                      }}
+                      onFocus={() => {
+                        if (item.tab === 'pos') void import('./PosTerminalView');
+                      }}
                       onClick={() => {
                         navigateTo(item.tab, item.subTab ?? null);
                         onCloseMobile();
@@ -2000,8 +2068,9 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                 <div key={group.id} className="space-y-0.5">
                   <button
                     type="button"
+                    data-group-active={groupHasActive ? 'true' : 'false'}
                     onClick={() => toggleGroup(group.id)}
-                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-bold transition-colors ${
+                    className={`ui-sb-group w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-bold transition-colors ${
                       groupHasActive
                         ? 'bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300'
                         : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70'
@@ -2013,19 +2082,19 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                     </span>
                     <span className="flex items-center gap-1.5 shrink-0">
                       {renderBadge(groupBadge)}
-                      <span className="text-[11px] font-normal text-slate-400 tabular-nums">
+                      <span className="ui-sb-muted text-[11px] font-normal text-slate-400 tabular-nums">
                         {group.children.length}
                       </span>
                       {isOpen ? (
-                        <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                        <ChevronDown className="ui-sb-muted w-3.5 h-3.5 text-slate-400" />
                       ) : (
-                        <ChevronLeft className="w-3.5 h-3.5 text-slate-400" />
+                        <ChevronLeft className="ui-sb-muted w-3.5 h-3.5 text-slate-400" />
                       )}
                     </span>
                   </button>
 
                   {isOpen && (
-                    <div className="mr-3.5 pr-2.5 border-r border-slate-200 dark:border-slate-700/80 space-y-0.5 py-0.5">
+                    <div className="ui-sb-branch-line mr-3.5 pr-2.5 border-r border-slate-200 dark:border-slate-700/80 space-y-0.5 py-0.5">
                       {group.id === 'store_group' && (
                         <a
                           href="/store"
@@ -2051,7 +2120,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       </nav>
 
       {/* Compact User Profile Footer */}
-      <div className="border-t border-slate-200 dark:border-slate-800 p-2.5 shrink-0 bg-slate-50/70 dark:bg-slate-950/50">
+      <div className="ui-sb-footer border-t border-slate-200 dark:border-slate-800 p-2.5 shrink-0 bg-slate-50/70 dark:bg-slate-950/50">
         {isCollapsed ? (
           <div
             title={`${currentUser.name} — ${roleLabel} (${currentBranch.name})`}
@@ -2065,10 +2134,10 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
               {userInitials}
             </div>
             <div className="min-w-0 flex-1">
-              <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+              <div className="ui-sb-title text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
                 {currentUser.name}
               </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              <div className="ui-sb-muted text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 {roleLabel} · {isSuperAdmin ? 'جميع الفروع' : currentBranch.name}
               </div>
             </div>
@@ -2107,6 +2176,9 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
           <button
             key={item.id}
             type="button"
+            onMouseEnter={() => {
+              if (item.tab === 'pos') void import('./PosTerminalView');
+            }}
             onClick={() => {
               navigateTo(item.tab, item.subTab ?? null);
               setHoveredFlyout(null);
@@ -2131,7 +2203,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         onMouseEnter={clearFlyoutTimer}
         onMouseLeave={scheduleFlyoutClose}
         style={{ top: clampedTop, right: 80 }}
-        className="fixed z-50 hidden lg:flex flex-col w-60 max-h-[75vh] overflow-y-auto rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl p-2 no-print"
+        className="ui-glass-popover fixed z-[60] hidden lg:flex flex-col w-60 max-h-[75vh] overflow-y-auto rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl p-2 no-print"
       >
         <div className="px-2.5 py-1.5 mb-1 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2 text-xs font-extrabold text-teal-800 dark:text-teal-300">
           <FlyIcon className="w-4 h-4 shrink-0" />

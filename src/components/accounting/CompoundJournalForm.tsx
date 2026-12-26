@@ -15,6 +15,9 @@ interface CompoundJournalFormProps {
   postingAccounts: AccountComputedNode[];
   groupAccounts: AccountComputedNode[];
   formatMoney: (value: number) => string;
+  voucherType?: 'journal' | 'opening';
+  defaultCategory?: string;
+  submitLabel?: string;
   onSubmit: (payload: {
     voucherNumber: string;
     dateStr: string;
@@ -33,15 +36,21 @@ export const CompoundJournalForm: React.FC<CompoundJournalFormProps> = ({
   postingAccounts,
   groupAccounts,
   formatMoney,
+  voucherType = 'journal',
+  defaultCategory,
+  submitLabel,
   onSubmit,
 }) => {
+  const isOpening = voucherType === 'opening';
+  const resolvedDefaultCategory = defaultCategory || (isOpening ? 'سند قيد افتتاحي' : 'قيد يومية مركّب');
+
   const today = (() => {
     const n = new Date();
     return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}-${String(n.getDate()).padStart(2, '0')}`;
   })();
 
   const [dateStr, setDateStr] = useState(today);
-  const [category, setCategory] = useState('قيد يومية مركّب');
+  const [category, setCategory] = useState(resolvedDefaultCategory);
   const [referenceNo, setReferenceNo] = useState('');
   const [notes, setNotes] = useState('');
   const [attachmentName, setAttachmentName] = useState('');
@@ -54,8 +63,8 @@ export const CompoundJournalForm: React.FC<CompoundJournalFormProps> = ({
   ]);
 
   const voucherNumber = useMemo(
-    () => getNextSequentialVoucherNumber('journal', existingVoucherNumbers, dateStr),
-    [dateStr, existingVoucherNumbers]
+    () => getNextSequentialVoucherNumber(voucherType, existingVoucherNumbers, dateStr),
+    [dateStr, existingVoucherNumbers, voucherType]
   );
 
   const parsedLines: AccountingVoucherLine[] = useMemo(
@@ -118,7 +127,7 @@ export const CompoundJournalForm: React.FC<CompoundJournalFormProps> = ({
       const ok = onSubmit({
         voucherNumber,
         dateStr,
-        category: category.trim() || 'قيد يومية مركّب',
+        category: category.trim() || resolvedDefaultCategory,
         referenceNo: referenceNo.trim() || undefined,
         notes: notes.trim(),
         lines: activeLines,
@@ -187,7 +196,7 @@ export const CompoundJournalForm: React.FC<CompoundJournalFormProps> = ({
       <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-visible">
         <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <span className="font-bold text-slate-800 dark:text-slate-200">
-            سطور القيد المركّب ({rows.length} سطور)
+            {isOpening ? `سطور القيد الافتتاحي (${rows.length} سطور)` : `سطور القيد المركّب (${rows.length} سطور)`}
           </span>
           <button
             type="button"
@@ -199,29 +208,27 @@ export const CompoundJournalForm: React.FC<CompoundJournalFormProps> = ({
           </button>
         </div>
 
+        {/* Desktop Column Headers: مدين - دائن - الحساب - البيان */}
+        <div className="hidden md:grid md:grid-cols-12 gap-2.5 px-3 py-2 bg-slate-50/70 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-400">
+          <div className="md:col-span-2">مدين</div>
+          <div className="md:col-span-2">دائن</div>
+          <div className="md:col-span-4">الحساب</div>
+          <div className="md:col-span-3">البيان</div>
+          <div className="md:col-span-1 text-left">حذف</div>
+        </div>
+
         <div className="divide-y divide-slate-100 dark:divide-slate-800">
           {rows.map((row, idx) => (
             <div key={row.key} className="p-3 grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
-              <div className="md:col-span-5">
-                <label className="block md:hidden text-[11px] text-slate-500 mb-1">الحساب {idx + 1}</label>
-                <AccountSearchPicker
-                  label=""
-                  accounts={postingAccounts}
-                  groupAccounts={groupAccounts}
-                  value={row.accountId}
-                  onChange={(accId) => updateRow(row.key, { accountId: accId })}
-                  placeholder={`اختر الحساب للسطر ${idx + 1}...`}
-                  formatMoney={formatMoney}
-                  hideBalanceLabel
-                />
-              </div>
               <div className="md:col-span-2">
-                <label className="block md:hidden text-[11px] text-slate-500 mb-1">مدين</label>
+                <label className="block md:hidden text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 mb-1">
+                  مدين (السطر {idx + 1})
+                </label>
                 <input
                   type="number"
                   step="any"
                   min="0"
-                  placeholder="مدين 0.000"
+                  placeholder="0.000"
                   value={row.debit}
                   onChange={(e) =>
                     updateRow(row.key, {
@@ -233,12 +240,14 @@ export const CompoundJournalForm: React.FC<CompoundJournalFormProps> = ({
                 />
               </div>
               <div className="md:col-span-2">
-                <label className="block md:hidden text-[11px] text-slate-500 mb-1">دائن</label>
+                <label className="block md:hidden text-[11px] font-semibold text-rose-700 dark:text-rose-400 mb-1">
+                  دائن (السطر {idx + 1})
+                </label>
                 <input
                   type="number"
                   step="any"
                   min="0"
-                  placeholder="دائن 0.000"
+                  placeholder="0.000"
                   value={row.credit}
                   onChange={(e) =>
                     updateRow(row.key, {
@@ -249,10 +258,28 @@ export const CompoundJournalForm: React.FC<CompoundJournalFormProps> = ({
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 tabular-nums font-semibold text-rose-700 dark:text-rose-400"
                 />
               </div>
-              <div className="md:col-span-2">
+              <div className="md:col-span-4">
+                <label className="block md:hidden text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                  الحساب
+                </label>
+                <AccountSearchPicker
+                  label=""
+                  accounts={postingAccounts}
+                  groupAccounts={groupAccounts}
+                  value={row.accountId}
+                  onChange={(accId) => updateRow(row.key, { accountId: accId })}
+                  placeholder={`اختر الحساب للسطر ${idx + 1}...`}
+                  formatMoney={formatMoney}
+                  hideBalanceLabel
+                />
+              </div>
+              <div className="md:col-span-3">
+                <label className="block md:hidden text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                  البيان
+                </label>
                 <input
                   type="text"
-                  placeholder="بيان السطر"
+                  placeholder="بيان السطر..."
                   value={row.memo}
                   onChange={(e) => updateRow(row.key, { memo: e.target.value })}
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2"
@@ -337,7 +364,11 @@ export const CompoundJournalForm: React.FC<CompoundJournalFormProps> = ({
         className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold inline-flex items-center justify-center gap-2 disabled:opacity-45 transition-colors"
       >
         <Check className="w-4 h-4" />
-        <span>{isSubmitting ? 'جاري الترحيل...' : 'اعتماد وترحيل القيد المركّب'}</span>
+        <span>
+          {isSubmitting
+            ? 'جاري الترحيل...'
+            : submitLabel || (isOpening ? 'اعتماد وترحيل سند القيد الافتتاحي' : 'اعتماد وترحيل القيد المركّب')}
+        </span>
       </button>
     </form>
   );

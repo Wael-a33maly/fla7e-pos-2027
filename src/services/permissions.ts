@@ -7,6 +7,7 @@ export const ROLE_LABELS: Record<RoleKey, string> = {
   cashier: 'كاشير نقطة البيع',
   warehouse: 'أمين مخزن ومشتريات',
   sales_rep: 'مندوب مبيعات وتحصيل',
+  driver: 'سائق توصيل',
 };
 
 export const ALL_PERMISSIONS: { key: PermissionKey; label: string; group: string; description?: string }[] = [
@@ -21,7 +22,7 @@ export const ALL_PERMISSIONS: { key: PermissionKey; label: string; group: string
   { key: 'pos.hold', label: 'تعليق واسترجاع الفواتير', group: 'نقطة البيع' },
   { key: 'pos.scale', label: 'استخدام الميزان الإلكتروني', group: 'نقطة البيع' },
   { key: 'pos.print_format_switch', label: 'تبديل مقاس الطباعة (حراري / A4 / Letter)', group: 'نقطة البيع' },
-  { key: 'pos.online_orders', label: 'استلام وقبول طلبات المتجر الإلكتروني داخل الوردية', group: 'نقطة البيع' },
+  { key: 'pos.online_orders', label: 'استلام وقبول وتحصيل طلبات المتجر الإلكتروني داخل الوردية (مع قفل الإغلاق)', group: 'نقطة البيع' },
 
   // الورديات
   { key: 'shift.open', label: 'فتح وردية', group: 'الورديات' },
@@ -91,11 +92,18 @@ export const ALL_PERMISSIONS: { key: PermissionKey; label: string; group: string
   // المتجر الإلكتروني
   { key: 'store.view', label: 'الدخول إلى لوحة المتجر الإلكتروني', group: 'المتجر الإلكتروني' },
   { key: 'store.manage', label: 'الإدارة الكاملة للمتجر الإلكتروني', group: 'المتجر الإلكتروني' },
-  { key: 'store.orders', label: 'متابعة وتجهيز وتحديث حالات طلبات المتجر', group: 'المتجر الإلكتروني' },
+  { key: 'store.orders', label: 'لوحة الطلبات والتجهيز الموحدة وطباعة الفواتير وتعيين السائقين', group: 'المتجر الإلكتروني' },
   { key: 'store.offers', label: 'إنشاء وتعديل العروض والخصومات والكومبو والسلايدر', group: 'المتجر الإلكتروني' },
-  { key: 'store.delivery', label: 'إدارة مناطق التوصيل والرسوم والسائقين والكوبونات', group: 'المتجر الإلكتروني' },
+  { key: 'store.delivery', label: 'عرض مرجع مناطق التوصيل وإدارة الكوبونات (التعريف الأساسي من التعريفات الأساسية)', group: 'المتجر الإلكتروني' },
   { key: 'store.reports', label: 'عرض وتصدير تقارير المتجر الإلكتروني', group: 'المتجر الإلكتروني' },
   { key: 'store.settings', label: 'ضبط إعدادات المتجر وإظهاره أو إخفائه للمستخدمين', group: 'المتجر الإلكتروني' },
+
+  // السائقون وعهد التوصيل
+  { key: 'drivers.view', label: 'عرض السائقين وعهدهم اليومية', group: 'السائقون والتوصيل' },
+  { key: 'drivers.manage', label: 'إضافة وتعديل السائقين وربط حساباتهم وشروط العمولات', group: 'السائقون والتوصيل' },
+  { key: 'drivers.settle', label: 'تسوية وتصفية عهد السائقين اليومية مع الوردية', group: 'السائقون والتوصيل' },
+  { key: 'drivers.reports', label: 'استعراض وتصدير تقارير السائقين والعمولات', group: 'السائقون والتوصيل' },
+  { key: 'driver.portal', label: 'بوابة السائق المستقلة (استلام وتسليم الطلبات الخاصة به)', group: 'السائقون والتوصيل' },
 
   // المشتريات
   { key: 'purchases.manage', label: 'إدارة فواتير المشتريات', group: 'المشتريات' },
@@ -126,7 +134,7 @@ export const ALL_PERMISSIONS: { key: PermissionKey; label: string; group: string
   // الإدارة وإعدادات التطبيق
   { key: 'users.manage', label: 'إدارة المستخدمين وتفاصيل الصلاحيات', group: 'الإدارة' },
   { key: 'settings.manage', label: 'الوصول العام لإعدادات التطبيق', group: 'الإعدادات' },
-  { key: 'settings.company', label: 'تعديل بيانات الشركة والشعار والترويسة', group: 'الإعدادات' },
+  { key: 'settings.company', label: 'تعديل بيانات الشركة والشعار والترويسة والثيم والألوان والخطوط', group: 'الإعدادات' },
   { key: 'settings.invoicing', label: 'تعديل إعدادات الفواتير والعملة والضريبة والورق والهوامش', group: 'الإعدادات' },
   { key: 'settings.print_templates', label: 'تصميم وتعديل قوالب طباعة الفواتير', group: 'الإعدادات' },
   { key: 'settings.payments', label: 'إدارة طرق الدفع ونقطة البيع والميزان', group: 'الإعدادات' },
@@ -230,6 +238,10 @@ export const ROLE_PERMISSIONS: Record<RoleKey, PermissionKey[]> = {
     'settings.print_templates',
     'settings.payments',
     'audit_log.view',
+    'drivers.view',
+    'drivers.manage',
+    'drivers.settle',
+    'drivers.reports',
   ],
   cashier: [
     'dashboard.view',
@@ -245,6 +257,8 @@ export const ROLE_PERMISSIONS: Record<RoleKey, PermissionKey[]> = {
     'expenses.manage',
     'labels.print',
     'notifications.view',
+    'drivers.view',
+    'drivers.settle',
   ],
   warehouse: [
     'dashboard.view',
@@ -280,6 +294,10 @@ export const ROLE_PERMISSIONS: Record<RoleKey, PermissionKey[]> = {
     'reports.sales',
     'notifications.view',
   ],
+  driver: [
+    'driver.portal',
+    'notifications.view',
+  ],
 };
 
 export const DEFAULT_ROLE_TEMPLATES: RoleTemplate[] = [
@@ -302,7 +320,7 @@ export const DEFAULT_ROLE_TEMPLATES: RoleTemplate[] = [
   {
     id: 'tpl_branch_manager',
     name: 'مدير فرع تشغيلي',
-    description: 'إدارة ورديات ومبيعات ومخزن وكارت صنف ومصروفات وحسابات وفواتير وعملاء ومناديب ومستخدمي الفرع المخصص له',
+    description: 'إدارة ورديات ومبيعات ومخزن وكارت صنف وحسابات وفواتير وعملاء ومناديب والمتجر الإلكتروني والسائقين وتصفية عهدهم للفرع المخصص له',
     roleKey: 'branch_manager',
     permissions: [...ROLE_PERMISSIONS.branch_manager],
     isSystem: true,
@@ -371,6 +389,8 @@ export const DEFAULT_ROLE_TEMPLATES: RoleTemplate[] = [
       'analytics.view',
       'audit_log.view',
       'notifications.view',
+      'drivers.view',
+      'drivers.reports',
     ],
     isSystem: true,
   },
@@ -380,6 +400,14 @@ export const DEFAULT_ROLE_TEMPLATES: RoleTemplate[] = [
     description: 'اطلاع حصري على مبيعات وفواتير وعمولات وعملاء وأقساط المندوب الخاصة به فقط، بدون صلاحية تعديل أو حذف أو إلغاء أي فاتورة سابقة أو جدول أقساط',
     roleKey: 'sales_rep',
     permissions: [...ROLE_PERMISSIONS.sales_rep],
+    isSystem: true,
+  },
+  {
+    id: 'tpl_driver',
+    name: 'سائق توصيل (بوابة مستقلة)',
+    description: 'صلاحية دخول مستقلة لعرض الطلبات المسندة للسائق فقط، وتحديث حالة التوصيل والتحصيل ومتابعة عهدته اليومية وعمولاته',
+    roleKey: 'driver',
+    permissions: [...ROLE_PERMISSIONS.driver],
     isSystem: true,
   },
 ];

@@ -26,7 +26,7 @@
         "expenseAlertThreshold": 100,
         "pendingSyncAlertMinutes": 15,
         "offlineShiftAllowed": true,
-        "allowNegativeStock": false,
+        "allowNegativeStock": true,
         "scaleBarcodePrefixes": [
           "20",
           "21",
@@ -37,7 +37,159 @@
         ],
         "offlineSingleInvoiceNumber": false,
         "defaultPrintFormat": "thermal",
-        "invoiceSystemMode": "thermal_only"
+        "invoiceSystemMode": "thermal_only",
+        "installmentsEnabled": true,
+        "defaultFeaturesAutoEnabledV1": true,
+        "deliveryHierarchy": {
+          "governorates": [
+            {
+              "id": "gov_hawalli",
+              "name": "حولي"
+            }
+          ],
+          "districts": [
+            {
+              "id": "dist_salmiya",
+              "governorateId": "gov_hawalli",
+              "name": "السالمية"
+            },
+            {
+              "id": "dist_hawalli",
+              "governorateId": "gov_hawalli",
+              "name": "حولي"
+            },
+            {
+              "id": "dist_jabriya",
+              "governorateId": "gov_hawalli",
+              "name": "الجابرية"
+            }
+          ]
+        },
+        "invoicePrintTemplates": {
+          "cash_thermal": {
+            "templateKey": "cash_thermal",
+            "title": "فاتورة مبيعات نقدية",
+            "subtitle": "إيصال بيع فوري مدفوع",
+            "paperType": "thermal",
+            "accentColor": "#0F172A",
+            "headerLayout": "centered",
+            "showLogo": true,
+            "showBranchInfo": true,
+            "showTaxNumber": true,
+            "showCommercialReg": false,
+            "showCustomerCard": true,
+            "showDueDate": false,
+            "showCollectionBanner": false,
+            "showBarcodeColumn": false,
+            "showUnitColumn": false,
+            "showDiscountColumn": true,
+            "showPaymentsBreakdown": true,
+            "showSignatures": false,
+            "signatureRightLabel": "أمين الصندوق",
+            "signatureLeftLabel": "المستلم",
+            "showQrCode": true,
+            "showBarcodeFooter": true,
+            "watermarkText": "",
+            "headerNote": "",
+            "termsText": "البضاعة المباعة ترد أو تستبدل خلال 14 يوماً وفق الشروط المعتمدة.",
+            "footerText": "شكراً لتسوقكم معنا"
+          },
+          "cash_a4": {
+            "templateKey": "cash_a4",
+            "title": "فاتورة نقدية",
+            "subtitle": "",
+            "paperType": "a4",
+            "accentColor": "#0F766E",
+            "headerLayout": "split",
+            "showLogo": true,
+            "showBranchInfo": true,
+            "showTaxNumber": true,
+            "showCommercialReg": true,
+            "showCustomerCard": true,
+            "showDueDate": false,
+            "showCollectionBanner": false,
+            "showBarcodeColumn": true,
+            "showUnitColumn": true,
+            "showDiscountColumn": true,
+            "showPaymentsBreakdown": false,
+            "showSignatures": true,
+            "signatureRightLabel": "مدير المبيعات",
+            "signatureLeftLabel": "أمين المخازن",
+            "showQrCode": false,
+            "showBarcodeFooter": false,
+            "watermarkText": "",
+            "headerNote": "",
+            "termsText": "",
+            "footerText": ""
+          },
+          "credit_a4": {
+            "templateKey": "credit_a4",
+            "title": "فاتورة آجلة",
+            "subtitle": "",
+            "paperType": "a4",
+            "accentColor": "#0F172A",
+            "headerLayout": "split",
+            "showLogo": true,
+            "showBranchInfo": true,
+            "showTaxNumber": true,
+            "showCommercialReg": true,
+            "showCustomerCard": true,
+            "showDueDate": true,
+            "showCollectionBanner": false,
+            "showBarcodeColumn": true,
+            "showUnitColumn": true,
+            "showDiscountColumn": true,
+            "showPaymentsBreakdown": false,
+            "showSignatures": true,
+            "signatureRightLabel": "مدير المبيعات",
+            "signatureLeftLabel": "أمين المخازن",
+            "showQrCode": false,
+            "showBarcodeFooter": false,
+            "watermarkText": "",
+            "headerNote": "",
+            "termsText": "",
+            "footerText": ""
+          },
+          "cash_under_collection_a4": {
+            "templateKey": "cash_under_collection_a4",
+            "title": "فاتورة نقدية تحت التحصيل",
+            "subtitle": "",
+            "paperType": "a4",
+            "accentColor": "#1D4ED8",
+            "headerLayout": "split",
+            "showLogo": true,
+            "showBranchInfo": true,
+            "showTaxNumber": true,
+            "showCommercialReg": true,
+            "showCustomerCard": true,
+            "showDueDate": true,
+            "showCollectionBanner": false,
+            "showBarcodeColumn": true,
+            "showUnitColumn": true,
+            "showDiscountColumn": true,
+            "showPaymentsBreakdown": false,
+            "showSignatures": true,
+            "signatureRightLabel": "مدير المبيعات",
+            "signatureLeftLabel": "أمين المخازن",
+            "showQrCode": false,
+            "showBarcodeFooter": false,
+            "watermarkText": "",
+            "headerNote": "",
+            "termsText": "",
+            "footerText": ""
+          }
+        },
+        "salesRepCommissionSchemes": [],
+        "uiTheme": {
+          "style": "ios27_glass",
+          "primaryHex": "#0066CC",
+          "sidebarStyle": "glass",
+          "density": "balanced",
+          "radiusScale": "balanced",
+          "glassStrength": "medium",
+          "colorMode": "light",
+          "fontFamily": "cairo"
+        }
       },
       "createdAt": "2025-02-01T08:00:00.000Z"
     }
@@ -87,6 +239,7 @@
       "role": "super_admin",
       "pinCode": "",
       "active": true,
+      "authMode": "pin",
       "pinHash": "scrypt:5a155a0917fb8fe44b7ee392b5712b13:c352bbf0626503c41df30d2c7b025615540d477991a824f2ca917a2ccb6b8355"
     },
     {
@@ -98,6 +251,7 @@
       "role": "branch_manager",
       "pinCode": "",
       "active": true,
+      "authMode": "pin",
       "pinHash": "scrypt:424bee79211d6161273bad976199b539:87b7fd89364abd13ddd3578430db42d21dae874f236802f99fe4f54d3dcf735c"
     },
     {
@@ -109,6 +263,7 @@
       "role": "cashier",
       "pinCode": "",
       "active": true,
+      "authMode": "pin",
       "pinHash": "scrypt:58a1f17be228b681b42ae10ad31f0dcf:b68e9cea87c99f0211226aee4efed358e0f2799ed1b31315303d5965fe40e061"
     },
     {
@@ -120,6 +275,7 @@
       "role": "cashier",
       "pinCode": "",
       "active": true,
+      "authMode": "pin",
       "pinHash": "scrypt:b57e6bac9c121152e9505743369bb205:2da2685e5046a993fde875e7b3d8e3c3e5b7d6968f8a1f8d8a45416dc5bfdcfd"
     },
     {
@@ -131,6 +287,7 @@
       "role": "warehouse",
       "pinCode": "",
       "active": true,
+      "authMode": "pin",
       "pinHash": "scrypt:87d2b62815d60599accc09c2b2e38b03:c653cf2de85364f4952cb4ee722706e4314dcb866bf2df90cc41034c264ea4da"
     }
   ],
@@ -1685,6 +1842,16 @@
   ],
   "auditLogs": [
     {
+      "id": "aud_my48ugoa_49rp",
+      "tenantId": "tenant_nakheel",
+      "userId": "usr_super",
+      "userName": "سلطان العتيبي",
+      "action": "backup.export",
+      "entity": "backup",
+      "details": "[tenant_nakheel] تصدير نسخة احتياطية كاملة (11 منتج، 3 فاتورة، 0 طلب شراء، 0 طلب متجر)",
+      "createdAt": "2026-12-26T09:55:32.458Z"
+    },
+    {
       "id": "aud_mxvmxztz_jw4t",
       "tenantId": "tenant_nakheel",
       "userId": "system",
@@ -1709,10 +1876,10 @@
   "conflicts": [],
   "activeSessions": {
     "usr_super": {
-      "sessionId": "sess_I80Dr5ZRR3Om3XXsn0N62145GwgAtwoB",
+      "sessionId": "sess_5EvhBPTI1PT9CuBo53SP3Gl0i-D5mszl",
       "deviceId": "POS-WEB-2KLU26",
       "deviceLabel": "Chrome · POS-WEB-2KLU26",
-      "loginAt": "2026-12-23T13:55:34.996Z"
+      "loginAt": "2026-12-26T10:18:10.364Z"
     }
   },
   "warehouses": [
@@ -1980,7 +2147,13 @@
       "fee": 1,
       "estimatedMinutes": 35,
       "minOrderAmount": 0,
-      "active": true
+      "active": true,
+      "governorate": "حولي",
+      "district": "السالمية",
+      "village": "السالمية الوسطى (المنطقة القريبة)",
+      "accountId": "coa_320104_del",
+      "accountCode": "320104",
+      "accountName": "إيرادات التوصيل والشحن (المتجر الإلكتروني)"
     },
     {
       "id": "zone_br_nakheel_salmiya_outer",
@@ -1990,7 +2163,13 @@
       "fee": 2,
       "estimatedMinutes": 60,
       "minOrderAmount": 5,
-      "active": true
+      "active": true,
+      "governorate": "حولي",
+      "district": "السالمية",
+      "village": "البدع والرميثية (الضواحي)",
+      "accountId": "coa_320104_del",
+      "accountCode": "320104",
+      "accountName": "إيرادات التوصيل والشحن (المتجر الإلكتروني)"
     },
     {
       "id": "zone_br_nakheel_hawalli_near",
@@ -2000,7 +2179,13 @@
       "fee": 1,
       "estimatedMinutes": 35,
       "minOrderAmount": 0,
-      "active": true
+      "active": true,
+      "governorate": "حولي",
+      "district": "حولي",
+      "village": "حولي المركز (المناطق المجاورة)",
+      "accountId": "coa_320104_del",
+      "accountCode": "320104",
+      "accountName": "إيرادات التوصيل والشحن (المتجر الإلكتروني)"
     },
     {
       "id": "zone_br_nakheel_hawalli_outer",
@@ -2010,7 +2195,13 @@
       "fee": 2,
       "estimatedMinutes": 60,
       "minOrderAmount": 5,
-      "active": true
+      "active": true,
+      "governorate": "حولي",
+      "district": "الجابرية",
+      "village": "الجابرية والسرة (المناطق الخارجية)",
+      "accountId": "coa_320104_del",
+      "accountCode": "320104",
+      "accountName": "إيرادات التوصيل والشحن (المتجر الإلكتروني)"
     },
     {
       "id": "zone_br_nakheel_farwaniya_near",
@@ -2020,7 +2211,13 @@
       "fee": 1,
       "estimatedMinutes": 35,
       "minOrderAmount": 0,
-      "active": true
+      "active": true,
+      "governorate": "حولي",
+      "district": "حولي",
+      "village": "حولي المركز (المناطق المجاورة)",
+      "accountId": "coa_320104_del",
+      "accountCode": "320104",
+      "accountName": "إيرادات التوصيل والشحن (المتجر الإلكتروني)"
     },
     {
       "id": "zone_br_nakheel_farwaniya_outer",
@@ -2030,7 +2227,13 @@
       "fee": 2,
       "estimatedMinutes": 60,
       "minOrderAmount": 5,
-      "active": true
+      "active": true,
+      "governorate": "حولي",
+      "district": "الجابرية",
+      "village": "الجابرية والسرة (المناطق الخارجية)",
+      "accountId": "coa_320104_del",
+      "accountCode": "320104",
+      "accountName": "إيرادات التوصيل والشحن (المتجر الإلكتروني)"
     }
   ],
   "storeDrivers": [
@@ -2059,9 +2262,1445 @@
   ],
   "storeCustomers": [],
   "storeOrders": [],
-  "installmentPlans": [],
+  "installmentPlans": [
+    {
+      "id": "inst_my1xrkur_2i4q",
+      "planNumber": "INS-0004",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "invoiceId": "582922b7-2ed3-46e7-93b3-fb7dceb5c8ba",
+      "invoiceNumber": "INV-SLM-1010",
+      "customerId": "cus_2",
+      "customerName": "نورة السبيعي",
+      "customerPhone": "66554433",
+      "salesRepId": "rep_2",
+      "salesRepName": "خالد المري",
+      "salesRepPhone": "99445566",
+      "productFixedCommissionTotal": 0,
+      "collectionCommissionRateSnapshot": 0,
+      "totalAmount": 1250,
+      "downPayment": 25,
+      "downPaymentMethodId": "pm_cash",
+      "downPaymentMethodName": "نقدي",
+      "financedAmount": 1225,
+      "installmentCount": 12,
+      "baseInstallmentAmount": 100,
+      "lastInstallmentAmount": 125,
+      "firstDueDate": "2027-01-01",
+      "installments": [
+        {
+          "number": 1,
+          "dueDate": "2027-01-01",
+          "amount": 100,
+          "paidAmount": 100,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1xux4o_ocb0",
+              "installmentNumber": 1,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1xux4o_kcs",
+              "voucherNumber": "RCP-2612-0001",
+              "salesRepId": "rep_2",
+              "salesRepName": "خالد المري",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:12:25.653Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:12:25.653Z"
+        },
+        {
+          "number": 2,
+          "dueDate": "2027-02-01",
+          "amount": 100,
+          "paidAmount": 100,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d76_gjb6",
+              "installmentNumber": 2,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d76_0_oe5a",
+              "voucherNumber": "RCP-2612-0006",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 3,
+          "dueDate": "2027-03-01",
+          "amount": 100,
+          "paidAmount": 100,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_42jn",
+              "installmentNumber": 3,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_2_gaxc",
+              "voucherNumber": "RCP-2612-0008",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 4,
+          "dueDate": "2027-04-01",
+          "amount": 100,
+          "paidAmount": 100,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y0sjz_rf40",
+              "installmentNumber": 4,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1y0sjz_2_01kn",
+              "voucherNumber": "RCP-2612-0005",
+              "salesRepId": "rep_2",
+              "salesRepName": "خالد المري",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:16:59.659Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:16:59.659Z"
+        },
+        {
+          "number": 5,
+          "dueDate": "2027-05-01",
+          "amount": 100,
+          "paidAmount": 100,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_3646",
+              "installmentNumber": 5,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_5_65z1",
+              "voucherNumber": "RCP-2612-0011",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 6,
+          "dueDate": "2027-06-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 7,
+          "dueDate": "2027-07-01",
+          "amount": 100,
+          "paidAmount": 100,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_cyk5",
+              "installmentNumber": 7,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_9_qzgp",
+              "voucherNumber": "RCP-2612-0015",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 8,
+          "dueDate": "2027-08-01",
+          "amount": 100,
+          "paidAmount": 100,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_rj0f",
+              "installmentNumber": 8,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_12_dzro",
+              "voucherNumber": "RCP-2612-0018",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 9,
+          "dueDate": "2027-09-01",
+          "amount": 100,
+          "paidAmount": 100,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_uoye",
+              "installmentNumber": 9,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_15_hb2f",
+              "voucherNumber": "RCP-2612-0021",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 10,
+          "dueDate": "2027-10-01",
+          "amount": 100,
+          "paidAmount": 100,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_0hie",
+              "installmentNumber": 10,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_18_nb5g",
+              "voucherNumber": "RCP-2612-0024",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 11,
+          "dueDate": "2027-11-01",
+          "amount": 100,
+          "paidAmount": 100,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_uqls",
+              "installmentNumber": 11,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_21_71xx",
+              "voucherNumber": "RCP-2612-0027",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 12,
+          "dueDate": "2027-12-01",
+          "amount": 125,
+          "paidAmount": 125,
+          "status": "paid",
+          "isLastAdjusted": true,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_bcn6",
+              "installmentNumber": 12,
+              "amount": 125,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_24_y3s5",
+              "voucherNumber": "RCP-2612-0030",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        }
+      ],
+      "totalPaidInstallments": 1125,
+      "remainingBalance": 100,
+      "status": "active",
+      "createdByUserId": "usr_super",
+      "createdByUserName": "سلطان العتيبي",
+      "createdAt": "2026-12-24T19:09:49.779Z",
+      "updatedAt": "2026-12-24T19:17:26.418Z"
+    },
+    {
+      "id": "inst_my08q8pb_xwje",
+      "planNumber": "INS-0003",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_farwaniya",
+      "invoiceId": "32f95444-d2bb-426f-ba2e-c7b4e1352a1e",
+      "invoiceNumber": "INV-FRW-1001",
+      "customerId": "cus_my08oed2",
+      "customerName": "وائل سعدالدين",
+      "customerPhone": "98009662",
+      "customerGovernorate": "مبارك الكبير",
+      "customerDistrict": "العدان",
+      "customerVillage": "اسواق القرين",
+      "customerDeliveryZoneId": "zone_my08fmr4_47b",
+      "customerAddress": "ق3 - م 55",
+      "salesRepId": "rep_3",
+      "salesRepName": "وليد العنزي",
+      "salesRepPhone": "99778899",
+      "productFixedCommissionTotal": 0,
+      "collectionCommissionRateSnapshot": 0,
+      "totalAmount": 1250,
+      "downPayment": 70,
+      "downPaymentMethodId": "pm_cash",
+      "downPaymentMethodName": "نقدي",
+      "financedAmount": 1180,
+      "installmentCount": 12,
+      "baseInstallmentAmount": 100,
+      "lastInstallmentAmount": 80,
+      "firstDueDate": "2027-01-01",
+      "installments": [
+        {
+          "number": 1,
+          "dueDate": "2027-01-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 2,
+          "dueDate": "2027-02-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 3,
+          "dueDate": "2027-03-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 4,
+          "dueDate": "2027-04-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 5,
+          "dueDate": "2027-05-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 6,
+          "dueDate": "2027-06-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 7,
+          "dueDate": "2027-07-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 8,
+          "dueDate": "2027-08-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 9,
+          "dueDate": "2027-09-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 10,
+          "dueDate": "2027-10-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 11,
+          "dueDate": "2027-11-01",
+          "amount": 100,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": false,
+          "payments": []
+        },
+        {
+          "number": 12,
+          "dueDate": "2027-12-01",
+          "amount": 80,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "isLastAdjusted": true,
+          "payments": []
+        }
+      ],
+      "totalPaidInstallments": 0,
+      "remainingBalance": 1180,
+      "status": "active",
+      "createdByUserId": "usr_super",
+      "createdByUserName": "سلطان العتيبي",
+      "createdAt": "2026-12-23T14:41:10.798Z",
+      "updatedAt": "2026-12-23T14:41:10.798Z"
+    },
+    {
+      "id": "inst_mxyph6np_k2ah",
+      "planNumber": "INS-0002",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "invoiceId": "c4ae9bdf-4201-40da-a53f-261c51951114",
+      "invoiceNumber": "INV-SLM-1004",
+      "customerId": "cus_2",
+      "customerName": "نورة السبيعي",
+      "customerPhone": "66554433",
+      "totalAmount": 3250,
+      "downPayment": 800,
+      "downPaymentMethodId": "pm_cash",
+      "downPaymentMethodName": "نقدي",
+      "financedAmount": 2450,
+      "installmentCount": 12,
+      "baseInstallmentAmount": 200,
+      "lastInstallmentAmount": 250,
+      "firstDueDate": "2027-01-22",
+      "installments": [
+        {
+          "number": 1,
+          "dueDate": "2027-01-22",
+          "amount": 200,
+          "paidAmount": 200,
+          "status": "paid",
+          "paidAt": "2026-12-23T12:49:18.580Z",
+          "payments": [
+            {
+              "id": "instpay_my04pebx_tti3",
+              "installmentNumber": 1,
+              "amount": 150,
+              "channel": "cash",
+              "voucherId": "acc_my04pebx_e8o",
+              "voucherNumber": "RCP-2612-0001",
+              "salesRepId": "rep_2",
+              "salesRepName": "خالد المري",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-23T12:48:32.972Z"
+            },
+            {
+              "id": "instpay_my04qdit_p3zb",
+              "installmentNumber": 1,
+              "amount": 50,
+              "channel": "cash",
+              "voucherId": "acc_my04qdit_0_gwor",
+              "voucherNumber": "RCP-2612-0001",
+              "salesRepId": "rep_2",
+              "salesRepName": "خالد المري",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-23T12:49:18.580Z"
+            }
+          ],
+          "isLastAdjusted": false
+        },
+        {
+          "number": 2,
+          "dueDate": "2026-10-22",
+          "amount": 200,
+          "paidAmount": 200,
+          "status": "paid",
+          "payments": [
+            {
+              "id": "instpay_my1xynya_z61u",
+              "installmentNumber": 2,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1xynya_9ih",
+              "voucherNumber": "RCP-2612-0002",
+              "salesRepId": "rep_2",
+              "salesRepName": "خالد المري",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:15:20.385Z"
+            },
+            {
+              "id": "instpay_my1xzid6_6sqo",
+              "installmentNumber": 2,
+              "amount": 100,
+              "channel": "cash",
+              "voucherId": "acc_my1xzid6_d3j",
+              "voucherNumber": "RCP-2612-0002",
+              "salesRepId": "rep_2",
+              "salesRepName": "خالد المري",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:15:59.802Z"
+            }
+          ],
+          "isLastAdjusted": false,
+          "paidAt": "2026-12-24T19:15:59.802Z"
+        },
+        {
+          "number": 3,
+          "dueDate": "2027-03-22",
+          "amount": 200,
+          "paidAmount": 200,
+          "status": "paid",
+          "payments": [
+            {
+              "id": "instpay_my1y0sjz_s8rz",
+              "installmentNumber": 3,
+              "amount": 200,
+              "channel": "cash",
+              "voucherId": "acc_my1y0sjz_0_19rj",
+              "voucherNumber": "RCP-2612-0003",
+              "salesRepId": "rep_2",
+              "salesRepName": "خالد المري",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:16:59.659Z"
+            }
+          ],
+          "isLastAdjusted": false,
+          "paidAt": "2026-12-24T19:16:59.659Z"
+        },
+        {
+          "number": 4,
+          "dueDate": "2027-04-22",
+          "amount": 200,
+          "paidAmount": 200,
+          "status": "paid",
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_frcd",
+              "installmentNumber": 4,
+              "amount": 200,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_3_tumm",
+              "voucherNumber": "RCP-2612-0009",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "isLastAdjusted": false,
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 5,
+          "dueDate": "2027-05-22",
+          "amount": 200,
+          "paidAmount": 200,
+          "status": "paid",
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_9lln",
+              "installmentNumber": 5,
+              "amount": 200,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_6_97zf",
+              "voucherNumber": "RCP-2612-0012",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "isLastAdjusted": false,
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 6,
+          "dueDate": "2027-06-22",
+          "amount": 200,
+          "paidAmount": 0,
+          "status": "unpaid",
+          "payments": [],
+          "isLastAdjusted": false
+        },
+        {
+          "number": 7,
+          "dueDate": "2027-07-22",
+          "amount": 200,
+          "paidAmount": 200,
+          "status": "paid",
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_i71i",
+              "installmentNumber": 7,
+              "amount": 200,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_10_i0rf",
+              "voucherNumber": "RCP-2612-0016",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "isLastAdjusted": false,
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 8,
+          "dueDate": "2027-08-22",
+          "amount": 200,
+          "paidAmount": 200,
+          "status": "paid",
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_bwbs",
+              "installmentNumber": 8,
+              "amount": 200,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_13_usqg",
+              "voucherNumber": "RCP-2612-0019",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "isLastAdjusted": false,
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 9,
+          "dueDate": "2027-09-22",
+          "amount": 200,
+          "paidAmount": 200,
+          "status": "paid",
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_ztca",
+              "installmentNumber": 9,
+              "amount": 200,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_16_rydw",
+              "voucherNumber": "RCP-2612-0022",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "isLastAdjusted": false,
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 10,
+          "dueDate": "2027-10-22",
+          "amount": 200,
+          "paidAmount": 200,
+          "status": "paid",
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_lh47",
+              "installmentNumber": 10,
+              "amount": 200,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_19_af10",
+              "voucherNumber": "RCP-2612-0025",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "isLastAdjusted": false,
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 11,
+          "dueDate": "2027-11-22",
+          "amount": 200,
+          "paidAmount": 200,
+          "status": "paid",
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_6nb8",
+              "installmentNumber": 11,
+              "amount": 200,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_22_e329",
+              "voucherNumber": "RCP-2612-0028",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "isLastAdjusted": false,
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 12,
+          "dueDate": "2027-12-22",
+          "amount": 250,
+          "paidAmount": 250,
+          "status": "paid",
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_a113",
+              "installmentNumber": 12,
+              "amount": 250,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_25_0m1p",
+              "voucherNumber": "RCP-2612-0031",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "isLastAdjusted": true,
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        }
+      ],
+      "totalPaidInstallments": 2250,
+      "remainingBalance": 200,
+      "status": "active",
+      "createdByUserId": "usr_super",
+      "createdByUserName": "سلطان العتيبي",
+      "createdAt": "2026-12-22T12:54:29.365Z",
+      "updatedAt": "2026-12-24T19:17:26.418Z",
+      "salesRepId": "rep_2",
+      "salesRepName": "خالد المري",
+      "salesRepPhone": "99445566"
+    },
+    {
+      "id": "inst_mxyp8pp5_4l6f",
+      "planNumber": "INS-0001",
+      "tenantId": "tenant_nakheel",
+      "branchId": "br_nakheel_salmiya",
+      "invoiceId": "inv_mxyp8pjl_0fa2",
+      "invoiceNumber": "INV-SLM-1003",
+      "customerId": "cus_2",
+      "customerName": "نورة السبيعي",
+      "customerPhone": "66554433",
+      "salesRepId": "rep_3",
+      "salesRepName": "وليد العنزي",
+      "totalAmount": 1150,
+      "downPayment": 50,
+      "downPaymentMethodId": "pm_cash",
+      "downPaymentMethodName": "نقدي",
+      "financedAmount": 1100,
+      "installmentCount": 11,
+      "baseInstallmentAmount": 99,
+      "lastInstallmentAmount": 110,
+      "firstDueDate": "2027-01-31",
+      "installments": [
+        {
+          "number": 1,
+          "dueDate": "2027-01-31",
+          "amount": 99,
+          "paidAmount": 99,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my04qdit_za1l",
+              "installmentNumber": 1,
+              "amount": 99,
+              "channel": "cash",
+              "voucherId": "acc_my04qdit_1_bxit",
+              "voucherNumber": "RCP-2612-0002",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-23T12:49:18.580Z"
+            }
+          ],
+          "paidAt": "2026-12-23T12:49:18.580Z"
+        },
+        {
+          "number": 2,
+          "dueDate": "2027-02-28",
+          "amount": 99,
+          "paidAmount": 99,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d76_tziu",
+              "installmentNumber": 2,
+              "amount": 99,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d76_1_ji3w",
+              "voucherNumber": "RCP-2612-0007",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 3,
+          "dueDate": "2027-03-31",
+          "amount": 99,
+          "paidAmount": 99,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y0sjz_i6kg",
+              "installmentNumber": 3,
+              "amount": 99,
+              "channel": "cash",
+              "voucherId": "acc_my1y0sjz_1_2fbo",
+              "voucherNumber": "RCP-2612-0004",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:16:59.659Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:16:59.659Z"
+        },
+        {
+          "number": 4,
+          "dueDate": "2027-04-30",
+          "amount": 99,
+          "paidAmount": 99,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_1k9g",
+              "installmentNumber": 4,
+              "amount": 99,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_4_05qx",
+              "voucherNumber": "RCP-2612-0010",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 5,
+          "dueDate": "2027-05-31",
+          "amount": 99,
+          "paidAmount": 99,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_wimb",
+              "installmentNumber": 5,
+              "amount": 99,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_7_5yzi",
+              "voucherNumber": "RCP-2612-0013",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 6,
+          "dueDate": "2027-06-30",
+          "amount": 99,
+          "paidAmount": 99,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_mm1b",
+              "installmentNumber": 6,
+              "amount": 99,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_8_lg7w",
+              "voucherNumber": "RCP-2612-0014",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 7,
+          "dueDate": "2027-07-31",
+          "amount": 99,
+          "paidAmount": 99,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_iro5",
+              "installmentNumber": 7,
+              "amount": 99,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_11_uyd0",
+              "voucherNumber": "RCP-2612-0017",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 8,
+          "dueDate": "2027-08-31",
+          "amount": 99,
+          "paidAmount": 99,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_4elr",
+              "installmentNumber": 8,
+              "amount": 99,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_14_heqq",
+              "voucherNumber": "RCP-2612-0020",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 9,
+          "dueDate": "2027-09-30",
+          "amount": 99,
+          "paidAmount": 99,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_eyts",
+              "installmentNumber": 9,
+              "amount": 99,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_17_u3wk",
+              "voucherNumber": "RCP-2612-0023",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 10,
+          "dueDate": "2027-10-31",
+          "amount": 99,
+          "paidAmount": 99,
+          "status": "paid",
+          "isLastAdjusted": false,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_v4b3",
+              "installmentNumber": 10,
+              "amount": 99,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_20_repm",
+              "voucherNumber": "RCP-2612-0026",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        },
+        {
+          "number": 11,
+          "dueDate": "2027-11-30",
+          "amount": 110,
+          "paidAmount": 110,
+          "status": "paid",
+          "isLastAdjusted": true,
+          "payments": [
+            {
+              "id": "instpay_my1y1d77_jrho",
+              "installmentNumber": 11,
+              "amount": 110,
+              "channel": "cash",
+              "voucherId": "acc_my1y1d77_23_suf4",
+              "voucherNumber": "RCP-2612-0029",
+              "salesRepId": "rep_3",
+              "salesRepName": "وليد العنزي",
+              "collectedByUserId": "usr_super",
+              "collectedByUserName": "سلطان العتيبي",
+              "paidAt": "2026-12-24T19:17:26.418Z"
+            }
+          ],
+          "paidAt": "2026-12-24T19:17:26.418Z"
+        }
+      ],
+      "totalPaidInstallments": 1100,
+      "remainingBalance": 0,
+      "status": "completed",
+      "createdByUserId": "usr_super",
+      "createdByUserName": "سلطان العتيبي",
+      "createdAt": "2026-12-22T12:47:54.137Z",
+      "updatedAt": "2026-12-24T19:17:26.418Z"
+    }
+  ],
   "quotations": [],
   "loyaltyTxs": [],
-  "roleTemplates": [],
-  "salesRepCommissionSchemes": []
+  "roleTemplates": [
+    {
+      "id": "tpl_super_admin",
+      "name": "سوبر أدمن (المالك العام)",
+      "description": "صلاحيات كاملة وغير مقيدة على جميع الفروع والمخازن والشجرة المحاسبية وقوالب الصلاحيات وحزمة الاستضافة",
+      "roleKey": "super_admin",
+      "permissions": [
+        "dashboard.view",
+        "pos.sell",
+        "pos.return",
+        "pos.discount",
+        "pos.price_override",
+        "pos.hold",
+        "pos.scale",
+        "pos.print_format_switch",
+        "pos.online_orders",
+        "shift.open",
+        "shift.close",
+        "shift.view_all",
+        "invoice.view",
+        "invoice.view_all",
+        "invoice.edit",
+        "invoice.delete",
+        "warehouse.view",
+        "warehouse.stock_card",
+        "warehouse.opening",
+        "warehouse.adjustment",
+        "warehouse.waste",
+        "warehouse.transfer",
+        "warehouse.manage",
+        "warehouse.delete",
+        "accounting.view",
+        "accounting.coa_manage",
+        "accounting.closing_reports",
+        "accounting.analytical",
+        "accounting.receipt",
+        "accounting.payment",
+        "accounting.journal",
+        "accounting.delete",
+        "catalog.manage",
+        "catalog.commission_edit",
+        "catalog.delete",
+        "customers.view",
+        "customers.manage",
+        "customers.opening_balance",
+        "customers.delete",
+        "suppliers.view",
+        "suppliers.manage",
+        "suppliers.opening_balance",
+        "suppliers.delete",
+        "quotations.view",
+        "quotations.manage",
+        "loyalty.view",
+        "loyalty.manage",
+        "sales_reps.view",
+        "sales_reps.view_own",
+        "sales_reps.manage",
+        "sales_reps.commissions_view",
+        "sales_reps.commissions",
+        "installments.view",
+        "installments.create",
+        "installments.collect",
+        "installments.bulk_collect",
+        "installments.edit",
+        "installments.cancel",
+        "installments.reports",
+        "installments.manage",
+        "store.view",
+        "store.manage",
+        "store.orders",
+        "store.offers",
+        "store.delivery",
+        "store.reports",
+        "store.settings",
+        "purchases.manage",
+        "purchases.delete",
+        "expenses.manage",
+        "expenses.delete",
+        "reports.view",
+        "reports.financial",
+        "reports.sales",
+        "reports.inventory",
+        "reports.warehouse",
+        "reports.export_csv",
+        "analytics.view",
+        "labels.design",
+        "labels.print",
+        "notifications.view",
+        "notifications.manage",
+        "api.manage",
+        "users.manage",
+        "settings.manage",
+        "settings.company",
+        "settings.invoicing",
+        "settings.print_templates",
+        "settings.payments",
+        "settings.hosting",
+        "settings.security",
+        "audit_log.view",
+        "tenant.super_admin"
+      ],
+      "isSystem": true,
+      "tenantId": "tenant_nakheel"
+    },
+    {
+      "id": "tpl_tenant_admin",
+      "name": "مدير الشركة العام",
+      "description": "إدارة عمليات الشركة بالكامل وفروعها ومخازنها وحساباتها وتقاريرها وإعداداتها باستثناء إدارة المنصة المركزية",
+      "roleKey": "tenant_admin",
+      "permissions": [
+        "dashboard.view",
+        "pos.sell",
+        "pos.return",
+        "pos.discount",
+        "pos.price_override",
+        "pos.hold",
+        "pos.scale",
+        "pos.print_format_switch",
+        "pos.online_orders",
+        "shift.open",
+        "shift.close",
+        "shift.view_all",
+        "invoice.view",
+        "invoice.view_all",
+        "invoice.edit",
+        "invoice.delete",
+        "warehouse.view",
+        "warehouse.stock_card",
+        "warehouse.opening",
+        "warehouse.adjustment",
+        "warehouse.waste",
+        "warehouse.transfer",
+        "warehouse.manage",
+        "warehouse.delete",
+        "accounting.view",
+        "accounting.coa_manage",
+        "accounting.closing_reports",
+        "accounting.analytical",
+        "accounting.receipt",
+        "accounting.payment",
+        "accounting.journal",
+        "accounting.delete",
+        "catalog.manage",
+        "catalog.delete",
+        "customers.manage",
+        "customers.delete",
+        "suppliers.manage",
+        "suppliers.delete",
+        "sales_reps.view",
+        "sales_reps.manage",
+        "sales_reps.commissions",
+        "store.view",
+        "store.manage",
+        "store.orders",
+        "store.offers",
+        "store.delivery",
+        "store.reports",
+        "store.settings",
+        "purchases.manage",
+        "purchases.delete",
+        "expenses.manage",
+        "expenses.delete",
+        "reports.view",
+        "reports.financial",
+        "reports.sales",
+        "reports.inventory",
+        "reports.warehouse",
+        "reports.export_csv",
+        "labels.design",
+        "labels.print",
+        "notifications.view",
+        "notifications.manage",
+        "api.manage",
+        "users.manage",
+        "settings.manage",
+        "settings.company",
+        "settings.invoicing",
+        "settings.print_templates",
+        "settings.payments",
+        "settings.hosting",
+        "settings.security"
+      ],
+      "isSystem": true,
+      "tenantId": "tenant_nakheel"
+    },
+    {
+      "id": "tpl_branch_manager",
+      "name": "مدير فرع تشغيلي",
+      "description": "إدارة ورديات ومبيعات ومخزن وكارت صنف ومصروفات وحسابات وفواتير وعملاء ومناديب ومستخدمي الفرع المخصص له",
+      "roleKey": "branch_manager",
+      "permissions": [
+        "dashboard.view",
+        "pos.sell",
+        "pos.return",
+        "pos.discount",
+        "pos.price_override",
+        "pos.hold",
+        "pos.scale",
+        "pos.print_format_switch",
+        "pos.online_orders",
+        "shift.open",
+        "shift.close",
+        "shift.view_all",
+        "invoice.view",
+        "invoice.view_all",
+        "invoice.edit",
+        "invoice.delete",
+        "warehouse.view",
+        "warehouse.stock_card",
+        "warehouse.opening",
+        "warehouse.adjustment",
+        "warehouse.waste",
+        "warehouse.transfer",
+        "warehouse.manage",
+        "warehouse.delete",
+        "accounting.view",
+        "accounting.coa_manage",
+        "accounting.closing_reports",
+        "accounting.analytical",
+        "accounting.receipt",
+        "accounting.payment",
+        "accounting.journal",
+        "accounting.delete",
+        "catalog.manage",
+        "catalog.delete",
+        "customers.manage",
+        "customers.delete",
+        "suppliers.manage",
+        "suppliers.delete",
+        "sales_reps.view",
+        "sales_reps.manage",
+        "sales_reps.commissions",
+        "store.view",
+        "store.manage",
+        "store.orders",
+        "store.offers",
+        "store.delivery",
+        "store.reports",
+        "store.settings",
+        "purchases.manage",
+        "purchases.delete",
+        "expenses.manage",
+        "expenses.delete",
+        "reports.view",
+        "reports.financial",
+        "reports.sales",
+        "reports.inventory",
+        "reports.warehouse",
+        "reports.export_csv",
+        "labels.design",
+        "labels.print",
+        "notifications.view",
+        "notifications.manage",
+        "users.manage",
+        "settings.manage",
+        "settings.company",
+        "settings.invoicing",
+        "settings.print_templates",
+        "settings.payments"
+      ],
+      "isSystem": true,
+      "tenantId": "tenant_nakheel"
+    },
+    {
+      "id": "tpl_cashier",
+      "name": "كاشير نقطة البيع",
+      "description": "البيع واستخدام الميزان وإصدار الفواتير والمرتجعات ومصروفات الوردية وإغلاق الوردية (معزول عن فواتير الموظفين الآخرين)",
+      "roleKey": "cashier",
+      "permissions": [
+        "dashboard.view",
+        "pos.sell",
+        "pos.return",
+        "pos.hold",
+        "pos.scale",
+        "pos.online_orders",
+        "shift.open",
+        "shift.close",
+        "invoice.view",
+        "expenses.manage",
+        "labels.print",
+        "notifications.view"
+      ],
+      "isSystem": true,
+      "tenantId": "tenant_nakheel"
+    },
+    {
+      "id": "tpl_warehouse",
+      "name": "أمين مخزن ومشتريات",
+      "description": "إدارة مخزن الفرع وكارت الصنف والتحويلات وفواتير أول المدة والتسوية والتوالف والمشتريات وتقارير المخازن",
+      "roleKey": "warehouse",
+      "permissions": [
+        "dashboard.view",
+        "warehouse.view",
+        "warehouse.stock_card",
+        "warehouse.opening",
+        "warehouse.adjustment",
+        "warehouse.waste",
+        "warehouse.transfer",
+        "warehouse.manage",
+        "catalog.manage",
+        "suppliers.manage",
+        "purchases.manage",
+        "reports.view",
+        "reports.inventory",
+        "reports.warehouse",
+        "labels.design",
+        "labels.print",
+        "notifications.view"
+      ],
+      "isSystem": true,
+      "tenantId": "tenant_nakheel"
+    },
+    {
+      "id": "tpl_accountant",
+      "name": "محاسب ومراقب مالي",
+      "description": "إدارة شجرة الحسابات والحسابات الختامية والتحليلية ودفتر الأستاذ واليومية وسندات القبض والصرف والعملاء والموردين وعمولات المناديب",
+      "permissions": [
+        "dashboard.view",
+        "accounting.view",
+        "accounting.coa_manage",
+        "accounting.closing_reports",
+        "accounting.analytical",
+        "accounting.receipt",
+        "accounting.payment",
+        "accounting.journal",
+        "accounting.delete",
+        "invoice.view",
+        "invoice.view_all",
+        "shift.view_all",
+        "expenses.manage",
+        "purchases.manage",
+        "customers.manage",
+        "suppliers.manage",
+        "sales_reps.view",
+        "sales_reps.commissions",
+        "warehouse.view",
+        "warehouse.stock_card",
+        "reports.view",
+        "reports.financial",
+        "reports.sales",
+        "reports.inventory",
+        "reports.warehouse",
+        "reports.export_csv",
+        "notifications.view"
+      ],
+      "isSystem": true,
+      "tenantId": "tenant_nakheel"
+    }
+  ],
+  "salesRepCommissionSchemes": [],
+  "stateRevisions": {
+    "tenant_nakheel": 11
+  },
+  "driverSettlements": [],
+  "purchaseOrders": [],
+  "productBatches": [],
+  "serialRecords": []
 }

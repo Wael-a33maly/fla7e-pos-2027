@@ -1,4 +1,5 @@
 import type { Invoice, Product } from '../types/pos';
+import { isOnlineInvoicePaid } from './storeHelpers';
 
 export type AbcClass = 'A' | 'B' | 'C' | 'DEAD';
 
@@ -28,6 +29,8 @@ export interface StockoutForecastRow {
   daysOfCover: number | null; // null when velocity is 0
   suggestedReorderQty: number;
   risk: 'out' | 'critical' | 'warning' | 'healthy' | 'slow';
+  lastSaleDate: string | null;
+  lastSaleInvoiceNumber: string | null;
 }
 
 export interface LowMarginAlertRow {
@@ -60,6 +63,7 @@ export function computeAbcAnalysis(params: {
 
   for (const inv of invoices) {
     if (inv.status !== 'completed') continue;
+    if (!isOnlineInvoicePaid(inv)) continue;
     if (branchId && branchId !== 'all' && inv.branchId !== branchId) continue;
     const sign = inv.type === 'return' ? -1 : 1;
     for (const item of inv.items || []) {
@@ -76,7 +80,7 @@ export function computeAbcAnalysis(params: {
   }
 
   const rawRows = products
-    .filter((p) => p.active)
+    .filter((p) => p.active && (!branchId || branchId === 'all' || !p.branchIds?.length || p.branchIds.includes(branchId)))
     .map((p) => {
       const s = stats.get(p.id) || { units: 0, revenue: 0, cost: 0 };
       const currentStock = (p.variants || []).reduce((sum, v) => {
@@ -168,27 +172,43 @@ export function computeStockoutForecast(params: {
   } = params;
   const cutoff = nowMs - Math.max(1, lookbackDays) * 86_400_000;
   const soldByVariant = new Map<string, number>();
+  const lastSaleByVariant = new Map<string, { ts: number; date: string; invoiceNumber: string }>();
 
   for (const inv of invoices) {
     if (inv.status !== 'completed' || inv.type !== 'sale') continue;
+    if (!isOnlineInvoicePaid(inv)) continue;
     if (branchId && branchId !== 'all' && inv.branchId !== branchId) continue;
     const ts = new Date(inv.createdAt).getTime();
-    if (!Number.isFinite(ts) || ts < cutoff) continue;
+    if (!Number.isFinite(ts)) continue;
+    const isoDate = inv.invoiceDate || inv.createdAt;
     for (const item of inv.items || []) {
       const key = `${item.productId}::${item.variantId}`;
-      soldByVariant.set(key, (soldByVariant.get(key) || 0) + Number(item.qty || 0));
+      const prevLast = lastSaleByVariant.get(key);
+      if (!prevLast || ts > prevLast.ts) {
+        lastSaleByVariant.set(key, {
+          ts,
+          date: isoDate,
+          invoiceNumber: inv.invoiceNumber || '',
+        });
+      }
+      if (ts >= cutoff) {
+        soldByVariant.set(key, (soldByVariant.get(key) || 0) + Number(item.qty || 0));
+      }
     }
   }
 
   const rows: StockoutForecastRow[] = [];
   for (const p of products) {
     if (!p.active) continue;
+    if (branchId && branchId !== 'all' && p.branchIds?.length && !p.branchIds.includes(branchId)) continue;
     for (const v of p.variants || []) {
       const stock =
         branchId && branchId !== 'all'
           ? Number(v.stockByBranch?.[branchId] || 0)
           : Object.values(v.stockByBranch || {}).reduce((a, b) => a + Number(b || 0), 0);
-      const sold = soldByVariant.get(`${p.id}::${v.id}`) || 0;
+      const key = `${p.id}::${v.id}`;
+      const sold = soldByVariant.get(key) || 0;
+      const lastSale = lastSaleByVariant.get(key);
       const dailyVelocity = sold / Math.max(1, lookbackDays);
       const daysOfCover =
         dailyVelocity > 0 ? Math.max(0, Math.floor(Math.max(0, stock) / dailyVelocity)) : null;
@@ -212,6 +232,8 @@ export function computeStockoutForecast(params: {
         daysOfCover,
         suggestedReorderQty,
         risk,
+        lastSaleDate: lastSale ? lastSale.date : null,
+        lastSaleInvoiceNumber: lastSale ? lastSale.invoiceNumber || null : null,
       });
     }
   }
@@ -239,13 +261,18 @@ export function computeMarginPercent(price: number, cost: number): number {
 /**
  * Flags active product variants priced below the configured minimum gross margin percentage.
  */
-export function findLowMarginVariants(products: Product[], minMarginPercent: number): LowMarginAlertRow[] {
+export function findLowMarginVariants(
+  products: Product[],
+  minMarginPercent: number,
+  branchId?: string
+): LowMarginAlertRow[] {
   const threshold = Number(minMarginPercent || 0);
   if (!Number.isFinite(threshold) || threshold <= 0) return [];
   const alerts: LowMarginAlertRow[] = [];
 
   for (const p of products) {
     if (!p.active) continue;
+    if (branchId && branchId !== 'all' && p.branchIds?.length && !p.branchIds.includes(branchId)) continue;
     for (const v of p.variants || []) {
       const price = Number(v.price || 0);
       const cost = Number(v.cost || 0);

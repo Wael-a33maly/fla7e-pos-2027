@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   Clock,
@@ -7,10 +8,12 @@ import {
   Package,
   Printer,
   Truck,
+  Wallet,
 } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
 import { StoreOrder, StoreOrderStatus } from '../../types/pos';
 import { printDocument } from '../../utils/print';
+import { OpenShiftPromptModal } from './OpenShiftPromptModal';
 
 const COLUMNS: Array<{
   id: StoreOrderStatus;
@@ -36,24 +39,104 @@ export const FulfillmentBoardPanel: React.FC<FulfillmentBoardPanelProps> = ({
   orders,
   onSelectOrder,
 }) => {
-  const { storeOrders, storeDrivers, updateStoreOrderStatus, formatMoney, notifyToast } = usePos();
+  const {
+    currentBranch,
+    currentUser,
+    shifts,
+    storeOrders,
+    storeDrivers,
+    updateStoreOrderStatus,
+    formatMoney,
+    notifyToast,
+  } = usePos();
   const sourceOrders = orders || storeOrders;
 
+  const [shiftPrompt, setShiftPrompt] = useState<{
+    branchId: string;
+    branchName?: string;
+    actionLabel?: string;
+  } | null>(null);
+
+  const hasMyOpenShiftForBranch = (branchId: string) =>
+    shifts.some(
+      (s) => s.status === 'open' && s.branchId === branchId && s.userId === currentUser.id
+    );
+
+  const hasTargetShiftForCompletion = (o: StoreOrder) => {
+    if (o.linkedShiftId) {
+      return shifts.some(
+        (s) => s.id === o.linkedShiftId && s.status === 'open' && s.branchId === o.branchId
+      );
+    }
+    if (o.acceptedByUserId) {
+      return shifts.some(
+        (s) =>
+          s.status === 'open' &&
+          s.branchId === o.branchId &&
+          s.userId === o.acceptedByUserId
+      );
+    }
+    return hasMyOpenShiftForBranch(o.branchId);
+  };
+
+  // Only reveal current user's own open shift status in the banner (never expose other employees' shifts)
+  const myOpenShiftInBranch = hasMyOpenShiftForBranch(currentBranch.id);
+
   const handleAdvance = (o: StoreOrder, nextStatus: StoreOrderStatus) => {
+    const isAcceptingNew = o.status === 'new' && nextStatus !== 'new' && nextStatus !== 'cancelled';
+    if (isAcceptingNew && !hasMyOpenShiftForBranch(o.branchId)) {
+      setShiftPrompt({
+        branchId: o.branchId,
+        branchName: o.branchName,
+        actionLabel: `قبول الطلب ${o.orderNumber}`,
+      });
+      return;
+    }
+    if (nextStatus === 'completed' && !o.linkedInvoiceId && !hasTargetShiftForCompletion(o)) {
+      setShiftPrompt({
+        branchId: o.branchId,
+        branchName: o.branchName,
+        actionLabel: `إكمال الطلب ${o.orderNumber}`,
+      });
+      return;
+    }
     // When dispatching a delivery order from preparing, prompt driver assignment if missing
     if (nextStatus === 'out_for_delivery' && o.fulfillmentType === 'delivery' && !o.driverId) {
-      notifyToast('warning', 'يرجى تعيين سائق للطلب أولاً قبل تحويله إلى (مع السائق).');
+      notifyToast('warning', 'يرجى تعيين سائق في مرحلة التجهيز (أو انتظار قبوله من بوابة السائق) قبل التحويل إلى (مع السائق).');
       onSelectOrder?.(o);
       return;
     }
-    updateStoreOrderStatus(o.id, nextStatus, o.driverId);
+    updateStoreOrderStatus(o.id, nextStatus, o.driverId, { source: 'admin' });
   };
 
   return (
     <div className="space-y-3 text-xs">
+      {!myOpenShiftInBranch && (
+        <div className="no-print flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2.5 text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2 font-bold">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+            <span>
+              لا توجد وردية مفتوحة لحسابك في فرع {currentBranch.name} — لن يُسمح بقبول أي طلب جديد قبل فتح وردية.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              setShiftPrompt({
+                branchId: currentBranch.id,
+                branchName: currentBranch.name,
+              })
+            }
+            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px]"
+          >
+            فتح وردية جديدة
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-slate-500">
-          اضغط على أي طلب (خاصة الجديدة) لعرض التفاصيل الكاملة أو طباعة فاتورة غير مكتملة / نهائية وتعيين السائق.
+          لا يُقبل أي طلب جديد بدون وردية مفتوحة في الفرع؛ وتعيين السائق من الإدارة متاح في مرحلة التجهيز فقط (أو يقبله السائق ذاتياً من بوابة السائق).
         </p>
         <button
           type="button"
@@ -121,24 +204,47 @@ export const FulfillmentBoardPanel: React.FC<FulfillmentBoardPanelProps> = ({
                           </div>
                         </button>
 
-                        {/* Driver picker right inside preparing / out_for_delivery cards */}
-                        {o.fulfillmentType === 'delivery' &&
-                          (col.id === 'preparing' || col.id === 'out_for_delivery') && (
-                            <select
-                              value={o.driverId || ''}
-                              onChange={(e) =>
-                                updateStoreOrderStatus(o.id, o.status, e.target.value || '')
-                              }
-                              className="w-full h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-semibold"
-                            >
-                              <option value="">تعيين سائق...</option>
-                              {branchDrivers.map((d) => (
-                                <option key={d.id} value={d.id}>
-                                  {d.name}
-                                </option>
-                              ))}
-                            </select>
-                          )}
+                        {/* Driver assignment from Admin Board is ONLY editable in the preparing stage */}
+                        {o.fulfillmentType === 'delivery' && col.id === 'preparing' && (
+                          <select
+                            value={o.driverId || ''}
+                            onChange={(e) =>
+                              updateStoreOrderStatus(o.id, o.status, e.target.value || '', {
+                                source: 'admin',
+                              })
+                            }
+                            className="w-full h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-semibold"
+                          >
+                            <option value="">تعيين سائق...</option>
+                            {branchDrivers.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {d.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        {/* Read-only assigned driver & custody indicator outside preparing */}
+                        {o.fulfillmentType === 'delivery' && col.id !== 'preparing' && o.driverName && (
+                          <div className="flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-800/70 text-[10px] font-bold text-slate-700 dark:text-slate-300">
+                            <span className="inline-flex items-center gap-1 truncate">
+                              <Truck className="w-3 h-3 text-teal-700 shrink-0" />
+                              <span className="truncate">{o.driverName}</span>
+                            </span>
+                            {col.id === 'completed' && o.paymentStatus === 'paid' && (
+                              <span
+                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded shrink-0 ${
+                                  o.driverSettledAt
+                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                }`}
+                              >
+                                <Wallet className="w-2.5 h-2.5" />
+                                <span>{o.driverSettledAt ? 'تمت التسوية' : 'في العهدة'}</span>
+                              </span>
+                            )}
+                          </div>
+                        )}
 
                         <div className="flex items-center gap-1.5 no-print">
                           <button
@@ -182,6 +288,16 @@ export const FulfillmentBoardPanel: React.FC<FulfillmentBoardPanelProps> = ({
           );
         })}
       </div>
+
+      {shiftPrompt && (
+        <OpenShiftPromptModal
+          branchId={shiftPrompt.branchId}
+          branchName={shiftPrompt.branchName}
+          actionLabel={shiftPrompt.actionLabel}
+          onClose={() => setShiftPrompt(null)}
+        />
+      )}
     </div>
   );
 };
+

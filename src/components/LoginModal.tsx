@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Archive,
   ArrowLeft,
+  CalendarCheck,
   CheckCircle2,
   Eye,
   EyeOff,
+  Lock,
   ShoppingBag,
+  Sparkles,
   Users,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
@@ -38,6 +42,38 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
   const [failedAttempts, setFailedAttempts] = useState<number>(0);
   const [candidates, setCandidates] = useState<CandidateUser[] | null>(null);
   const [verifiedName, setVerifiedName] = useState<string>('');
+  const [selectedArchiveId, setSelectedArchiveId] = useState<string | null>(null);
+  const [serverArchives, setServerArchives] = useState<
+    { id: string; fiscalYearLabel: string; closedUpToDate: string; newYearStartDate?: string }[] | null
+  >(null);
+
+  useEffect(() => {
+    if (!isOnline || !currentTenant?.id) return;
+    let cancelled = false;
+    fetch(`/api/v1/auth/fiscal-years?tenantId=${encodeURIComponent(currentTenant.id)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: { success?: boolean; archives?: { id: string; fiscalYearLabel: string; closedUpToDate: string; newYearStartDate?: string }[] } | null) => {
+        if (!cancelled && json?.success && Array.isArray(json.archives)) {
+          setServerArchives(json.archives);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentTenant?.id, isOnline]);
+
+  const fiscalArchives: { id: string; fiscalYearLabel: string; closedUpToDate: string; newYearStartDate?: string }[] = useMemo(() => {
+    if (serverArchives !== null) return serverArchives;
+    return Array.isArray(currentTenant?.settings?.fiscalArchives)
+      ? currentTenant.settings.fiscalArchives
+      : [];
+  }, [currentTenant?.settings?.fiscalArchives, serverArchives]);
+
+  const selectedArchiveMeta = useMemo(
+    () => (selectedArchiveId ? fiscalArchives.find((a) => a.id === selectedArchiveId) || null : null),
+    [fiscalArchives, selectedArchiveId]
+  );
 
   const tenantSupportsPassword = useMemo(
     () =>
@@ -65,13 +101,23 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
     return () => window.clearInterval(t);
   }, [lockSeconds]);
 
+  const handleSelectFiscalTab = (archiveId: string | null) => {
+    if (archiveId === selectedArchiveId) return;
+    // Always clear credential & candidates so Super Admin must re-enter password/PIN for each fiscal year
+    setSelectedArchiveId(archiveId);
+    setCredential('');
+    setShowCredential(false);
+    setError('');
+    setCandidates(null);
+  };
+
   const completeLogin = useCallback(
-    (userId: string, displayName: string, serverSessionId?: string) => {
+    (userId: string, displayName: string, serverSessionId?: string, archiveId?: string | null) => {
       setVerifiedName(displayName);
       setError('');
       setFailedAttempts(0);
       window.setTimeout(() => {
-        login(userId, serverSessionId);
+        login(userId, serverSessionId, archiveId ?? null);
         onSuccess();
       }, 260);
     },
@@ -113,6 +159,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
               issueSession: true,
               deviceId,
               deviceLabel: `${browserHint} · ${deviceId}`,
+              fiscalArchiveId: selectedArchiveId || null,
             }),
           });
           const data = (await res.json().catch(() => null)) as {
@@ -122,8 +169,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
             retryAfterSeconds?: number;
             needsUserChoice?: boolean;
             candidates?: CandidateUser[];
-            user?: { id: string; name: string; authMode?: UserAuthMode };
-            session?: { sessionId?: string };
+            user?: { id: string; name: string; role?: RoleKey; authMode?: UserAuthMode };
+            session?: { sessionId?: string; fiscalArchiveId?: string | null };
           } | null;
 
           if (!res.ok || !data?.success) {
@@ -137,7 +184,21 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
           }
 
           if (data.needsUserChoice && Array.isArray(data.candidates) && data.candidates.length > 1) {
-            setCandidates(data.candidates);
+            // Filter strictly to super_admin when entering a closed archive
+            const filtered = selectedArchiveId
+              ? data.candidates.filter((c) => c.role === 'super_admin')
+              : data.candidates;
+            if (filtered.length === 0) {
+              setError('الدخول إلى السنوات المالية المغلقة متاح للسوبر أدمن فقط.');
+              setCredential('');
+              return;
+            }
+            if (filtered.length === 1) {
+              setIsSubmitting(false);
+              void submitCredential(rawSecret, filtered[0].id);
+              return;
+            }
+            setCandidates(filtered);
             return;
           }
 
@@ -145,9 +206,20 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
             await saveOfflineCredentialVerifier(data.user.id, rawSecret, {
               authMode: data.user.authMode,
             });
-            completeLogin(data.user.id, data.user.name, data.session?.sessionId);
+            completeLogin(
+              data.user.id,
+              data.user.name,
+              data.session?.sessionId,
+              data.session?.fiscalArchiveId ?? selectedArchiveId
+            );
             return;
           }
+        }
+
+        if (selectedArchiveId) {
+          setError('الدخول إلى ملفات السنوات المالية المغلقة يتطلب الاتصال بالخادم للتحقق.');
+          setCredential('');
+          return;
         }
 
         const matches = await findMatchingOfflineUsers(users, rawSecret, chosenUserId);
@@ -179,14 +251,14 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
           return;
         }
 
-        completeLogin(matches[0].id, matches[0].name);
+        completeLogin(matches[0].id, matches[0].name, undefined, null);
       } catch {
         setError('تعذر الاتصال بالخادم');
       } finally {
         setIsSubmitting(false);
       }
     },
-    [completeLogin, currentTenant.id, deviceId, failedAttempts, isOnline, isSubmitting, lockSeconds, tenantSupportsPassword, users]
+    [completeLogin, currentTenant.id, deviceId, failedAttempts, isOnline, isSubmitting, lockSeconds, selectedArchiveId, tenantSupportsPassword, users]
   );
 
   const branchNameById = (branchId: string) => {
@@ -207,7 +279,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
       </div>
 
       {/* Single Frosted Glass Card */}
-      <div className="relative w-full max-w-sm rounded-3xl border border-white/25 bg-white/10 backdrop-blur-2xl shadow-[0_28px_80px_rgba(0,0,0,0.45)] p-8 text-white my-auto">
+      <div className="relative w-full max-w-md rounded-3xl border border-white/25 bg-white/10 backdrop-blur-2xl shadow-[0_28px_80px_rgba(0,0,0,0.45)] p-7 sm:p-8 text-white my-auto">
         <div className="pointer-events-none absolute inset-x-6 top-0 h-px bg-gradient-to-r from-transparent via-white/50 to-transparent" />
 
         {verifiedName ? (
@@ -216,6 +288,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
               <CheckCircle2 className="w-8 h-8" />
             </div>
             <h2 className="text-xl font-bold tracking-tight text-white">{verifiedName}</h2>
+            <p className="text-xs text-white/75">
+              {selectedArchiveMeta
+                ? `جارٍ فتح ملف السنة المالية المغلقة (${selectedArchiveMeta.fiscalYearLabel})...`
+                : 'جارٍ الدخول إلى السنة المالية الحالية...'}
+            </p>
           </div>
         ) : candidates ? (
           <div className="space-y-4">
@@ -255,100 +332,208 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
             </button>
           </div>
         ) : (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              submitCredential(credential);
-            }}
-            className="space-y-6"
-          >
-            {/* Minimal Brand Header */}
-            <div className="flex flex-col items-center text-center gap-3">
-              {currentTenant.settings.logoDataUrl ? (
-                <div className="w-16 h-16 rounded-2xl bg-white/90 p-2 shadow-lg flex items-center justify-center">
-                  <img
-                    src={currentTenant.settings.logoDataUrl}
-                    alt={currentTenant.name}
-                    className="w-full h-full object-contain"
-                    referrerPolicy="no-referrer"
-                  />
-                </div>
-              ) : (
-                <div className="w-16 h-16 rounded-2xl bg-white/15 border border-white/30 backdrop-blur-md flex items-center justify-center shadow-lg">
-                  <ShoppingBag className="w-8 h-8 text-white" />
-                </div>
-              )}
-              <h1 className="text-xl font-bold tracking-tight text-white truncate max-w-full">
-                {currentTenant.name}
-              </h1>
-            </div>
-
-            {/* Unified Credential Input (PIN or Password of any length/symbols/language) */}
-            <div className="space-y-2.5">
-              <div className="relative">
-                <input
-                  type={showCredential ? 'text' : 'password'}
-                  inputMode={tenantSupportsPassword ? 'text' : 'numeric'}
-                  autoComplete="current-password"
-                  autoFocus
-                  disabled={lockSeconds > 0 || isSubmitting}
-                  value={credential}
-                  onChange={(e) => {
-                    setError('');
-                    setCandidates(null);
-                    setCredential(e.target.value);
-                  }}
-                  placeholder={tenantSupportsPassword ? 'أدخل رمز PIN أو كلمة المرور' : '••••••'}
-                  aria-label={tenantSupportsPassword ? 'رمز الدخول أو كلمة المرور' : 'رمز الدخول'}
-                  dir="auto"
-                  className={`w-full h-13 rounded-2xl border border-white/25 bg-white/10 focus:bg-white/15 focus:border-teal-300/70 focus:outline-none focus:ring-2 focus:ring-teal-300/30 px-12 text-center font-bold text-white placeholder:text-white/45 transition disabled:opacity-50 ${
-                    credential.length === 0
-                      ? 'text-sm tracking-normal'
-                      : showCredential && !isDigitsOnly
-                      ? 'text-base tracking-normal'
-                      : isDigitsOnly && credential.length <= 10
-                      ? 'text-xl tracking-[0.4em] tabular-nums'
-                      : 'text-base tracking-[0.15em]'
-                  }`}
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowCredential((v) => !v)}
-                  aria-label={showCredential ? 'إخفاء رمز الدخول' : 'إظهار رمز الدخول'}
-                  className="absolute left-3.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-white/65 hover:text-white transition"
-                >
-                  {showCredential ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
+          <div className="space-y-5">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitCredential(credential);
+              }}
+              className="space-y-5"
+            >
+              {/* Minimal Brand Header */}
+              <div className="flex flex-col items-center text-center gap-2.5">
+                {currentTenant.settings.logoDataUrl ? (
+                  <div className="w-16 h-16 rounded-2xl bg-white/90 p-2 shadow-lg flex items-center justify-center">
+                    <img
+                      src={currentTenant.settings.logoDataUrl}
+                      alt={currentTenant.name}
+                      className="w-full h-full object-contain"
+                      referrerPolicy="no-referrer"
+                    />
+                  </div>
+                ) : (
+                  <div className="w-16 h-16 rounded-2xl bg-white/15 border border-white/30 backdrop-blur-md flex items-center justify-center shadow-lg">
+                    <ShoppingBag className="w-8 h-8 text-white" />
+                  </div>
+                )}
+                <h1 className="text-xl font-bold tracking-tight text-white truncate max-w-full">
+                  {currentTenant.name}
+                </h1>
+                {fiscalArchives.length > 0 && (
+                  <div
+                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border ${
+                      selectedArchiveMeta
+                        ? 'bg-amber-400/20 border-amber-300/50 text-amber-100'
+                        : 'bg-teal-400/20 border-teal-300/40 text-teal-100'
+                    }`}
+                  >
+                    {selectedArchiveMeta ? (
+                      <>
+                        <Lock className="w-3 h-3" />
+                        <span>سنة مالية مغلقة: {selectedArchiveMeta.fiscalYearLabel}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3 h-3" />
+                        <span>السنة المالية الحالية (المباشرة)</span>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
 
-              {error && (
-                <div className="flex items-center justify-center gap-1.5 rounded-xl bg-rose-500/20 border border-rose-300/35 px-3 py-2 text-xs font-semibold text-rose-100">
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    {error}
-                    {lockSeconds > 0 && ` (${lockSeconds} ث)`}
-                  </span>
+              {selectedArchiveMeta && (
+                <div className="rounded-2xl border border-amber-300/40 bg-amber-500/15 px-3.5 py-2.5 text-[11px] text-amber-100 leading-relaxed text-center">
+                  يتطلب إعادة إدخال كلمة المرور أو رمز PIN لحساب <strong>السوبر أدمن</strong> للدخول إلى ملف السنة المغلقة ({selectedArchiveMeta.fiscalYearLabel} — مقفولة حتى {selectedArchiveMeta.closedUpToDate}).
                 </div>
               )}
-            </div>
 
-            <button
-              type="submit"
-              disabled={lockSeconds > 0 || isSubmitting || credential.length === 0}
-              className="w-full h-12 rounded-2xl bg-teal-500/90 hover:bg-teal-400 active:scale-[0.99] disabled:bg-white/15 disabled:text-white/45 text-white font-bold text-sm border border-white/20 shadow-lg shadow-teal-950/40 transition duration-150 flex items-center justify-center gap-2"
-            >
-              {isSubmitting ? (
-                <span>جارٍ الدخول...</span>
-              ) : lockSeconds > 0 ? (
-                <span className="tabular-nums">{lockSeconds} ث</span>
-              ) : (
-                <>
-                  <span>دخول</span>
-                  <ArrowLeft className="w-4 h-4" />
-                </>
-              )}
-            </button>
-          </form>
+              {/* Unified Credential Input (PIN or Password of any length/symbols/language) */}
+              <div className="space-y-2.5">
+                <div className="relative">
+                  <input
+                    key={selectedArchiveId || '__live__'}
+                    type={showCredential ? 'text' : 'password'}
+                    inputMode={tenantSupportsPassword ? 'text' : 'numeric'}
+                    autoComplete="current-password"
+                    autoFocus
+                    disabled={lockSeconds > 0 || isSubmitting}
+                    value={credential}
+                    onChange={(e) => {
+                      setError('');
+                      setCandidates(null);
+                      setCredential(e.target.value);
+                    }}
+                    placeholder={
+                      selectedArchiveMeta
+                        ? 'أعد إدخال كلمة مرور أو PIN السوبر أدمن'
+                        : tenantSupportsPassword
+                        ? 'أدخل رمز PIN أو كلمة المرور'
+                        : '••••••'
+                    }
+                    aria-label={tenantSupportsPassword ? 'رمز الدخول أو كلمة المرور' : 'رمز الدخول'}
+                    dir="auto"
+                    className={`w-full h-13 rounded-2xl border bg-white/10 focus:bg-white/15 focus:outline-none focus:ring-2 px-12 text-center font-bold text-white placeholder:text-white/50 transition disabled:opacity-50 ${
+                      selectedArchiveMeta
+                        ? 'border-amber-300/50 focus:border-amber-300 focus:ring-amber-300/30'
+                        : 'border-white/25 focus:border-teal-300/70 focus:ring-teal-300/30'
+                    } ${
+                      credential.length === 0
+                        ? 'text-xs sm:text-sm tracking-normal'
+                        : showCredential && !isDigitsOnly
+                        ? 'text-base tracking-normal'
+                        : isDigitsOnly && credential.length <= 10
+                        ? 'text-xl tracking-[0.4em] tabular-nums'
+                        : 'text-base tracking-[0.15em]'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCredential((v) => !v)}
+                    aria-label={showCredential ? 'إخفاء رمز الدخول' : 'إظهار رمز الدخول'}
+                    className="absolute left-3.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-white/65 hover:text-white transition"
+                  >
+                    {showCredential ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+
+                {error && (
+                  <div className="flex items-center justify-center gap-1.5 rounded-xl bg-rose-500/20 border border-rose-300/35 px-3 py-2 text-xs font-semibold text-rose-100">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {error}
+                      {lockSeconds > 0 && ` (${lockSeconds} ث)`}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={lockSeconds > 0 || isSubmitting || credential.length === 0}
+                className={`w-full h-12 rounded-2xl active:scale-[0.99] disabled:bg-white/15 disabled:text-white/45 text-white font-bold text-sm border border-white/20 shadow-lg transition duration-150 flex items-center justify-center gap-2 ${
+                  selectedArchiveMeta
+                    ? 'bg-amber-600/90 hover:bg-amber-500 shadow-amber-950/40'
+                    : 'bg-teal-500/90 hover:bg-teal-400 shadow-teal-950/40'
+                }`}
+              >
+                {isSubmitting ? (
+                  <span>جارٍ التحقق والدخول...</span>
+                ) : lockSeconds > 0 ? (
+                  <span className="tabular-nums">{lockSeconds} ث</span>
+                ) : (
+                  <>
+                    <span>
+                      {selectedArchiveMeta
+                        ? `دخول السنة المغلقة (${selectedArchiveMeta.fiscalYearLabel})`
+                        : 'دخول السنة المالية الحالية'}
+                    </span>
+                    <ArrowLeft className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+            </form>
+
+            {/* Fiscal Year Tabs below Current Year Login (strict password re-entry on selection) */}
+            {fiscalArchives.length > 0 && (
+              <div className="pt-4 border-t border-white/15 space-y-2.5">
+                <div className="flex items-center justify-between text-[11px] text-white/75 font-bold">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Archive className="w-3.5 h-3.5 text-amber-200" />
+                    <span>ملفات السنوات المالية المغلقة (للسوبر أدمن)</span>
+                  </span>
+                  {selectedArchiveId && (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectFiscalTab(null)}
+                      className="text-teal-200 hover:text-white underline"
+                    >
+                      العودة للسنة الحالية
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-2 max-h-40 overflow-y-auto">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectFiscalTab(null)}
+                    className={`px-3 py-2 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1.5 transition ${
+                      selectedArchiveId === null
+                        ? 'bg-teal-500/30 border-teal-300 text-white shadow-sm'
+                        : 'bg-white/5 border-white/15 text-white/75 hover:bg-white/15 hover:text-white'
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>السنة الحالية</span>
+                  </button>
+
+                  {fiscalArchives.map((arc) => {
+                    const isActive = selectedArchiveId === arc.id;
+                    return (
+                      <button
+                        key={arc.id}
+                        type="button"
+                        onClick={() => handleSelectFiscalTab(arc.id)}
+                        className={`px-3 py-2 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1.5 transition ${
+                          isActive
+                            ? 'bg-amber-500/35 border-amber-300 text-amber-50 shadow-sm'
+                            : 'bg-white/5 border-white/15 text-white/80 hover:bg-amber-500/20 hover:border-amber-300/40'
+                        }`}
+                      >
+                        <CalendarCheck className="w-3.5 h-3.5" />
+                        <span>{arc.fiscalYearLabel}</span>
+                        <Lock className="w-3 h-3 opacity-80" />
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <p className="text-[10px] text-white/60 text-center leading-relaxed">
+                  التنقل بين السنة الحالية والسنوات المغلقة غير متاح من داخل النظام، ويتم فقط عبر شاشة الدخول مع إعادة إدخال كلمة المرور أو رمز PIN.
+                </p>
+              </div>
+            )}
+          </div>
         )}
       </div>
     </div>

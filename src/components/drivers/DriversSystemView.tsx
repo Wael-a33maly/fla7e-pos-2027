@@ -246,10 +246,22 @@ export const DriversSystemView: React.FC = () => {
 
   const activeSettleShiftId = useMemo(() => {
     if (settleShiftId && openShifts.some((s) => s.id === settleShiftId)) return settleShiftId;
+    for (const o of activeDriverUnsettledOrders) {
+      if (o.linkedShiftId) {
+        const linked = openShifts.find((s) => s.id === o.linkedShiftId);
+        if (linked) return linked.id;
+      }
+      if (o.acceptedByUserId) {
+        const acceptorShift = openShifts.find(
+          (s) => s.branchId === o.branchId && s.userId === o.acceptedByUserId
+        );
+        if (acceptorShift) return acceptorShift.id;
+      }
+    }
     const drv = storeDrivers.find((d) => d.id === activeSettleDriverId);
     const branchMatch = drv ? openShifts.find((s) => s.branchId === drv.branchId) : undefined;
     return branchMatch?.id || openShifts[0]?.id || '';
-  }, [settleShiftId, openShifts, storeDrivers, activeSettleDriverId]);
+  }, [settleShiftId, openShifts, activeDriverUnsettledOrders, storeDrivers, activeSettleDriverId]);
 
   const selectedSettleTotals = useMemo(() => {
     const set = new Set(effectiveSelectedOrderIds);
@@ -833,9 +845,25 @@ export const DriversSystemView: React.FC = () => {
                                 }
                               />
                             </td>
-                            <td className="px-3 py-2 font-mono font-bold text-teal-700">{o.orderNumber}</td>
+                            <td className="px-3 py-2 font-mono font-bold text-teal-700">
+                              <div>{o.orderNumber}</div>
+                              {o.acceptedByUserName && (
+                                <div className="font-sans text-[10px] font-normal text-slate-500">
+                                  مستلم الطلب: {o.acceptedByUserName}
+                                </div>
+                              )}
+                            </td>
                             <td className="px-3 py-2 font-semibold">{o.customerName}</td>
-                            <td className="px-3 py-2">{o.paymentMethodLabel}</td>
+                            <td className="px-3 py-2">
+                              <div>{o.paymentMethodLabel}</div>
+                              <div className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400">
+                                {o.status === 'completed' && o.paymentStatus === 'paid'
+                                  ? 'مكتمل ومدفوع'
+                                  : o.status === 'out_for_delivery'
+                                  ? 'مع السائق'
+                                  : 'بانتظار التأكيد'}
+                              </div>
+                            </td>
                             <td className="px-3 py-2 font-extrabold tabular-nums">{formatMoney(o.netTotal)}</td>
                             <td className="px-3 py-2">
                               <span
@@ -893,6 +921,9 @@ export const DriversSystemView: React.FC = () => {
                     <CheckCircle2 className="w-4 h-4" />
                     <span>اعتماد تصفية العهدة مع الوردية</span>
                   </button>
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  عند اعتماد التسوية، يتم إدراج تفاصيل كل فاتورة وأصنافها ومبالغها تلقائياً داخل وردية المستخدم الذي استلم الطلب.
                 </div>
               </>
             )}

@@ -255,7 +255,7 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
         </div>
 
         {/* Printable Document Body */}
-        <div className="p-4 sm:p-6 overflow-y-auto bg-slate-100/70 dark:bg-slate-950/60 print:bg-white print:p-0">
+        <div className="p-4 sm:p-6 overflow-x-auto overflow-y-auto bg-slate-100/70 dark:bg-slate-950/60 print:bg-white print:p-0">
           <div ref={docPrintRef}>
           {target.kind === 'invoice' && (
             <InvoicePrintDocument

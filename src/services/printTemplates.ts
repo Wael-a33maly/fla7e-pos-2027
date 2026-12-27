@@ -1,12 +1,55 @@
 import {
   Invoice,
   InvoiceCategory,
+  InvoiceFontFamily,
   InvoicePrintFormat,
   InvoicePrintTemplateDesign,
   InvoicePrintTemplateKey,
   InvoicePrintTemplatesMap,
+  InvoiceTypographySettings,
+  PrintPageMargins,
   TenantSettings,
 } from '../types/pos';
+
+export const DEFAULT_PRINT_MARGINS: PrintPageMargins = {
+  top: 10,
+  right: 10,
+  bottom: 10,
+  left: 10,
+};
+
+export const DEFAULT_THERMAL_MARGINS: PrintPageMargins = {
+  top: 3,
+  right: 3,
+  bottom: 3,
+  left: 3,
+};
+
+export const DEFAULT_A4_TYPOGRAPHY: Required<InvoiceTypographySettings> = {
+  fontFamily: 'cairo',
+  headerFontSize: 10.5,
+  titleFontSize: 14.5,
+  metaFontSize: 10,
+  tableHeaderFontSize: 10,
+  tableBodyFontSize: 10,
+  tableCellPaddingY: 4,
+  tableBoldItems: false,
+  totalsFontSize: 10.5,
+  footerFontSize: 9.5,
+};
+
+export const DEFAULT_THERMAL_TYPOGRAPHY: Required<InvoiceTypographySettings> = {
+  fontFamily: 'cairo',
+  headerFontSize: 10,
+  titleFontSize: 12,
+  metaFontSize: 9.5,
+  tableHeaderFontSize: 9.5,
+  tableBodyFontSize: 9.5,
+  tableCellPaddingY: 3,
+  tableBoldItems: true,
+  totalsFontSize: 10.5,
+  footerFontSize: 9,
+};
 
 export const PRINT_TEMPLATE_LABELS: Record<
   InvoicePrintTemplateKey,
@@ -14,23 +57,28 @@ export const PRINT_TEMPLATE_LABELS: Record<
 > = {
   cash_thermal: {
     name: 'إيصال نقدي حراري (80mm / 58mm)',
-    description: 'قالب الطباعة الحرارية السريعة لفواتير البيع النقدي وإيصالات الكاشير.',
+    description: 'قالب الطباعة الحرارية السريعة لفواتير البيع النقدي وإيصالات الكاشير والتوصيل.',
     badge: 'حرارية · نقدي',
   },
   cash_a4: {
-    name: 'فاتورة نقدية معتمدة (A4)',
-    description: 'النموذج الرسمي A4 لفواتير البيع النقدي والشبكة عند اختيار الطباعة الورقية.',
+    name: 'فاتورة مبيعات نقدية معتمدة (A4)',
+    description: 'النموذج الرسمي الورقي لفواتير البيع النقدي والشبكة والطلبات المسددة.',
     badge: 'A4 · نقدي',
   },
   credit_a4: {
     name: 'فاتورة مبيعات آجلة معتمدة (A4)',
-    description: 'قالب A4 إلزامي لفواتير البيع الآجل والذمم مع بيانات العميل وتاريخ الاستحقاق والتوقيعات.',
+    description: 'قالب A4 إلزامي لفواتير البيع الآجل والذمم مع رصيد العميل وتاريخ الاستحقاق والتوقيعات.',
     badge: 'A4 إجباري · آجل',
   },
   cash_under_collection_a4: {
     name: 'فاتورة نقدية تحت التحصيل معتمدة (A4)',
-    description: 'قالب A4 إلزامي للفواتير المرسلة للتحصيل النقدي اللاحق مع إقرار الاستلام والتحصيل.',
+    description: 'قالب A4 إلزامي للفواتير المرسلة للتحصيل النقدي اللاحق مع إقرار الاستلام وحالة التحصيل.',
     badge: 'A4 إجباري · تحت التحصيل',
+  },
+  return_a4: {
+    name: 'إشعار مرتجع مبيعات / دائن (A4)',
+    description: 'نموذج A4 المعتمد لمرتجعات المبيعات مع مرجع الفاتورة الأصلية وتفاصيل الاسترداد والمخزن.',
+    badge: 'A4 · مرتجع',
   },
 };
 
@@ -42,141 +90,354 @@ export const DEFAULT_INVOICE_PRINT_TEMPLATES: InvoicePrintTemplatesMap = {
     paperType: 'thermal',
     accentColor: '#0F172A',
     headerLayout: 'centered',
+    fontScale: 'normal',
+    tableDensity: 'compact',
+    typography: { ...DEFAULT_THERMAL_TYPOGRAPHY },
+    useCustomMargins: true,
+    customMargins: { ...DEFAULT_THERMAL_MARGINS },
     showLogo: true,
     showBranchInfo: true,
+    showWarehouseInfo: false,
     showTaxNumber: true,
     showCommercialReg: false,
+    showEnglishFields: false,
     showCustomerCard: true,
+    showCustomerPhone: true,
+    showCustomerBalance: false,
+    showSalesRep: false,
+    showCashierName: true,
+    showDeliveryInfo: true,
     showDueDate: false,
     showCollectionBanner: false,
+    showLineNumberColumn: false,
     showBarcodeColumn: false,
-    showUnitColumn: false,
+    showUnitColumn: true,
+    showUnitPriceColumn: true,
+    showEnglishNameColumn: false,
     showDiscountColumn: true,
+    showTaxBreakdown: true,
+    showTafqeet: false,
     showPaymentsBreakdown: true,
+    showInvoiceNotes: true,
     showSignatures: false,
+    signatureCount: 2,
     signatureRightLabel: 'أمين الصندوق',
+    signatureCenterLabel: 'المراجع',
     signatureLeftLabel: 'المستلم',
+    showRecipientLine: false,
     showQrCode: true,
     showBarcodeFooter: true,
     watermarkText: '',
     headerNote: '',
-    termsText: 'البضاعة المباعة ترد أو تستبدل خلال 14 يوماً وفق الشروط المعتمدة.',
+    termsText: 'البضاعة المباعة ترد أو تستبدل خلال 14 يوماً وفق الشروط المعتمدة مع إحضار الإيصال الأصلي.',
     footerText: 'شكراً لتسوقكم معنا',
   },
   cash_a4: {
     templateKey: 'cash_a4',
-    title: 'فاتورة نقدية',
-    subtitle: '',
+    title: 'فاتورة مبيعات نقدية',
+    subtitle: 'Cash Sales Invoice',
     paperType: 'a4',
     accentColor: '#0F766E',
     headerLayout: 'split',
+    fontScale: 'normal',
+    tableDensity: 'compact',
+    typography: { ...DEFAULT_A4_TYPOGRAPHY },
+    useCustomMargins: false,
+    customMargins: { ...DEFAULT_PRINT_MARGINS },
     showLogo: true,
     showBranchInfo: true,
+    showWarehouseInfo: true,
     showTaxNumber: true,
     showCommercialReg: true,
+    showEnglishFields: true,
     showCustomerCard: true,
+    showCustomerPhone: true,
+    showCustomerBalance: false,
+    showSalesRep: true,
+    showCashierName: true,
+    showDeliveryInfo: true,
     showDueDate: false,
     showCollectionBanner: false,
+    showLineNumberColumn: true,
     showBarcodeColumn: true,
     showUnitColumn: true,
+    showUnitPriceColumn: true,
+    showEnglishNameColumn: true,
     showDiscountColumn: true,
-    showPaymentsBreakdown: false,
+    showTaxBreakdown: true,
+    showTafqeet: true,
+    showPaymentsBreakdown: true,
+    showInvoiceNotes: true,
     showSignatures: true,
-    signatureRightLabel: 'مدير المبيعات',
-    signatureLeftLabel: 'أمين المخازن',
-    showQrCode: false,
+    signatureCount: 2,
+    signatureRightLabel: 'البائع / أمين الصندوق',
+    signatureCenterLabel: 'المندوب',
+    signatureLeftLabel: 'المستلم',
+    showRecipientLine: true,
+    showQrCode: true,
     showBarcodeFooter: false,
     watermarkText: '',
     headerNote: '',
-    termsText: '',
+    termsText: 'البضاعة المباعة تُسلّم مطابقة للمواصفات والكميات المذكورة أعلاه.',
     footerText: '',
   },
   credit_a4: {
     templateKey: 'credit_a4',
-    title: 'فاتورة آجلة',
-    subtitle: '',
+    title: 'فاتورة مبيعات آجلة',
+    subtitle: 'Credit Sales Invoice',
     paperType: 'a4',
-    accentColor: '#0F172A',
+    accentColor: '#B45309',
     headerLayout: 'split',
+    fontScale: 'normal',
+    tableDensity: 'compact',
+    typography: { ...DEFAULT_A4_TYPOGRAPHY },
+    useCustomMargins: false,
+    customMargins: { ...DEFAULT_PRINT_MARGINS },
     showLogo: true,
     showBranchInfo: true,
+    showWarehouseInfo: true,
     showTaxNumber: true,
     showCommercialReg: true,
+    showEnglishFields: true,
     showCustomerCard: true,
+    showCustomerPhone: true,
+    showCustomerBalance: true,
+    showSalesRep: true,
+    showCashierName: true,
+    showDeliveryInfo: true,
     showDueDate: true,
-    showCollectionBanner: false,
+    showCollectionBanner: true,
+    showLineNumberColumn: true,
     showBarcodeColumn: true,
     showUnitColumn: true,
+    showUnitPriceColumn: true,
+    showEnglishNameColumn: true,
     showDiscountColumn: true,
-    showPaymentsBreakdown: false,
+    showTaxBreakdown: true,
+    showTafqeet: true,
+    showPaymentsBreakdown: true,
+    showInvoiceNotes: true,
     showSignatures: true,
+    signatureCount: 3,
     signatureRightLabel: 'مدير المبيعات',
+    signatureCenterLabel: 'المندوب',
     signatureLeftLabel: 'أمين المخازن',
-    showQrCode: false,
+    showRecipientLine: true,
+    showQrCode: true,
     showBarcodeFooter: false,
-    watermarkText: '',
-    headerNote: '',
-    termsText: '',
+    watermarkText: 'آجل',
+    headerNote: 'فاتورة بيع آجل تُقيّد على حساب العميل وتُسدد قبل تاريخ الاستحقاق الموضح أدناه.',
+    termsText: 'يلتزم العميل بسداد كامل قيمة الفاتورة في موعد الاستحقاق المحدد بموجب سند قبض رسمي.',
     footerText: '',
   },
   cash_under_collection_a4: {
     templateKey: 'cash_under_collection_a4',
     title: 'فاتورة نقدية تحت التحصيل',
-    subtitle: '',
+    subtitle: 'Cash Under Collection Invoice',
     paperType: 'a4',
     accentColor: '#1D4ED8',
     headerLayout: 'split',
+    fontScale: 'normal',
+    tableDensity: 'compact',
+    typography: { ...DEFAULT_A4_TYPOGRAPHY },
+    useCustomMargins: false,
+    customMargins: { ...DEFAULT_PRINT_MARGINS },
     showLogo: true,
     showBranchInfo: true,
+    showWarehouseInfo: true,
     showTaxNumber: true,
     showCommercialReg: true,
+    showEnglishFields: true,
     showCustomerCard: true,
+    showCustomerPhone: true,
+    showCustomerBalance: true,
+    showSalesRep: true,
+    showCashierName: true,
+    showDeliveryInfo: true,
     showDueDate: true,
-    showCollectionBanner: false,
+    showCollectionBanner: true,
+    showLineNumberColumn: true,
     showBarcodeColumn: true,
     showUnitColumn: true,
+    showUnitPriceColumn: true,
+    showEnglishNameColumn: true,
     showDiscountColumn: true,
-    showPaymentsBreakdown: false,
+    showTaxBreakdown: true,
+    showTafqeet: true,
+    showPaymentsBreakdown: true,
+    showInvoiceNotes: true,
     showSignatures: true,
+    signatureCount: 3,
     signatureRightLabel: 'مدير المبيعات',
+    signatureCenterLabel: 'مندوب التحصيل',
     signatureLeftLabel: 'أمين المخازن',
-    showQrCode: false,
+    showRecipientLine: true,
+    showQrCode: true,
     showBarcodeFooter: false,
-    watermarkText: '',
-    headerNote: '',
-    termsText: '',
+    watermarkText: 'تحت التحصيل',
+    headerNote: 'فاتورة صادرة للتحصيل النقدي — لا تُعد مسددة إلا بعد تأكيد التحصيل وإصدار سند قبض معتمد.',
+    termsText: 'يرجى تسليم المبلغ المستحق لمندوب التحصيل أو السائق المعتمد مع مطابقة الأصناف عند الاستلام.',
+    footerText: '',
+  },
+  return_a4: {
+    templateKey: 'return_a4',
+    title: 'إشعار مرتجع مبيعات',
+    subtitle: 'Sales Return / Credit Note',
+    paperType: 'a4',
+    accentColor: '#BE123C',
+    headerLayout: 'split',
+    fontScale: 'normal',
+    tableDensity: 'compact',
+    typography: { ...DEFAULT_A4_TYPOGRAPHY },
+    useCustomMargins: false,
+    customMargins: { ...DEFAULT_PRINT_MARGINS },
+    showLogo: true,
+    showBranchInfo: true,
+    showWarehouseInfo: true,
+    showTaxNumber: true,
+    showCommercialReg: true,
+    showEnglishFields: true,
+    showCustomerCard: true,
+    showCustomerPhone: true,
+    showCustomerBalance: true,
+    showSalesRep: true,
+    showCashierName: true,
+    showDeliveryInfo: false,
+    showDueDate: false,
+    showCollectionBanner: true,
+    showLineNumberColumn: true,
+    showBarcodeColumn: true,
+    showUnitColumn: true,
+    showUnitPriceColumn: true,
+    showEnglishNameColumn: true,
+    showDiscountColumn: true,
+    showTaxBreakdown: true,
+    showTafqeet: true,
+    showPaymentsBreakdown: true,
+    showInvoiceNotes: true,
+    showSignatures: true,
+    signatureCount: 3,
+    signatureRightLabel: 'مدير المبيعات',
+    signatureCenterLabel: 'أمين الصندوق / المحاسب',
+    signatureLeftLabel: 'أمين المخازن',
+    showRecipientLine: true,
+    showQrCode: true,
+    showBarcodeFooter: false,
+    watermarkText: 'مرتجع',
+    headerNote: 'إشعار مرتجع مبيعات معتمد ومرتبط بالفاتورة الأصلية الموضحة في بيانات المستند.',
+    termsText: 'تم فحص الأصناف المرتجعة وإعادتها للمخزون وفق سياسة الاسترجاع المعتمدة.',
     footerText: '',
   },
 };
+
+function mergeSingleTemplate(
+  key: InvoicePrintTemplateKey,
+  custom?: Partial<InvoicePrintTemplateDesign>
+): InvoicePrintTemplateDesign {
+  const def = DEFAULT_INVOICE_PRINT_TEMPLATES[key];
+  const mergedMargins: PrintPageMargins = {
+    top: custom?.customMargins?.top ?? def.customMargins?.top ?? DEFAULT_PRINT_MARGINS.top,
+    right: custom?.customMargins?.right ?? def.customMargins?.right ?? DEFAULT_PRINT_MARGINS.right,
+    bottom: custom?.customMargins?.bottom ?? def.customMargins?.bottom ?? DEFAULT_PRINT_MARGINS.bottom,
+    left: custom?.customMargins?.left ?? def.customMargins?.left ?? DEFAULT_PRINT_MARGINS.left,
+  };
+  const defaultTypo =
+    key === 'cash_thermal' ? DEFAULT_THERMAL_TYPOGRAPHY : DEFAULT_A4_TYPOGRAPHY;
+  const mergedTypography: Required<InvoiceTypographySettings> = {
+    ...defaultTypo,
+    ...(def.typography || {}),
+    ...(custom?.typography || {}),
+  };
+  return {
+    ...def,
+    ...(custom || {}),
+    customMargins: mergedMargins,
+    typography: mergedTypography,
+    templateKey: key,
+    paperType: key === 'cash_thermal' ? 'thermal' : 'a4',
+  };
+}
+
+export function resolveFontFamilyCss(family?: InvoiceFontFamily): string {
+  switch (family) {
+    case 'tajawal':
+      return '"Tajawal", "Cairo", sans-serif';
+    case 'tahoma':
+      return 'Tahoma, "Cairo", Arial, sans-serif';
+    case 'system':
+      return 'system-ui, -apple-system, "Segoe UI", Arial, sans-serif';
+    case 'cairo':
+    default:
+      return '"Cairo", "Tajawal", sans-serif';
+  }
+}
+
+export function resolveEffectiveTypography(
+  template?: Partial<InvoicePrintTemplateDesign>
+): Required<InvoiceTypographySettings> {
+  const base =
+    template?.paperType === 'thermal' ? DEFAULT_THERMAL_TYPOGRAPHY : DEFAULT_A4_TYPOGRAPHY;
+  const scaleDelta =
+    template?.fontScale === 'compact' ? -0.5 : template?.fontScale === 'large' ? 1 : 0;
+  const t = template?.typography;
+  const clamp = (val: number | undefined, fallback: number, min: number, max: number) => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Number(n.toFixed(1))));
+  };
+  return {
+    fontFamily: t?.fontFamily || base.fontFamily,
+    headerFontSize: clamp(t?.headerFontSize, base.headerFontSize + scaleDelta, 7.5, 16),
+    titleFontSize: clamp(t?.titleFontSize, base.titleFontSize + scaleDelta, 10, 22),
+    metaFontSize: clamp(t?.metaFontSize, base.metaFontSize + scaleDelta, 7.5, 14),
+    tableHeaderFontSize: clamp(t?.tableHeaderFontSize, base.tableHeaderFontSize + scaleDelta, 7.5, 14),
+    tableBodyFontSize: clamp(t?.tableBodyFontSize, base.tableBodyFontSize + scaleDelta, 7.5, 14),
+    tableCellPaddingY: clamp(t?.tableCellPaddingY, base.tableCellPaddingY, 1.5, 9),
+    tableBoldItems: t?.tableBoldItems ?? base.tableBoldItems,
+    totalsFontSize: clamp(t?.totalsFontSize, base.totalsFontSize + scaleDelta, 8, 16),
+    footerFontSize: clamp(t?.footerFontSize, base.footerFontSize + scaleDelta, 7.5, 13),
+  };
+}
 
 export function mergeInvoicePrintTemplates(
   custom?: Partial<Record<InvoicePrintTemplateKey, Partial<InvoicePrintTemplateDesign>>>
 ): InvoicePrintTemplatesMap {
   return {
-    cash_thermal: {
-      ...DEFAULT_INVOICE_PRINT_TEMPLATES.cash_thermal,
-      ...(custom?.cash_thermal || {}),
-      templateKey: 'cash_thermal',
-      paperType: 'thermal',
-    },
-    cash_a4: {
-      ...DEFAULT_INVOICE_PRINT_TEMPLATES.cash_a4,
-      ...(custom?.cash_a4 || {}),
-      templateKey: 'cash_a4',
-      paperType: 'a4',
-    },
-    credit_a4: {
-      ...DEFAULT_INVOICE_PRINT_TEMPLATES.credit_a4,
-      ...(custom?.credit_a4 || {}),
-      templateKey: 'credit_a4',
-      paperType: 'a4',
-    },
-    cash_under_collection_a4: {
-      ...DEFAULT_INVOICE_PRINT_TEMPLATES.cash_under_collection_a4,
-      ...(custom?.cash_under_collection_a4 || {}),
-      templateKey: 'cash_under_collection_a4',
-      paperType: 'a4',
-    },
+    cash_thermal: mergeSingleTemplate('cash_thermal', custom?.cash_thermal),
+    cash_a4: mergeSingleTemplate('cash_a4', custom?.cash_a4),
+    credit_a4: mergeSingleTemplate('credit_a4', custom?.credit_a4),
+    cash_under_collection_a4: mergeSingleTemplate(
+      'cash_under_collection_a4',
+      custom?.cash_under_collection_a4
+    ),
+    return_a4: mergeSingleTemplate('return_a4', custom?.return_a4),
+  };
+}
+
+export function clampMarginMm(val: number | undefined, fallback: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(45, Math.max(0, Math.round(n)));
+}
+
+export function resolveEffectiveMargins(
+  settings: TenantSettings | undefined,
+  template?: Partial<InvoicePrintTemplateDesign>
+): PrintPageMargins {
+  const fallback =
+    template?.paperType === 'thermal' ? DEFAULT_THERMAL_MARGINS : DEFAULT_PRINT_MARGINS;
+  const source =
+    template?.useCustomMargins && template.customMargins
+      ? template.customMargins
+      : template?.paperType === 'thermal'
+      ? template.customMargins || DEFAULT_THERMAL_MARGINS
+      : settings?.printMargins;
+
+  return {
+    top: clampMarginMm(source?.top, fallback.top),
+    right: clampMarginMm(source?.right, fallback.right),
+    bottom: clampMarginMm(source?.bottom, fallback.bottom),
+    left: clampMarginMm(source?.left, fallback.left),
   };
 }
 
@@ -225,11 +486,14 @@ export function resolveInvoiceCategory(invoice: Pick<Invoice, 'invoiceCategory' 
 
 export function resolveInvoiceTemplateKey(
   category: InvoiceCategory,
-  printFormat: InvoicePrintFormat
+  printFormat: InvoicePrintFormat,
+  invoiceType?: Invoice['type']
 ): InvoicePrintTemplateKey {
+  if (printFormat === 'thermal') return 'cash_thermal';
+  if (invoiceType === 'return') return 'return_a4';
   if (category === 'credit') return 'credit_a4';
   if (category === 'cash_under_collection') return 'cash_under_collection_a4';
-  return printFormat === 'a4' ? 'cash_a4' : 'cash_thermal';
+  return 'cash_a4';
 }
 
 export function getInvoiceCategoryLabel(category: InvoiceCategory): string {

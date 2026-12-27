@@ -133,7 +133,23 @@ export type InvoicePrintTemplateKey =
   | 'cash_thermal'
   | 'cash_a4'
   | 'credit_a4'
-  | 'cash_under_collection_a4';
+  | 'cash_under_collection_a4'
+  | 'return_a4';
+
+export type InvoiceFontFamily = 'cairo' | 'tajawal' | 'tahoma' | 'system';
+
+export interface InvoiceTypographySettings {
+  fontFamily?: InvoiceFontFamily;
+  headerFontSize?: number;
+  titleFontSize?: number;
+  metaFontSize?: number;
+  tableHeaderFontSize?: number;
+  tableBodyFontSize?: number;
+  tableCellPaddingY?: number;
+  tableBoldItems?: boolean;
+  totalsFontSize?: number;
+  footerFontSize?: number;
+}
 
 export interface InvoicePrintTemplateDesign {
   templateKey: InvoicePrintTemplateKey;
@@ -142,20 +158,41 @@ export interface InvoicePrintTemplateDesign {
   paperType: InvoicePrintFormat;
   accentColor: string;
   headerLayout: 'centered' | 'split';
+  fontScale?: 'compact' | 'normal' | 'large';
+  tableDensity?: 'compact' | 'comfortable';
+  typography?: InvoiceTypographySettings;
+  useCustomMargins?: boolean;
+  customMargins?: PrintPageMargins;
   showLogo: boolean;
   showBranchInfo: boolean;
+  showWarehouseInfo?: boolean;
   showTaxNumber: boolean;
   showCommercialReg: boolean;
+  showEnglishFields?: boolean;
   showCustomerCard: boolean;
+  showCustomerPhone?: boolean;
+  showCustomerBalance?: boolean;
+  showSalesRep?: boolean;
+  showCashierName?: boolean;
+  showDeliveryInfo?: boolean;
   showDueDate: boolean;
   showCollectionBanner: boolean;
+  showLineNumberColumn?: boolean;
   showBarcodeColumn: boolean;
   showUnitColumn: boolean;
+  showUnitPriceColumn?: boolean;
+  showEnglishNameColumn?: boolean;
   showDiscountColumn: boolean;
+  showTaxBreakdown?: boolean;
+  showTafqeet?: boolean;
   showPaymentsBreakdown: boolean;
+  showInvoiceNotes?: boolean;
   showSignatures: boolean;
+  signatureCount?: 2 | 3;
   signatureRightLabel: string;
+  signatureCenterLabel?: string;
   signatureLeftLabel: string;
+  showRecipientLine?: boolean;
   showQrCode: boolean;
   showBarcodeFooter: boolean;
   watermarkText: string;
@@ -184,6 +221,7 @@ export interface TenantSettings {
   invoicePrintTemplates?: Partial<Record<InvoicePrintTemplateKey, InvoicePrintTemplateDesign>>;
   receiptHeader: string;
   receiptFooter: string;
+  customerStatementFooter?: string;
   printerConnection: 'qz_tray' | 'webusb' | 'ip_9100' | 'browser';
   printerIp: string;
   printerPort: number;
@@ -568,6 +606,7 @@ export interface Invoice {
   onlineOrderNumber?: string;
   onlinePaymentStatus?: StorePaymentStatus;
   onlinePaymentMethod?: string;
+  driverCustodyPending?: boolean;
   deliveryFee?: number;
   deliveryDriverName?: string;
   deliveryZoneId?: string;

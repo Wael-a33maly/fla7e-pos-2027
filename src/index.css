@@ -784,6 +784,7 @@
 
 @media print {
   @page {
+    size: A4 portrait;
     margin: 10mm;
   }
 
@@ -881,6 +882,48 @@
 
   .installment-receipt-card-single {
     border-bottom: 1px dashed #64748b !important;
+  }
+
+  /* Official Corporate A4 Account Statement Print Rules */
+  .statement-desk-backdrop {
+    background: #ffffff !important;
+    border: none !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+
+  .formal-statement-sheet {
+    max-width: 100% !important;
+    min-width: 0 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+  }
+
+  .formal-statement-table thead {
+    display: table-header-group;
+  }
+
+  .formal-statement-table tfoot {
+    display: table-row-group;
+  }
+
+  .formal-statement-table tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  /* Professional Invoice Print Pagination Rules */
+  .invoice-print-table thead {
+    display: table-header-group;
+  }
+
+  .invoice-print-table tr,
+  .invoice-keep-together {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 }
 

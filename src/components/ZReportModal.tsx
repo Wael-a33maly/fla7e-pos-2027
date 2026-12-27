@@ -39,9 +39,10 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
         invoices,
         paymentMethods,
         expenses,
-        currentTenant.settings
+        currentTenant.settings,
+        storeOrders
       ),
-    [currentTenant.settings, expenses, invoices, paymentMethods, shift.branchId, shift.id]
+    [currentTenant.settings, expenses, invoices, paymentMethods, shift.branchId, shift.id, storeOrders]
   );
 
   const hasEnteredActualCash = closingCashInput.trim() !== '';
@@ -422,14 +423,37 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
                 </div>
               </div>
               {zStats.onlineInvoices.length > 0 && (
-                <div className="border-t border-teal-100 dark:border-teal-900/60 pt-2.5 divide-y divide-slate-100 dark:divide-slate-800 max-h-36 overflow-y-auto">
+                <div className="border-t border-teal-100 dark:border-teal-900/60 pt-2.5 divide-y divide-slate-100 dark:divide-slate-800 max-h-52 overflow-y-auto">
                   {zStats.onlineInvoices.map((inv) => {
                     const paid = inv.onlinePaymentStatus === 'paid';
+                    const itemsBrief = inv.items
+                      .slice(0, 2)
+                      .map((it) => `${it.productName} ×${it.qty}`)
+                      .join('، ');
+                    const extraCount = inv.items.length > 2 ? ` (+${inv.items.length - 2})` : '';
                     return (
-                      <div key={inv.id} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
-                        <div className="min-w-0 truncate">
-                          <strong className="font-mono text-teal-700 dark:text-teal-400">{inv.onlineOrderNumber || inv.invoiceNumber}</strong>
-                          <span className="text-slate-500"> · {inv.onlinePaymentMethod || 'أونلاين'}</span>
+                      <div key={inv.id} className="py-2 flex items-start justify-between gap-2 text-[11px]">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <strong className="font-mono text-teal-700 dark:text-teal-400">
+                              {inv.invoiceNumber}
+                            </strong>
+                            {inv.customerName && (
+                              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                                · {inv.customerName}
+                              </span>
+                            )}
+                            {inv.deliveryDriverName && (
+                              <span className="text-slate-500">· سائق: {inv.deliveryDriverName}</span>
+                            )}
+                            <span className="text-slate-500">· {inv.onlinePaymentMethod || 'أونلاين'}</span>
+                          </div>
+                          {itemsBrief && (
+                            <div className="text-[10px] text-slate-500 truncate">
+                              {itemsBrief}
+                              {extraCount}
+                            </div>
+                          )}
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <span className={`px-2 py-0.5 rounded font-bold ${paid ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>

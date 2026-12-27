@@ -4,7 +4,6 @@ import {
   Check,
   Download,
   Edit3,
-  Eye,
   FileText,
   Plus,
   Printer,
@@ -18,12 +17,18 @@ import { exportCsv, usePos } from '../context/PosContext';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
 import { printDocument } from '../utils/print';
 import { computeVoucherSupplierApDelta } from '../utils/partyLedgerHelpers';
-import { CompanyDocumentHeader } from './CompanyDocumentHeader';
+import {
+  FormalAccountStatement,
+  type FormalStatementModel,
+  type FormalStatementRow,
+} from './statements/FormalAccountStatement';
+import { generateStatementPdf } from '../utils/statementPdf';
 import { PdfShareMenu } from './ui/PdfShareMenu';
 import { PreviewableStatementDoc, StatementDocPreviewModal } from './StatementDocPreviewModal';
 import { OpeningBalanceEditor, getOpeningBalanceTotal } from './ui/OpeningBalanceEditor';
 import type { OpeningBalanceInstallmentRow, OpeningBalanceMode } from '../types/pos';
 import { getTodayIsoDate } from '../utils/installmentsEngine';
+import { computePartyAgingBuckets, formatStatementRef } from '../utils/statementHelpers';
 
 type SuppliersSubTab = 'directory' | 'create' | 'statement';
 
@@ -200,6 +205,8 @@ export const SuppliersView: React.FC = () => {
     const sup = supplierSummaries.find((s) => s.id === selectedSupplierId) || supplierSummaries[0];
     if (!sup) return null;
 
+    const decimals = currentTenant.settings.decimals ?? 3;
+
     type StmtItem = {
       id: string;
       createdAt: string;
@@ -211,37 +218,65 @@ export const SuppliersView: React.FC = () => {
       details: string;
       totalAmount: number;
       paidAmount: number;
+      creditImpact: number; // increases payable to supplier
+      debitImpact: number;  // decreases payable to supplier (payments/returns)
       impact: number;
       runningBalance: number;
+      paymentStatusLabel?: string;
       sourceDoc: PreviewableStatementDoc;
     };
+
+    const agingSources: { dateStr: string; amount: number }[] = [];
 
     const rawEntries: Omit<StmtItem, 'runningBalance'>[] = [
       ...scopedPurchases
         .filter((p) => p.supplierId === sup.id)
-        .map((p) => ({
-          id: p.id,
-          createdAt: p.createdAt,
-          displayDate: p.invoiceDate || p.createdAt.slice(0, 10),
-          referenceNo: p.referenceNo,
-          rowType: p.type as 'purchase' | 'purchase_return',
-          typeLabel: p.type === 'purchase' ? 'فاتورة شراء' : 'مرتجع مشتريات',
-          branchId: p.branchId,
-          details: `${p.items.map((it) => `${it.productName} (${it.variantName}) × ${it.qty}`).join('، ')}${p.notes ? ` — ${p.notes}` : ''}`,
-          totalAmount: p.totalAmount,
-          paidAmount: p.paidAmount,
-          impact: p.type === 'purchase' ? p.totalAmount - p.paidAmount : -(p.totalAmount - p.paidAmount),
-          sourceDoc: { kind: 'purchase' as const, doc: p },
-        })),
+        .map((p) => {
+          const unpaid = p.totalAmount - p.paidAmount;
+          const impact = p.type === 'purchase' ? unpaid : -unpaid;
+          const dateStr = p.invoiceDate || p.createdAt.slice(0, 10);
+          if (p.type === 'purchase' && unpaid > 0) {
+            agingSources.push({ dateStr, amount: unpaid });
+          }
+          const paymentStatusLabel =
+            p.type === 'purchase_return'
+              ? 'مرتجع'
+              : unpaid <= 0.0001
+              ? 'مسددة بالكامل'
+              : p.paidAmount > 0.0001
+              ? 'مدفوعة جزئياً'
+              : 'آجل';
+          return {
+            id: p.id,
+            createdAt: p.createdAt,
+            displayDate: dateStr,
+            referenceNo: p.referenceNo,
+            rowType: p.type as 'purchase' | 'purchase_return',
+            typeLabel: p.type === 'purchase' ? 'فاتورة شراء' : 'مرتجع مشتريات',
+            branchId: p.branchId,
+            details: `${p.items.map((it) => `${it.productName} (${it.variantName}) × ${it.qty}`).join('، ')}${p.notes ? ` — ${p.notes}` : ''}`,
+            totalAmount: p.totalAmount,
+            paidAmount: p.paidAmount,
+            creditImpact: impact > 0 ? Number(impact.toFixed(decimals)) : 0,
+            debitImpact: impact < 0 ? Number(Math.abs(impact).toFixed(decimals)) : 0,
+            impact,
+            paymentStatusLabel,
+            sourceDoc: { kind: 'purchase' as const, doc: p },
+          };
+        }),
       ...scopedSupplierVouchers
         .filter((v) => v.partyId === sup.id)
         .map((v) => {
           const apDelta = computeVoucherSupplierApDelta(v);
           const isReversal = Boolean(v.reversedVoucherId);
+          const dateStr = v.createdAt.slice(0, 10);
+          if (apDelta > 0) {
+            agingSources.push({ dateStr, amount: apDelta });
+          }
           return {
             id: v.id,
             createdAt: v.createdAt,
-            displayDate: v.createdAt.slice(0, 10),
+            displayDate: dateStr,
             referenceNo: v.voucherNumber,
             rowType: (apDelta <= 0 ? 'voucher_payment' : 'voucher_receipt') as 'voucher_payment' | 'voucher_receipt',
             typeLabel: isReversal
@@ -255,7 +290,10 @@ export const SuppliersView: React.FC = () => {
             details: `${v.category}${v.status === 'voided' ? ' [ملغى بقيد عكسي]' : ''}${v.notes ? ` — ${v.notes}` : ''}`,
             totalAmount: 0,
             paidAmount: -apDelta,
+            creditImpact: apDelta > 0 ? Number(apDelta.toFixed(decimals)) : 0,
+            debitImpact: apDelta < 0 ? Number(Math.abs(apDelta).toFixed(decimals)) : 0,
             impact: apDelta,
+            paymentStatusLabel: v.status === 'voided' ? 'ملغى' : 'مرحّل',
             sourceDoc: { kind: 'voucher' as const, doc: v },
           };
         }),
@@ -264,7 +302,7 @@ export const SuppliersView: React.FC = () => {
     let balance = sup.openingBalance;
     const allRows: StmtItem[] = rawEntries.map((r) => {
       balance += r.impact;
-      return { ...r, runningBalance: balance };
+      return { ...r, runningBalance: Number(balance.toFixed(decimals)) };
     });
 
     const q = stmtSearch.trim().toLowerCase();
@@ -280,8 +318,21 @@ export const SuppliersView: React.FC = () => {
       return r.referenceNo.toLowerCase().includes(q) || r.details.toLowerCase().includes(q);
     });
 
-    return { sup, rows: visibleRows, finalBalance: balance };
-  }, [scopedPurchases, scopedSupplierVouchers, selectedSupplierId, stmtDateFrom, stmtDateTo, stmtSearch, stmtTypeFilter, supplierSummaries]);
+    const visibleCreditTotal = Number(visibleRows.reduce((s, r) => s + r.creditImpact, 0).toFixed(decimals));
+    const visibleDebitTotal = Number(visibleRows.reduce((s, r) => s + r.debitImpact, 0).toFixed(decimals));
+    const aging = computePartyAgingBuckets(agingSources, balance, decimals);
+
+    return {
+      sup,
+      rows: visibleRows,
+      visibleCreditTotal,
+      visibleDebitTotal,
+      finalBalance: Number(balance.toFixed(decimals)),
+      aging,
+      statementRef: formatStatementRef('SUP', sup.id),
+      generatedAt: new Date().toISOString(),
+    };
+  }, [currentTenant.settings.decimals, scopedPurchases, scopedSupplierVouchers, selectedSupplierId, stmtDateFrom, stmtDateTo, stmtSearch, stmtTypeFilter, supplierSummaries]);
 
   const resetSupplierForm = () => {
     setEditingSupplierId(null);
@@ -316,29 +367,17 @@ export const SuppliersView: React.FC = () => {
 
   return (
     <div className="space-y-5">
-      {/* Print Header */}
+      {/* Print Header (hidden on statement tab since FormalAccountStatement has its own official A4 letterhead) */}
+      {activeViewTab !== 'statement' && (
       <div className="hidden print:block border-b border-slate-300 pb-3 mb-4 text-xs">
         <div className="text-lg font-bold">
-          {currentTenant.name} —{' '}
-          {activeViewTab === 'statement' && supplierStatement
-            ? `كشف حساب المورد: ${supplierStatement.sup.name}`
-            : 'دليل الموردين والأرصدة'}
+          {currentTenant.name} — دليل الموردين والأرصدة
         </div>
         <div className="text-slate-600 mt-1 flex flex-wrap gap-4">
           <span>تاريخ الطباعة: {formatDateTimeEn(new Date())}</span>
-          {activeViewTab === 'statement' && supplierStatement && (
-            <>
-              <span>الهاتف: {supplierStatement.sup.phone || '—'}</span>
-              <span>الرقم الضريبي: {supplierStatement.sup.taxNumber}</span>
-              {(stmtDateFrom || stmtDateTo) && (
-                <span>
-                  الفترة: {stmtDateFrom || 'البداية'} إلى {stmtDateTo || 'الآن'}
-                </span>
-              )}
-            </>
-          )}
         </div>
       </div>
+      )}
 
       {/* Main Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
@@ -826,8 +865,81 @@ export const SuppliersView: React.FC = () => {
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-400">
               لا يوجد موردون مسجلون لعرض كشف الحساب.
             </div>
-          ) : (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-4">
+          ) : (() => {
+            const formalRows: FormalStatementRow[] = supplierStatement.rows.map((r) => ({
+              id: r.id,
+              displayDate: r.displayDate || formatDateEn(r.createdAt),
+              referenceNo: r.referenceNo,
+              typeLabel: r.typeLabel,
+              branchName: branches.find((b) => b.id === r.branchId)?.name || undefined,
+              details: r.details,
+              totalAmount: r.totalAmount,
+              debit: r.creditImpact,
+              credit: r.debitImpact,
+              runningBalance: r.runningBalance,
+              statusLabel: r.paymentStatusLabel,
+              tone:
+                r.rowType === 'purchase_return'
+                  ? 'return'
+                  : r.rowType === 'voucher_payment'
+                  ? 'payment'
+                  : r.rowType === 'voucher_receipt'
+                  ? 'adjustment'
+                  : 'neutral',
+              onInspect: () => setPreviewDoc(r.sourceDoc),
+            }));
+
+            const formalModel: FormalStatementModel = {
+              kind: 'supplier',
+              tenant: currentTenant,
+              currentBranch,
+              statementRef: supplierStatement.statementRef,
+              generatedAt: supplierStatement.generatedAt,
+              periodFrom: stmtDateFrom || undefined,
+              periodTo: stmtDateTo || undefined,
+              party: {
+                name: supplierStatement.sup.name,
+                phone: supplierStatement.sup.phone || undefined,
+                taxNumber: supplierStatement.sup.taxNumber || undefined,
+              },
+              openingBalance: supplierStatement.sup.openingBalance,
+              openingBalanceDate: supplierStatement.sup.openingBalanceDate,
+              openingBalanceInstallmentTag:
+                supplierStatement.sup.openingBalanceMode === 'installments' &&
+                supplierStatement.sup.openingBalanceInstallments?.length
+                  ? `أقساط (${supplierStatement.sup.openingBalanceInstallments.length})`
+                  : undefined,
+              openingBalanceDetails:
+                supplierStatement.sup.openingBalanceMode === 'installments' &&
+                supplierStatement.sup.openingBalanceInstallments?.length
+                  ? supplierStatement.sup.openingBalanceInstallments
+                      .map(
+                        (it) =>
+                          `#${it.number}: ${formatMoney(it.amount)} (${it.dueDate})${
+                            it.notes ? ` - ${it.notes}` : ''
+                          }`
+                      )
+                      .join(' | ')
+                  : 'رصيد دائن مرحّل بداية الفترة',
+              finalBalance: supplierStatement.finalBalance,
+              summary: [
+                { label: 'الرصيد الافتتاحي', amount: supplierStatement.sup.openingBalance },
+                { label: 'إجمالي المشتريات', amount: supplierStatement.sup.totalPurchases },
+                { label: 'مرتجعات المشتريات', amount: supplierStatement.sup.totalReturns, tone: 'return' },
+                { label: 'إجمالي المسدد للمورد', amount: supplierStatement.sup.totalPaid, tone: 'payment' },
+              ],
+              rows: formalRows,
+              visibleDebitTotal: supplierStatement.visibleCreditTotal,
+              visibleCreditTotal: supplierStatement.visibleDebitTotal,
+              aging: supplierStatement.aging,
+              customFooterText:
+                'كشف مطابقة أرصدة مورد — يُرجى مراجعة القيود والفواتير وإبلاغ قسم الحسابات خلال (15) يوماً في حال وجود أي فرق.',
+              decimals: currentTenant.settings.decimals ?? 3,
+              formatMoney,
+            };
+
+            return (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-4 print:border-0 print:p-0 print:bg-transparent">
               {/* Top Supplier Bar */}
               <div className="flex flex-wrap items-center justify-between gap-3 no-print">
                 <div className="flex items-center gap-2">
@@ -888,10 +1000,14 @@ export const SuppliersView: React.FC = () => {
                   </button>
                   <PdfShareMenu
                     targetRef={supStmtPrintRef}
+                    customGeneratePdf={() =>
+                      generateStatementPdf(formalModel, `supplier-statement-${supplierStatement.sup.name}`)
+                    }
                     filename={`supplier-statement-${supplierStatement.sup.name}`}
                     title={`كشف حساب المورد ${supplierStatement.sup.name}`}
                     shareText={[
                       `${currentTenant.name} — كشف حساب المورد`,
+                      `رقم الكشف: ${supplierStatement.statementRef}`,
                       `المورد: ${supplierStatement.sup.name}`,
                       `الرصيد الافتتاحي: ${formatMoney(supplierStatement.sup.openingBalance)}`,
                       `إجمالي المشتريات: ${formatMoney(supplierStatement.sup.totalPurchases)}`,
@@ -915,63 +1031,7 @@ export const SuppliersView: React.FC = () => {
                 </div>
               </div>
 
-              {/* Printable Supplier Statement Body */}
-              <div ref={supStmtPrintRef} className="space-y-4">
-                <div className="bg-white text-slate-900 border border-slate-200 rounded-xl p-4 space-y-2">
-                  <CompanyDocumentHeader
-                    tenant={currentTenant}
-                    compact
-                    subtitle={`كشف حساب المورد التفصيلي — ${supplierStatement.sup.name}`}
-                  />
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 border-t border-slate-100 pt-2">
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                      <span>المورد: <strong className="text-slate-900">{supplierStatement.sup.name}</strong></span>
-                      {supplierStatement.sup.phone && (
-                        <span>الهاتف: <strong className="tabular-nums text-slate-900" dir="ltr">{supplierStatement.sup.phone}</strong></span>
-                      )}
-                      {supplierStatement.sup.taxNumber && (
-                        <span>الرقم الضريبي: <strong className="tabular-nums text-slate-900">{supplierStatement.sup.taxNumber}</strong></span>
-                      )}
-                    </div>
-                    {(stmtDateFrom || stmtDateTo) && (
-                      <span className="tabular-nums">
-                        الفترة: {stmtDateFrom || 'البداية'} إلى {stmtDateTo || 'اليوم'}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-              {/* Financial Summary Cards */}
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-xs">
-                <div>
-                  <span className="text-slate-500 block">الرصيد الافتتاحي</span>
-                  <strong className="tabular-nums text-sm">{formatMoney(supplierStatement.sup.openingBalance)}</strong>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">إجمالي المشتريات</span>
-                  <strong className="tabular-nums text-sm">{formatMoney(supplierStatement.sup.totalPurchases)}</strong>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">مرتجعات المشتريات</span>
-                  <strong className="tabular-nums text-sm text-rose-600">
-                    {formatMoney(supplierStatement.sup.totalReturns)}
-                  </strong>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">إجمالي المسدد</span>
-                  <strong className="tabular-nums text-sm text-emerald-700 dark:text-emerald-400">
-                    {formatMoney(supplierStatement.sup.totalPaid)}
-                  </strong>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">الرصيد المستحق الحالي</span>
-                  <strong className="tabular-nums text-sm text-teal-700 dark:text-teal-400">
-                    {formatMoney(supplierStatement.finalBalance)}
-                  </strong>
-                </div>
-              </div>
-
-              {/* Statement Filters (with Date Range) */}
+              {/* Statement Filters (with Date Range — hidden on print/PDF) */}
               <div className="grid grid-cols-1 md:grid-cols-12 gap-2 text-xs no-print">
                 <div className="relative md:col-span-4">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
@@ -1031,126 +1091,11 @@ export const SuppliersView: React.FC = () => {
                 </select>
               </div>
 
-              {/* Statement Table */}
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-right">
-                  <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
-                    <tr>
-                      <th className="py-2.5 px-3">التاريخ</th>
-                      <th className="py-2.5 px-3">المرجع</th>
-                      <th className="py-2.5 px-3">العملية</th>
-                      <th className="py-2.5 px-3">الفرع</th>
-                      <th className="py-2.5 px-3">الأصناف</th>
-                      <th className="py-2.5 px-3">الإجمالي</th>
-                      <th className="py-2.5 px-3">المدفوع</th>
-                      <th className="py-2.5 px-3">صافي الأثر</th>
-                      <th className="py-2.5 px-3">الرصيد التراكمي</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {/* Opening Balance Row */}
-                    <tr className="bg-slate-50/50 dark:bg-slate-950/30 font-semibold">
-                      <td className="py-2.5 px-3 text-slate-500 tabular-nums whitespace-nowrap">
-                        {supplierStatement.sup.openingBalanceDate || '—'}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular">OPENING</td>
-                      <td className="py-2.5 px-3">
-                        الرصيد الافتتاحي
-                        {supplierStatement.sup.openingBalanceMode === 'installments' &&
-                          supplierStatement.sup.openingBalanceInstallments?.length ? (
-                            <span className="mr-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300">
-                              أقساط ({supplierStatement.sup.openingBalanceInstallments.length})
-                            </span>
-                          ) : null}
-                      </td>
-                      <td className="py-2.5 px-3">—</td>
-                      <td className="py-2.5 px-3 text-slate-500">
-                        {supplierStatement.sup.openingBalanceMode === 'installments' &&
-                        supplierStatement.sup.openingBalanceInstallments?.length
-                          ? supplierStatement.sup.openingBalanceInstallments
-                              .map(
-                                (it) =>
-                                  `#${it.number}: ${formatMoney(it.amount)} (${it.dueDate})${it.notes ? ` - ${it.notes}` : ''}`
-                              )
-                              .join(' | ')
-                          : 'رصيد مرحّل بداية الفترة'}
-                      </td>
-                      <td className="py-2.5 px-3 tabular-nums">—</td>
-                      <td className="py-2.5 px-3 tabular-nums">—</td>
-                      <td className="py-2.5 px-3 tabular-nums">{formatMoney(supplierStatement.sup.openingBalance)}</td>
-                      <td className="py-2.5 px-3 tabular-nums font-bold">
-                        {formatMoney(supplierStatement.sup.openingBalance)}
-                      </td>
-                    </tr>
-
-                    {supplierStatement.rows.length === 0 ? (
-                      <tr>
-                        <td colSpan={9} className="py-8 text-center text-slate-400">
-                          لا توجد حركات مطابقة للفترة أو الفلتر المحدد.
-                        </td>
-                      </tr>
-                    ) : (
-                      supplierStatement.rows.map((r) => (
-                        <tr
-                          key={r.id}
-                          onClick={() => setPreviewDoc(r.sourceDoc)}
-                          className="cursor-pointer hover:bg-teal-50/60 dark:hover:bg-teal-950/30 transition-colors group"
-                          title="اضغط لمراجعة المستند بالكامل"
-                        >
-                          <td className="py-2.5 px-3 tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                            {r.displayDate || formatDateEn(r.createdAt)}
-                          </td>
-                          <td className="py-2.5 px-3 font-mono-tabular font-semibold whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPreviewDoc(r.sourceDoc);
-                              }}
-                              className="inline-flex items-center gap-1 text-teal-700 dark:text-teal-400 hover:underline font-bold"
-                            >
-                              <span>{r.referenceNo}</span>
-                              <Eye className="w-3 h-3 opacity-70 group-hover:opacity-100 no-print" />
-                            </button>
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            <span
-                              className={
-                                r.rowType === 'purchase_return'
-                                  ? 'text-rose-600 font-semibold'
-                                  : r.rowType === 'voucher_payment'
-                                  ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
-                                  : r.rowType === 'voucher_receipt'
-                                  ? 'text-amber-700 dark:text-amber-400 font-semibold'
-                                  : 'text-teal-700 dark:text-teal-400 font-semibold'
-                              }
-                            >
-                              {r.typeLabel}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            {branches.find((b) => b.id === r.branchId)?.name || '—'}
-                          </td>
-                          <td className="py-2.5 px-3 text-[11px] text-slate-600 dark:text-slate-300 max-w-[200px]">
-                            {r.details}
-                          </td>
-                          <td className="py-2.5 px-3 tabular-nums">{r.totalAmount > 0 ? formatMoney(r.totalAmount) : '—'}</td>
-                          <td className="py-2.5 px-3 tabular-nums text-emerald-700 dark:text-emerald-400">
-                            {r.paidAmount !== 0 ? formatMoney(r.paidAmount) : '—'}
-                          </td>
-                          <td className={`py-2.5 px-3 tabular-nums ${r.impact < 0 ? 'text-rose-600' : ''}`}>
-                            {formatMoney(r.impact)}
-                          </td>
-                          <td className="py-2.5 px-3 tabular-nums font-bold">{formatMoney(r.runningBalance)}</td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-              </div>
+              {/* Official Executive A4 Supplier Statement */}
+              <FormalAccountStatement model={formalModel} sheetRef={supStmtPrintRef} />
             </div>
-          )}
+            );
+          })()}
         </div>
       )}
 

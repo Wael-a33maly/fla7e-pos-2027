@@ -54,9 +54,6 @@ const LaravelBlueprintView = lazy(() =>
 const NotificationsPushView = lazy(() =>
   import('./components/NotificationsPushView').then((m) => ({ default: m.NotificationsPushView }))
 );
-const PrintTemplatesView = lazy(() =>
-  import('./components/PrintTemplatesView').then((m) => ({ default: m.PrintTemplatesView }))
-);
 const PurchasesView = lazy(() =>
   import('./components/PurchasesView').then((m) => ({ default: m.PurchasesView }))
 );
@@ -65,6 +62,9 @@ const ReportsView = lazy(() =>
 );
 const SalesProductVariantReportView = lazy(() =>
   import('./components/SalesProductVariantReportView').then((m) => ({ default: m.SalesProductVariantReportView }))
+);
+const SalesInvoiceView = lazy(() =>
+  import('./components/SalesInvoiceView').then((m) => ({ default: m.SalesInvoiceView }))
 );
 const SalesReturnView = lazy(() =>
   import('./components/SalesReturnView').then((m) => ({ default: m.SalesReturnView }))
@@ -246,12 +246,19 @@ const WorkspaceShell: React.FC = () => {
     const clampMargin = (val: number | undefined, fallback: number) => {
       const n = Number(val);
       if (!Number.isFinite(n)) return fallback;
-      return Math.min(40, Math.max(0, Math.round(n)));
+      return Math.min(45, Math.max(0, Math.round(n)));
     };
     const top = clampMargin(m?.top, 10);
     const right = clampMargin(m?.right, 10);
     const bottom = clampMargin(m?.bottom, 10);
     const left = clampMargin(m?.left, 10);
+
+    document.documentElement.dataset.paperSize = paperSize === 'letter' ? 'letter' : 'a4';
+    document.documentElement.dataset.receiptWidth = currentTenant.settings.receiptWidth === '58mm' ? '58' : '80';
+    document.documentElement.dataset.marginTop = String(top);
+    document.documentElement.dataset.marginRight = String(right);
+    document.documentElement.dataset.marginBottom = String(bottom);
+    document.documentElement.dataset.marginLeft = String(left);
 
     let styleEl = document.getElementById('a33maly-dynamic-page-style') as HTMLStyleElement | null;
     if (!styleEl) {
@@ -260,7 +267,11 @@ const WorkspaceShell: React.FC = () => {
       document.head.appendChild(styleEl);
     }
     styleEl.textContent = `@media print { @page { size: ${paperSize} portrait; margin: ${top}mm ${right}mm ${bottom}mm ${left}mm; } }`;
-  }, [currentTenant.settings.paperSize, currentTenant.settings.printMargins]);
+  }, [
+    currentTenant.settings.paperSize,
+    currentTenant.settings.printMargins,
+    currentTenant.settings.receiptWidth,
+  ]);
 
   const toggleSidebarCollapsed = () => {
     setSidebarCollapsed((prev) => {
@@ -276,6 +287,8 @@ const WorkspaceShell: React.FC = () => {
         return <DashboardView />;
       case 'pos':
         return <PosTerminalView />;
+      case 'sales':
+        return <SalesInvoiceView />;
       case 'catalog':
         return <CatalogAdminView />;
       case 'invoices':
@@ -315,13 +328,13 @@ const WorkspaceShell: React.FC = () => {
       case 'settings':
         return <SettingsView />;
       case 'print_templates':
-        return <PrintTemplatesView />;
+        return <SettingsView forcedTab="printing" />;
       case 'store_admin':
         return <StoreAdminView />;
       case 'drivers':
         return <DriversSystemView />;
       case 'driver_portal':
-        return <DriverPortalView />;
+        return currentUser.role === 'driver' ? <DriverPortalView /> : <DashboardView />;
       case 'quotations':
         return <QuotationsView />;
       case 'loyalty':
@@ -413,8 +426,12 @@ const WorkspaceShell: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    setActiveTab('store_admin');
-                    setActiveSubTab('orders');
+                    if (isDriverOnly) {
+                      window.dispatchEvent(new CustomEvent('mizan_driver_show_available'));
+                    } else {
+                      setActiveTab('store_admin');
+                      setActiveSubTab('orders');
+                    }
                   }}
                   className="px-3 py-1 rounded-lg bg-slate-950 text-white hover:bg-slate-800 text-xs font-bold"
                 >

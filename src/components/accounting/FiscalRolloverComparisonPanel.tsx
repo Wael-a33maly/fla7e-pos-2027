@@ -803,15 +803,15 @@ export const FiscalRolloverComparisonPanel: React.FC<FiscalRolloverPanelProps> =
                         {isSuperAdmin && onOpenArchive && (
                           <button
                             type="button"
-                            onClick={() => onOpenArchive(activeFiscalArchiveId === arc.id ? null : arc.id)}
-                            className={`px-2.5 py-1 rounded-lg font-semibold inline-flex items-center gap-1 border ${
-                              activeFiscalArchiveId === arc.id
-                                ? 'bg-slate-900 text-white border-slate-900 dark:bg-slate-100 dark:text-slate-900'
-                                : 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700'
-                            }`}
+                            onClick={() => onOpenArchive(arc.id)}
+                            className="px-2.5 py-1 rounded-lg font-semibold inline-flex items-center gap-1 border bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700"
                           >
                             <FolderOpen className="w-3.5 h-3.5" />
-                            <span>{activeFiscalArchiveId === arc.id ? 'العودة للحالية' : 'فتح الملف والعمل عليه'}</span>
+                            <span>
+                              {activeFiscalArchiveId === arc.id
+                                ? 'ملف السنة الحالي (مفتوح)'
+                                : 'تسجيل الخروج للدخول عبر شاشة الدخول'}
+                            </span>
                           </button>
                         )}
                         <button

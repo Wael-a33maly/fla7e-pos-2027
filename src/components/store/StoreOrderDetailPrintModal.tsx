@@ -18,6 +18,7 @@ import { StoreOrder } from '../../types/pos';
 import { printDocument } from '../../utils/print';
 import { STORE_ORDER_STATUS_LABELS, STORE_PAYMENT_STATUS_LABELS } from '../../utils/storeHelpers';
 import { CompanyDocumentHeader } from '../CompanyDocumentHeader';
+import { OpenShiftPromptModal } from './OpenShiftPromptModal';
 
 interface StoreOrderDetailPrintModalProps {
   orderId: string;
@@ -33,6 +34,7 @@ export const StoreOrderDetailPrintModal: React.FC<StoreOrderDetailPrintModalProp
 }) => {
   const {
     currentTenant,
+    currentUser,
     storeOrders,
     storeDrivers,
     invoices,
@@ -53,6 +55,7 @@ export const StoreOrderDetailPrintModal: React.FC<StoreOrderDetailPrintModalProp
   const [printMode, setPrintMode] = useState<'draft' | 'final'>(() =>
     order && order.status === 'completed' && order.paymentStatus === 'paid' ? 'final' : 'draft'
   );
+  const [shiftPromptAction, setShiftPromptAction] = useState<string | null>(null);
 
   if (!order) return null;
 
@@ -61,9 +64,24 @@ export const StoreOrderDetailPrintModal: React.FC<StoreOrderDetailPrintModalProp
   const linkedInvoice = order.linkedInvoiceId
     ? invoices.find((i) => i.id === order.linkedInvoiceId)
     : undefined;
-  const openBranchShift =
-    shifts.find((s) => s.status === 'open' && s.branchId === order.branchId) ||
-    shifts.find((s) => s.status === 'open');
+  const myOpenShift = shifts.find(
+    (s) => s.status === 'open' && s.branchId === order.branchId && s.userId === currentUser.id
+  );
+  const orderTargetShift =
+    (order.linkedShiftId
+      ? shifts.find(
+          (s) => s.id === order.linkedShiftId && s.status === 'open' && s.branchId === order.branchId
+        )
+      : undefined) ||
+    (order.acceptedByUserId
+      ? shifts.find(
+          (s) =>
+            s.status === 'open' &&
+            s.branchId === order.branchId &&
+            s.userId === order.acceptedByUserId
+        )
+      : undefined) ||
+    myOpenShift;
   const isFinalPaid = order.status === 'completed' && order.paymentStatus === 'paid';
   const geoLine = [order.zoneGovernorate, order.zoneDistrict, order.zoneVillage || order.zoneName]
     .filter(Boolean)
@@ -76,39 +94,61 @@ export const StoreOrderDetailPrintModal: React.FC<StoreOrderDetailPrintModalProp
     }, 60);
   };
 
+  const handleAcceptNewOrder = () => {
+    if (!myOpenShift) {
+      setShiftPromptAction(`قبول الطلب ${order.orderNumber}`);
+      return;
+    }
+    updateStoreOrderStatus(order.id, 'accepted', undefined, { source: 'admin' });
+  };
+
   const handleAssignDriver = () => {
+    if (order.status !== 'preparing') {
+      notifyToast('warning', 'يُسمح بتعيين السائق من لوحة الإدارة في مرحلة التجهيز فقط.');
+      return;
+    }
     if (!effectiveDriverId) {
       notifyToast('warning', 'يرجى اختيار سائق أولاً.');
       return;
     }
-    updateStoreOrderStatus(order.id, order.status, effectiveDriverId);
+    updateStoreOrderStatus(order.id, order.status, effectiveDriverId, { source: 'admin' });
   };
 
   const handleDispatchWithDriver = () => {
     if (order.fulfillmentType === 'delivery' && !effectiveDriverId) {
-      notifyToast('warning', 'يرجى تحديد السائق قبل تحويل الطلب إلى (في الطريق / مع السائق).');
+      notifyToast('warning', 'يرجى تحديد السائق في مرحلة التجهيز قبل تحويل الطلب إلى (في الطريق / مع السائق).');
       return;
     }
-    updateStoreOrderStatus(order.id, 'out_for_delivery', effectiveDriverId || undefined);
+    updateStoreOrderStatus(order.id, 'out_for_delivery', effectiveDriverId || undefined, {
+      source: 'admin',
+    });
   };
 
   const handleCompleteAndPay = () => {
+    if (order.status === 'new' && !myOpenShift) {
+      setShiftPromptAction(`إكمال الطلب ${order.orderNumber}`);
+      return;
+    }
     if (order.linkedInvoiceId) {
-      if (order.paymentStatus !== 'paid') markOnlineOrderPaid(order.id);
-      if (order.status !== 'completed') updateStoreOrderStatus(order.id, 'completed', effectiveDriverId || undefined);
+      const ok = updateStoreOrderStatus(order.id, 'completed', order.driverId || undefined, {
+        source: 'admin',
+      });
+      if (!ok && order.paymentStatus !== 'paid') {
+        markOnlineOrderPaid(order.id, { source: 'admin' });
+      }
       setPrintMode('final');
       return;
     }
-    if (openBranchShift) {
-      const inv = acceptAndCompleteOnlineOrder(order.id, openBranchShift.id, {
-        paymentStatus: 'paid',
-        driverId: effectiveDriverId || undefined,
-      });
-      if (inv) setPrintMode('final');
-    } else {
-      updateStoreOrderStatus(order.id, 'completed', effectiveDriverId || undefined);
-      setPrintMode('final');
+    if (!orderTargetShift) {
+      setShiftPromptAction(`إكمال الطلب ${order.orderNumber}`);
+      return;
     }
+    const inv = acceptAndCompleteOnlineOrder(order.id, orderTargetShift.id, {
+      paymentStatus: 'paid',
+      driverId: order.driverId || undefined,
+      source: 'admin',
+    });
+    if (inv) setPrintMode('final');
   };
 
   const effectivePrintMode = isFinalPaid ? printMode : 'draft';
@@ -337,10 +377,12 @@ export const StoreOrderDetailPrintModal: React.FC<StoreOrderDetailPrintModalProp
           {/* Workflow Banner & Driver Assignment (Admin / Cashier only) */}
           {mode === 'admin' && order.status !== 'cancelled' && (
             <div className="print:hidden space-y-3 border-t border-slate-200 dark:border-slate-800 pt-3">
-              {order.fulfillmentType === 'delivery' && order.status !== 'completed' && (
+              {order.fulfillmentType === 'delivery' && order.status === 'preparing' && (
                 <div className="flex flex-wrap items-center gap-2 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl p-3">
                   <Truck className="w-4 h-4 text-teal-700 shrink-0" />
-                  <span className="text-xs font-bold text-slate-700 dark:text-slate-200">السائق المخصص:</span>
+                  <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                    تعيين السائق (مرحلة التجهيز):
+                  </span>
                   <select
                     value={effectiveDriverId}
                     onChange={(e) => setSelectedDriverId(e.target.value)}
@@ -363,6 +405,14 @@ export const StoreOrderDetailPrintModal: React.FC<StoreOrderDetailPrintModalProp
                 </div>
               )}
 
+              {order.fulfillmentType === 'delivery' &&
+                (order.status === 'new' || order.status === 'accepted') &&
+                !order.driverId && (
+                  <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2">
+                    لا يتم تعيين السائق من الإدارة إلا في مرحلة <strong>قيد التجهيز</strong> (أو يتعيّن تلقائياً إذا قبل السائق الطلب من بوابة السائق).
+                  </div>
+                )}
+
               {!isFinalPaid && (
                 <div className="flex items-start gap-2 text-[11px] font-semibold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-xl px-3 py-2">
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -379,7 +429,7 @@ export const StoreOrderDetailPrintModal: React.FC<StoreOrderDetailPrintModalProp
                     <>
                       <button
                         type="button"
-                        onClick={() => updateStoreOrderStatus(order.id, 'accepted')}
+                        onClick={handleAcceptNewOrder}
                         className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold"
                       >
                         <CheckCircle2 className="w-4 h-4" />
@@ -387,7 +437,7 @@ export const StoreOrderDetailPrintModal: React.FC<StoreOrderDetailPrintModalProp
                       </button>
                       <button
                         type="button"
-                        onClick={() => updateStoreOrderStatus(order.id, 'cancelled')}
+                        onClick={() => updateStoreOrderStatus(order.id, 'cancelled', undefined, { source: 'admin' })}
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-bold"
                       >
                         <XCircle className="w-4 h-4" />
@@ -498,6 +548,15 @@ export const StoreOrderDetailPrintModal: React.FC<StoreOrderDetailPrintModalProp
           </div>
         </div>
       </div>
+
+      {shiftPromptAction && (
+        <OpenShiftPromptModal
+          branchId={order.branchId}
+          branchName={order.branchName}
+          actionLabel={shiftPromptAction}
+          onClose={() => setShiftPromptAction(null)}
+        />
+      )}
     </div>
   );
 };

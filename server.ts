@@ -172,6 +172,7 @@ interface ActiveUserSession {
   deviceId: string;
   deviceLabel: string;
   loginAt: string;
+  fiscalArchiveId?: string | null;
 }
 
 type ServerUser = User & { pinHash?: string; passwordHash?: string };
@@ -1067,7 +1068,7 @@ async function startServer() {
 
   // Credential verification (PIN, Password of any length/language/symbols, or Both)
   app.post('/api/v1/auth/verify-pin', pinRateLimiter, (req, res) => {
-    const { tenantId, userId, pinCode, password, credential, issueSession, sessionId, deviceId, deviceLabel } = req.body as {
+    const { tenantId, userId, pinCode, password, credential, issueSession, sessionId, deviceId, deviceLabel, fiscalArchiveId } = req.body as {
       tenantId?: string;
       userId?: string;
       pinCode?: string;
@@ -1077,6 +1078,7 @@ async function startServer() {
       sessionId?: string;
       deviceId?: string;
       deviceLabel?: string;
+      fiscalArchiveId?: string | null;
     };
     const rawCredential =
       typeof password === 'string' && password.length > 0
@@ -1183,6 +1185,38 @@ async function startServer() {
     }
 
     const verified = activeMatches[0];
+    const requestedArchiveId =
+      typeof fiscalArchiveId === 'string' && fiscalArchiveId.trim().length > 0
+        ? fiscalArchiveId.trim()
+        : null;
+
+    if (requestedArchiveId) {
+      if (verified.role !== 'super_admin') {
+        res.status(403).json({
+          success: false,
+          code: 'ARCHIVE_SUPER_ADMIN_ONLY',
+          message: 'الدخول إلى ملفات السنوات المالية المغلقة متاح للسوبر أدمن فقط.',
+        });
+        return;
+      }
+      reconcileFiscalArchivesForTenant(verified.tenantId);
+      const ownerTenant = db.tenants.find((t) => t.id === verified.tenantId);
+      const archiveList = Array.isArray(ownerTenant?.settings?.fiscalArchives)
+        ? ownerTenant!.settings.fiscalArchives!
+        : [];
+      const foundArchive = archiveList.find(
+        (a) => a.id === requestedArchiveId && a.tenantId === verified.tenantId
+      );
+      if (!foundArchive) {
+        res.status(404).json({
+          success: false,
+          code: 'ARCHIVE_NOT_FOUND',
+          message: 'ملف السنة المالية المغلقة المطلوب غير موجود.',
+        });
+        return;
+      }
+    }
+
     let sessionData: ActiveUserSession | null = null;
     if (issueSession || sessionId) {
       const resolvedSessionId = issueSession
@@ -1193,6 +1227,7 @@ async function startServer() {
         deviceId: String(deviceId || '').slice(0, 120),
         deviceLabel: String(deviceLabel || 'متصفح / جهاز آخر').slice(0, 120),
         loginAt: new Date().toISOString(),
+        fiscalArchiveId: requestedArchiveId,
       };
       db.activeSessions[verified.id] = sessionData;
       saveStore();
@@ -1703,10 +1738,148 @@ async function startServer() {
     }
   };
 
+  const reconcileFiscalArchivesForTenant = (targetTenantId?: string) => {
+    try {
+      if (!fs.existsSync(FISCAL_ARCHIVES_DIR)) return;
+      const entries = fs.readdirSync(FISCAL_ARCHIVES_DIR);
+      let changed = false;
+
+      for (const fileName of entries) {
+        if (!fileName.endsWith('.json') || fileName.includes('.tmp.')) continue;
+        const fullPath = resolveSafeArchivePath(fileName);
+        if (!fullPath) continue;
+        const parsed = readArchiveJson(fullPath);
+        if (!parsed || !parsed.meta || typeof parsed.meta !== 'object') continue;
+
+        const m = parsed.meta as Record<string, unknown>;
+        const d = (parsed.data && typeof parsed.data === 'object' ? parsed.data : {}) as Record<string, unknown>;
+        const archiveId = String(m.id || m.archiveId || '').trim();
+        const archiveTenantId = String(
+          m.tenantId || (d.tenant && typeof d.tenant === 'object' ? (d.tenant as Record<string, unknown>).id : '') || ''
+        ).trim();
+        if (!archiveId || !archiveTenantId) continue;
+        if (targetTenantId && archiveTenantId !== targetTenantId) continue;
+
+        const tenantIdx = db.tenants.findIndex((t) => t.id === archiveTenantId);
+        if (tenantIdx < 0) continue;
+
+        const tenant = db.tenants[tenantIdx];
+        const prevList = Array.isArray(tenant.settings?.fiscalArchives)
+          ? [...tenant.settings!.fiscalArchives!]
+          : [];
+        const existingIdx = prevList.findIndex((a) => a.id === archiveId);
+
+        if (existingIdx >= 0) {
+          if (!prevList[existingIdx].fileName || prevList[existingIdx].fileName !== fileName) {
+            prevList[existingIdx] = { ...prevList[existingIdx], fileName };
+            db.tenants[tenantIdx] = {
+              ...tenant,
+              settings: { ...tenant.settings, fiscalArchives: prevList },
+            };
+            changed = true;
+          }
+          continue;
+        }
+
+        const arrLen = (key: string) => (Array.isArray(d[key]) ? (d[key] as unknown[]).length : 0);
+        const existingCounts = (m.counts && typeof m.counts === 'object' ? m.counts : {}) as Record<string, unknown>;
+        const existingTotals = (m.totals && typeof m.totals === 'object' ? m.totals : {}) as Record<string, unknown>;
+        const closedUpToDate = String(m.closedUpToDate || '').trim();
+        const newYearStartDate = String(m.newYearStartDate || '').trim();
+        const fiscalYearLabel = String(
+          m.fiscalYearLabel || (closedUpToDate ? closedUpToDate.slice(0, 4) : archiveId)
+        ).trim();
+
+        const recovered = {
+          id: archiveId,
+          tenantId: archiveTenantId,
+          fiscalYearLabel,
+          closedUpToDate,
+          newYearStartDate,
+          createdAt: String(m.createdAt || m.archivedAt || new Date().toISOString()),
+          createdByName: String(m.createdByName || m.archivedBy || 'النظام'),
+          openingVoucherNumber: String(m.openingVoucherNumber || ''),
+          fileName,
+          ...(m.lastEditedAt ? { lastEditedAt: String(m.lastEditedAt) } : {}),
+          ...(m.lastEditedByName || m.lastEditedBy
+            ? { lastEditedByName: String(m.lastEditedByName || m.lastEditedBy) }
+            : {}),
+          counts: {
+            invoices: Number(existingCounts.invoices ?? arrLen('invoices')),
+            shifts: Number(existingCounts.shifts ?? arrLen('shifts')),
+            purchases: Number(existingCounts.purchases ?? arrLen('purchases')),
+            expenses: Number(existingCounts.expenses ?? arrLen('expenses')),
+            warehouseInvoices: Number(existingCounts.warehouseInvoices ?? arrLen('warehouseInvoices')),
+            vouchers: Number(existingCounts.vouchers ?? arrLen('accountingVouchers')),
+            quotations: Number(existingCounts.quotations ?? arrLen('quotations')),
+            loyaltyTxs: Number(existingCounts.loyaltyTxs ?? arrLen('loyaltyTxs')),
+            driverSettlements: Number(existingCounts.driverSettlements ?? arrLen('driverSettlements')),
+            productsCount: Number(existingCounts.productsCount ?? arrLen('products')),
+            warehousesCount: Number(existingCounts.warehousesCount ?? arrLen('warehouses')),
+            customersCount: Number(existingCounts.customersCount ?? arrLen('customers')),
+            suppliersCount: Number(existingCounts.suppliersCount ?? arrLen('suppliers')),
+          },
+          totals: {
+            netSales: Number(existingTotals.netSales || 0),
+            cogs: Number(existingTotals.cogs || 0),
+            grossProfit: Number(existingTotals.grossProfit || 0),
+            expenses: Number(existingTotals.expenses || 0),
+            netProfit: Number(existingTotals.netProfit || 0),
+            totalAssets: Number(existingTotals.totalAssets || 0),
+            totalLiabilities: Number(existingTotals.totalLiabilities || 0),
+            totalEquity: Number(existingTotals.totalEquity || 0),
+          },
+        };
+
+        const merged = [recovered, ...prevList].sort((a, b) =>
+          String(b.closedUpToDate || b.createdAt || '').localeCompare(String(a.closedUpToDate || a.createdAt || ''))
+        );
+        db.tenants[tenantIdx] = {
+          ...tenant,
+          settings: {
+            ...tenant.settings,
+            fiscalArchives: merged,
+          },
+        };
+        changed = true;
+      }
+
+      if (changed) {
+        saveStore();
+      }
+    } catch (err) {
+      console.error('Failed to reconcile fiscal archives:', err);
+    }
+  };
+
+  // Reconcile existing archive files on server startup
+  reconcileFiscalArchivesForTenant();
+
+  // Public lightweight fiscal-year selector list for LoginModal (no financial totals or sensitive data)
+  app.get('/api/v1/auth/fiscal-years', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    reconcileFiscalArchivesForTenant(tenantId);
+    const tenant = db.tenants.find((t) => t.id === tenantId);
+    const list = Array.isArray(tenant?.settings?.fiscalArchives) ? tenant!.settings.fiscalArchives! : [];
+    const safeList = list
+      .filter((meta) => {
+        const fullPath = resolveSafeArchivePath(meta.fileName || '');
+        return Boolean(fullPath && fs.existsSync(fullPath));
+      })
+      .map((meta) => ({
+        id: meta.id,
+        fiscalYearLabel: meta.fiscalYearLabel,
+        closedUpToDate: meta.closedUpToDate,
+        newYearStartDate: meta.newYearStartDate,
+      }));
+    res.json({ success: true, archives: safeList });
+  });
+
   app.get('/api/v1/admin/fiscal-archives', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin', 'branch_manager']);
     if (!caller) return;
+    reconcileFiscalArchivesForTenant(tenantId);
     const tenant = db.tenants.find((t) => t.id === tenantId);
     const list = Array.isArray(tenant?.settings?.fiscalArchives) ? tenant!.settings.fiscalArchives! : [];
     const enriched = list.map((meta) => {
@@ -1745,6 +1918,15 @@ async function startServer() {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId, ['super_admin']);
     if (!caller) return;
+    const activeSess = db.activeSessions[caller.id];
+    if (!activeSess || activeSess.fiscalArchiveId !== req.params.archiveId) {
+      res.status(403).json({
+        success: false,
+        code: 'FISCAL_SESSION_MISMATCH',
+        message: 'لا يمكن فتح ملف سنة مالية مغلقة إلا بتسجيل الخروج والدخول إليها مباشرة من شاشة الدخول بكلمة المرور.',
+      });
+      return;
+    }
     const tenant = db.tenants.find((t) => t.id === tenantId);
     const list = Array.isArray(tenant?.settings?.fiscalArchives) ? tenant!.settings.fiscalArchives! : [];
     const meta = list.find((a) => a.id === req.params.archiveId && a.tenantId === tenantId);
@@ -1841,6 +2023,15 @@ async function startServer() {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId, ['super_admin']);
     if (!caller) return;
+    const activeSess = db.activeSessions[caller.id];
+    if (!activeSess || activeSess.fiscalArchiveId !== req.params.archiveId) {
+      res.status(403).json({
+        success: false,
+        code: 'FISCAL_SESSION_MISMATCH',
+        message: 'لا يمكن تعديل ملف سنة مالية مغلقة من جلسة سنة أخرى. يرجى تسجيل الخروج والدخول إليها من شاشة الدخول.',
+      });
+      return;
+    }
     const tenantIdx = db.tenants.findIndex((t) => t.id === tenantId);
     const tenant = tenantIdx >= 0 ? db.tenants[tenantIdx] : undefined;
     const list = Array.isArray(tenant?.settings?.fiscalArchives) ? tenant!.settings.fiscalArchives! : [];
@@ -2344,6 +2535,350 @@ async function startServer() {
     });
   });
 
+  // Selective Data Reset — Super Admin ONLY (with server-verified credential, automatic backup, and dependency closure)
+  app.post('/api/v1/admin/selective-reset', pinRateLimiter, rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin']);
+    if (!caller) return;
+
+    const activeSess = db.activeSessions[caller.id];
+    if (activeSess?.fiscalArchiveId) {
+      res.status(409).json({
+        success: false,
+        code: 'CLOSED_ARCHIVE_ISOLATION',
+        message: 'لا يمكن تشغيل الحذف المحدد من داخل سنة مالية مغلقة.',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      modules?: unknown;
+      zeroProductStock?: boolean;
+      zeroPartyOpeningBalances?: boolean;
+      confirmPhrase?: string;
+      credential?: string;
+    };
+
+    if (String(body.confirmPhrase || '').trim() !== 'حذف محدد') {
+      res.status(422).json({
+        success: false,
+        code: 'CONFIRM_REQUIRED',
+        message: 'يرجى كتابة عبارة التأكيد (حذف محدد) بشكل صحيح.',
+      });
+      return;
+    }
+
+    const rawCredential = typeof body.credential === 'string' ? body.credential : '';
+    const fullCaller = db.users.find((u) => u.id === caller.id && u.tenantId === tenantId);
+    if (!rawCredential || !fullCaller || !verifyUserPin(rawCredential, fullCaller)) {
+      res.status(401).json({
+        success: false,
+        code: 'INVALID_CREDENTIAL',
+        message: 'كلمة المرور أو رمز PIN للسوبر أدمن غير صحيح.',
+      });
+      return;
+    }
+
+    const CASCADE_MAP: Record<string, string[]> = {
+      invoices_shifts: ['installments', 'loyalty_txs'],
+      installments: [],
+      quotations: [],
+      purchases: [],
+      purchase_orders: [],
+      warehouse_movements: [],
+      batches_serials: [],
+      expenses: [],
+      accounting_vouchers: [],
+      loyalty_txs: [],
+      storefront_orders: [],
+      storefront_catalog: [],
+      products_catalog: [
+        'warehouse_movements',
+        'batches_serials',
+        'invoices_shifts',
+        'installments',
+        'quotations',
+        'purchases',
+        'purchase_orders',
+        'storefront_orders',
+        'storefront_catalog',
+        'loyalty_txs',
+      ],
+      customers: ['invoices_shifts', 'installments', 'quotations', 'loyalty_txs'],
+      suppliers: ['purchases', 'purchase_orders'],
+      notifications_audit: [],
+      fiscal_archives: [],
+    };
+
+    const requested = Array.isArray(body.modules)
+      ? body.modules.filter((m): m is string => typeof m === 'string' && Object.prototype.hasOwnProperty.call(CASCADE_MAP, m))
+      : [];
+
+    const resolvedSet = new Set<string>();
+    const queue = [...requested];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      if (resolvedSet.has(curr)) continue;
+      resolvedSet.add(curr);
+      for (const dep of CASCADE_MAP[curr] || []) {
+        if (!resolvedSet.has(dep)) queue.push(dep);
+      }
+    }
+
+    const doZeroStock = Boolean(body.zeroProductStock) && !resolvedSet.has('products_catalog');
+    const doZeroBalances = Boolean(body.zeroPartyOpeningBalances);
+
+    if (resolvedSet.size === 0 && !doZeroStock && !doZeroBalances) {
+      res.status(422).json({
+        success: false,
+        message: 'يرجى تحديد قسم واحد على الأقل أو خيار تصفير الأرصدة.',
+      });
+      return;
+    }
+
+    const tenantIdx = db.tenants.findIndex((t) => t.id === tenantId);
+    const tenant = tenantIdx >= 0 ? db.tenants[tenantIdx] : undefined;
+    if (!tenant) {
+      res.status(404).json({ success: false, message: 'لم يتم العثور على بيانات الشركة.' });
+      return;
+    }
+
+    // 1. Always create a full safety backup BEFORE deleting anything
+    const backupsDir = path.resolve(DATA_DIR, 'backups');
+    fs.mkdirSync(backupsDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const safeTid = tenantId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const backupFileName = `pre-selective-reset_${safeTid}_${stamp}.json`;
+    const backupPath = path.resolve(backupsDir, backupFileName);
+    if (!backupPath.startsWith(backupsDir + path.sep)) {
+      res.status(500).json({ success: false, message: 'تعذر إنشاء مسار النسخة الاحتياطية.' });
+      return;
+    }
+
+    const backupPayload = {
+      meta: {
+        type: 'pre_selective_reset',
+        tenantId,
+        createdAt: new Date().toISOString(),
+        createdBy: caller.name,
+        modules: Array.from(resolvedSet),
+        zeroProductStock: doZeroStock,
+        zeroPartyOpeningBalances: doZeroBalances,
+      },
+      data: {
+        tenant,
+        branches: db.branches.filter((b) => b.tenantId === tenantId),
+        warehouses: (db.warehouses || []).filter((w) => w.tenantId === tenantId),
+        categories: db.categories.filter((c) => c.tenantId === tenantId),
+        units: db.units.filter((u) => u.tenantId === tenantId),
+        products: db.products.filter((p) => p.tenantId === tenantId),
+        customers: db.customers.filter((c) => c.tenantId === tenantId),
+        suppliers: db.suppliers.filter((s) => s.tenantId === tenantId),
+        invoices: db.invoices.filter((i) => i.tenantId === tenantId),
+        shifts: db.shifts.filter((s) => s.tenantId === tenantId),
+        purchases: db.purchases.filter((p) => p.tenantId === tenantId),
+        purchaseOrders: (db.purchaseOrders || []).filter((po) => po.tenantId === tenantId),
+        warehouseInvoices: db.warehouseInvoices.filter((w) => w.tenantId === tenantId),
+        productBatches: (db.productBatches || []).filter((b) => b.tenantId === tenantId),
+        serialRecords: (db.serialRecords || []).filter((s) => s.tenantId === tenantId),
+        expenses: db.expenses.filter((e) => e.tenantId === tenantId),
+        accountingVouchers: db.accountingVouchers.filter((v) => v.tenantId === tenantId),
+        installmentPlans: (db.installmentPlans || []).filter((p) => p.tenantId === tenantId),
+        quotations: (db.quotations || []).filter((q) => q.tenantId === tenantId),
+        loyaltyTxs: (db.loyaltyTxs || []).filter((l) => l.tenantId === tenantId),
+        storeOrders: (db.storeOrders || []).filter((o) => o.tenantId === tenantId),
+        storeCustomers: (db.storeCustomers || []).filter((c) => c.tenantId === tenantId),
+        driverSettlements: (db.driverSettlements || []).filter((d) => d.tenantId === tenantId),
+        storeOffers: (db.storeOffers || []).filter((o) => o.tenantId === tenantId),
+        storeCoupons: (db.storeCoupons || []).filter((c) => c.tenantId === tenantId),
+        storeSlides: (db.storeSlides || []).filter((s) => s.tenantId === tenantId),
+        notifications: db.notifications.filter((n) => n.tenantId === tenantId),
+        auditLogs: db.auditLogs.filter((a) => a.tenantId === tenantId),
+      },
+    };
+    const tmpBackup = `${backupPath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpBackup, JSON.stringify(backupPayload, null, 2), 'utf-8');
+    fs.renameSync(tmpBackup, backupPath);
+
+    // 2. Execute selective tenant-scoped deletions
+    if (resolvedSet.has('invoices_shifts')) {
+      const removedInvIds = new Set(db.invoices.filter((i) => i.tenantId === tenantId).map((i) => i.id));
+      db.invoices = db.invoices.filter((i) => i.tenantId !== tenantId);
+      db.shifts = db.shifts.filter((s) => s.tenantId !== tenantId);
+      for (const key of Object.keys(db.processedIdempotencyKeys || {})) {
+        const entry = db.processedIdempotencyKeys[key];
+        if (entry && removedInvIds.has(entry.invoiceId)) {
+          delete db.processedIdempotencyKeys[key];
+        }
+      }
+    }
+    if (resolvedSet.has('installments')) {
+      db.installmentPlans = (db.installmentPlans || []).filter((p) => p.tenantId !== tenantId);
+    }
+    if (resolvedSet.has('quotations')) {
+      db.quotations = (db.quotations || []).filter((q) => q.tenantId !== tenantId);
+    }
+    if (resolvedSet.has('purchases')) {
+      db.purchases = db.purchases.filter((p) => p.tenantId !== tenantId);
+    }
+    if (resolvedSet.has('purchase_orders')) {
+      db.purchaseOrders = (db.purchaseOrders || []).filter((po) => po.tenantId !== tenantId);
+    }
+    if (resolvedSet.has('warehouse_movements')) {
+      db.warehouseInvoices = db.warehouseInvoices.filter((w) => w.tenantId !== tenantId);
+    }
+    if (resolvedSet.has('batches_serials')) {
+      db.productBatches = (db.productBatches || []).filter((b) => b.tenantId !== tenantId);
+      db.serialRecords = (db.serialRecords || []).filter((s) => s.tenantId !== tenantId);
+    }
+    if (resolvedSet.has('expenses')) {
+      db.expenses = db.expenses.filter((e) => e.tenantId !== tenantId);
+    }
+    if (resolvedSet.has('accounting_vouchers')) {
+      db.accountingVouchers = db.accountingVouchers.filter((v) => v.tenantId !== tenantId);
+    }
+    if (resolvedSet.has('loyalty_txs')) {
+      db.loyaltyTxs = (db.loyaltyTxs || []).filter((l) => l.tenantId !== tenantId);
+      if (!resolvedSet.has('customers')) {
+        db.customers = db.customers.map((c) =>
+          c.tenantId === tenantId ? { ...c, loyaltyPoints: 0 } : c
+        );
+      }
+    }
+    if (resolvedSet.has('storefront_orders')) {
+      db.storeOrders = (db.storeOrders || []).filter((o) => o.tenantId !== tenantId);
+      db.storeCustomers = (db.storeCustomers || []).filter((c) => c.tenantId !== tenantId);
+      db.driverSettlements = (db.driverSettlements || []).filter((d) => d.tenantId !== tenantId);
+    }
+    if (resolvedSet.has('storefront_catalog')) {
+      db.storeOffers = (db.storeOffers || []).filter((o) => o.tenantId !== tenantId);
+      db.storeCoupons = (db.storeCoupons || []).filter((c) => c.tenantId !== tenantId);
+      db.storeSlides = (db.storeSlides || []).filter((s) => s.tenantId !== tenantId);
+    }
+    if (resolvedSet.has('products_catalog')) {
+      db.products = db.products.filter((p) => p.tenantId !== tenantId);
+      db.categories = db.categories.filter((c) => c.tenantId !== tenantId);
+      db.units = db.units.filter((u) => u.tenantId !== tenantId);
+      // Clear favorite variant shortcuts on tenant settings
+      if (db.tenants[tenantIdx].settings?.posFavoriteVariantIdsByBranch) {
+        db.tenants[tenantIdx] = {
+          ...db.tenants[tenantIdx],
+          settings: {
+            ...db.tenants[tenantIdx].settings,
+            posFavoriteVariantIdsByBranch: {},
+          },
+        };
+      }
+    } else if (doZeroStock) {
+      db.products = db.products.map((p) => {
+        if (p.tenantId !== tenantId) return p;
+        return {
+          ...p,
+          variants: (p.variants || []).map((v) => ({
+            ...v,
+            stockByBranch: Object.fromEntries(Object.keys(v.stockByBranch || {}).map((k) => [k, 0])),
+            stockByWarehouse: Object.fromEntries(Object.keys(v.stockByWarehouse || {}).map((k) => [k, 0])),
+          })),
+        };
+      });
+    }
+
+    if (resolvedSet.has('customers')) {
+      db.customers = db.customers.filter((c) => c.tenantId !== tenantId);
+    } else if (doZeroBalances) {
+      db.customers = db.customers.map((c) =>
+        c.tenantId === tenantId
+          ? {
+              ...c,
+              openingBalance: 0,
+              openingBalanceMode: 'fixed',
+              openingBalanceInstallments: [],
+            }
+          : c
+      );
+    }
+
+    if (resolvedSet.has('suppliers')) {
+      db.suppliers = db.suppliers.filter((s) => s.tenantId !== tenantId);
+    } else if (doZeroBalances) {
+      db.suppliers = db.suppliers.map((s) =>
+        s.tenantId === tenantId
+          ? {
+              ...s,
+              openingBalance: 0,
+              openingBalanceMode: 'fixed',
+              openingBalanceInstallments: [],
+            }
+          : s
+      );
+    }
+
+    // Repair dangling party references in retained accounting vouchers
+    if (resolvedSet.has('customers') || resolvedSet.has('suppliers')) {
+      db.accountingVouchers = db.accountingVouchers.map((v) => {
+        if (v.tenantId !== tenantId) return v;
+        if (resolvedSet.has('customers') && v.partyType === 'customer') {
+          return { ...v, partyId: undefined };
+        }
+        if (resolvedSet.has('suppliers') && v.partyType === 'supplier') {
+          return { ...v, partyId: undefined };
+        }
+        return v;
+      });
+    }
+
+    if (resolvedSet.has('fiscal_archives')) {
+      const archiveList = Array.isArray(db.tenants[tenantIdx].settings?.fiscalArchives)
+        ? db.tenants[tenantIdx].settings.fiscalArchives!
+        : [];
+      for (const arc of archiveList) {
+        const arcPath = resolveSafeArchivePath(arc.fileName);
+        if (arcPath && fs.existsSync(arcPath)) {
+          try {
+            fs.unlinkSync(arcPath);
+          } catch {
+            // ignore unlink errors
+          }
+        }
+      }
+      db.tenants[tenantIdx] = {
+        ...db.tenants[tenantIdx],
+        settings: {
+          ...db.tenants[tenantIdx].settings,
+          fiscalArchives: [],
+          accountingPeriodLockDate: undefined,
+        },
+      };
+    }
+
+    if (resolvedSet.has('notifications_audit')) {
+      db.notifications = db.notifications.filter((n) => n.tenantId !== tenantId);
+      db.auditLogs = db.auditLogs.filter((a) => a.tenantId !== tenantId);
+    }
+
+    bumpTenantRevision(tenantId);
+    appendServerAuditLog(
+      tenantId,
+      'admin.selective_reset',
+      'settings',
+      tenantId,
+      caller.id,
+      caller.name,
+      undefined,
+      `تنفيذ حذف محدد للأقسام (${Array.from(resolvedSet).join(', ') || 'تصفير أرصدة فقط'})${doZeroStock ? ' + تصفير المخزون' : ''}${doZeroBalances ? ' + تصفير الأرصدة الافتتاحية' : ''} — نسخة الأمان: ${backupFileName}`
+    );
+    saveStore();
+
+    res.json({
+      success: true,
+      backupFileName,
+      clearedModules: Array.from(resolvedSet),
+      zeroProductStock: doZeroStock,
+      zeroPartyOpeningBalances: doZeroBalances,
+      message: 'تم تنفيذ الحذف المحدد وحفظ نسخة احتياطية آمنة على الخادم بنجاح.',
+    });
+  });
+
   app.post('/api/v1/admin/backup/verify', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
@@ -2559,6 +3094,7 @@ async function startServer() {
   // Tenant-scoped Bootstrap
   app.get('/api/v1/bootstrap', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
+    reconcileFiscalArchivesForTenant(tenantId);
     res.json({
       success: true,
       revision: getTenantRevision(tenantId),
@@ -2633,7 +3169,14 @@ async function startServer() {
   // Defense-in-depth: never let a closed fiscal year archive session accidentally write to live tenant collections
   app.use('/api/v1', (req, res, next) => {
     const archiveHeader = String(req.headers['x-fiscal-archive-id'] || '').trim();
-    if (!archiveHeader) {
+    const reqUid = String(req.headers['x-user-id'] || '').trim();
+    const reqSid = String(req.headers['x-session-id'] || '').trim();
+    const activeSess = reqUid ? db.activeSessions[reqUid] : undefined;
+    const sessionArchiveId =
+      activeSess && reqSid && activeSess.sessionId === reqSid
+        ? activeSess.fiscalArchiveId || ''
+        : '';
+    if (!archiveHeader && !sessionArchiveId) {
       next();
       return;
     }
@@ -2650,7 +3193,7 @@ async function startServer() {
           p === '/inventory-pro' ||
           p === '/delivery-zones')) ||
       (method === 'DELETE' && p.startsWith('/delivery-zones/')) ||
-      (method === 'POST' && (p === '/sales' || p === '/sync'));
+      (method === 'POST' && (p === '/sales' || p === '/sync' || p === '/admin/fiscal-rollover' || p === '/admin/selective-reset'));
     if (isLiveMutation) {
       res.status(409).json({
         success: false,
@@ -2760,11 +3303,21 @@ async function startServer() {
                 : acc
             )
           : updated.settings?.chartOfAccounts;
+        const existingTenant = db.tenants.find((t) => t.id === tenantId);
+        const serverArchives = Array.isArray(existingTenant?.settings?.fiscalArchives)
+          ? existingTenant!.settings.fiscalArchives!
+          : undefined;
+        const serverLockDate = existingTenant?.settings?.accountingPeriodLockDate;
         const safeUpdated = {
           ...updated,
           settings: {
             ...updated.settings,
             ...(protectedCoa ? { chartOfAccounts: protectedCoa } : {}),
+            // Never let a client state snapshot accidentally erase server-managed fiscal archive references
+            ...(serverArchives && serverArchives.length > 0 ? { fiscalArchives: serverArchives } : {}),
+            ...(serverLockDate && !updated.settings?.accountingPeriodLockDate
+              ? { accountingPeriodLockDate: serverLockDate }
+              : {}),
           },
         };
         db.tenants = db.tenants.map((t) => (t.id === tenantId ? safeUpdated : t));
@@ -2819,7 +3372,38 @@ async function startServer() {
         ...payload.loyaltyTxs.map((tx) => ({ ...tx, tenantId })),
       ];
     }
-    db.shifts = mergeUserIsolated(db.shifts, payload.shifts);
+    const isDriverCaller = Boolean(callerUser && callerUser.role === 'driver');
+    const driverAllowedOrderIds = new Set<string>(
+      isDriverCaller && Array.isArray(payload.storeOrders)
+        ? payload.storeOrders.map((o) => o.id)
+        : []
+    );
+
+    if (Array.isArray(payload.shifts)) {
+      if (isDriverCaller && callerUser) {
+        const branchScope =
+          callerUser.branchId && callerUser.branchId !== 'all' ? callerUser.branchId : null;
+        const incomingById = new Map(
+          payload.shifts
+            .filter(
+              (s) =>
+                s.status === 'open' &&
+                (!branchScope || s.branchId === branchScope)
+            )
+            .map((s) => [s.id, { ...s, tenantId }])
+        );
+        const existingMap = new Map(db.shifts.map((s) => [s.id, s]));
+        for (const [id, inc] of incomingById.entries()) {
+          const prev = existingMap.get(id);
+          if (prev && prev.tenantId === tenantId && prev.status === 'open') {
+            existingMap.set(id, { ...prev, ...inc, tenantId });
+          }
+        }
+        db.shifts = Array.from(existingMap.values());
+      } else {
+        db.shifts = mergeUserIsolated(db.shifts, payload.shifts);
+      }
+    }
     if (Array.isArray(payload.invoices)) {
       const seenUuids = new Set<string>();
       const dedupedInvoices = payload.invoices.filter((inv) => {
@@ -2828,7 +3412,22 @@ async function startServer() {
         seenUuids.add(key);
         return true;
       });
-      db.invoices = mergeUserIsolated(db.invoices, dedupedInvoices);
+      if (isDriverCaller && callerUser) {
+        const existingInvMap = new Map(db.invoices.map((inv) => [inv.id, inv]));
+        for (const inv of dedupedInvoices) {
+          const isDriverLinked =
+            inv.userId === callerUser.id ||
+            (inv.onlineOrderId && driverAllowedOrderIds.has(inv.onlineOrderId));
+          if (!isDriverLinked) continue;
+          const prev = existingInvMap.get(inv.id);
+          if (!prev || prev.tenantId === tenantId) {
+            existingInvMap.set(inv.id, { ...inv, tenantId });
+          }
+        }
+        db.invoices = Array.from(existingInvMap.values());
+      } else {
+        db.invoices = mergeUserIsolated(db.invoices, dedupedInvoices);
+      }
     }
     db.suppliers = mergeByTenant(db.suppliers, payload.suppliers);
     db.purchases = mergeByTenant(db.purchases, payload.purchases);
@@ -2914,6 +3513,15 @@ async function startServer() {
         }
       }
       db.storeDrivers = mergeByTenant(db.storeDrivers || [], payload.storeDrivers);
+    } else if (isDriverCaller && callerUser && Array.isArray(payload.storeDrivers)) {
+      const existingDrivers = db.storeDrivers || [];
+      db.storeDrivers = existingDrivers.map((d) => {
+        if (d.tenantId !== tenantId) return d;
+        const isOwnDriver = d.userId === callerUser.id || d.name === callerUser.name;
+        if (!isOwnDriver) return d;
+        const inc = payload.storeDrivers?.find((x) => x.id === d.id);
+        return inc ? { ...d, totalDelivered: inc.totalDelivered ?? d.totalDelivered } : d;
+      });
     }
     if (Array.isArray(payload.storeOrders)) {
       db.storeOrders = mergeByTenant(db.storeOrders || [], payload.storeOrders);
@@ -4265,6 +4873,22 @@ async function startServer() {
     if (!invoice || !invoice.shiftId || !Array.isArray(invoice.items) || invoice.items.length === 0) {
       res.status(422).json({ success: false, message: 'بيانات الفاتورة أو الأصناف غير مكتملة.' });
       return;
+    }
+
+    // Server-side enforcement of invoice discount permission (pos.discount)
+    if (Number(invoice.discount || 0) > 0 && callerUser && callerUser.role !== 'super_admin') {
+      const hasCustom = Array.isArray(callerUser.customPermissions);
+      const allowedDiscount = hasCustom
+        ? callerUser.customPermissions!.includes('pos.discount')
+        : callerUser.role === 'tenant_admin' || callerUser.role === 'branch_manager';
+      if (!allowedDiscount) {
+        res.status(403).json({
+          success: false,
+          code: 'DISCOUNT_FORBIDDEN',
+          message: 'ليس لديك صلاحية منح خصم على الفاتورة (pos.discount).',
+        });
+        return;
+      }
     }
 
     const existingByUuid = db.invoices.find(

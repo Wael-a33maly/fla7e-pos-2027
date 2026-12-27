@@ -72,6 +72,8 @@ export const GlobalCommandPalette: React.FC<GlobalCommandPaletteProps> = ({ open
     return [
       { id: 'nav_dash', group: 'الشاشات', label: 'لوحة التحكم الرئيسية', keywords: 'dashboard رئيسية احصائيات', icon: LayoutDashboard, onSelect: go('dashboard') },
       { id: 'nav_pos', group: 'الشاشات', label: 'نقطة البيع (الكاشير)', keywords: 'pos كاشير بيع فاتورة', icon: ShoppingCart, onSelect: go('pos') },
+      { id: 'nav_sales', group: 'الشاشات', label: 'المبيعات (فاتورة مبيعات كاملة)', keywords: 'sales invoice مبيعات فاتورة بيع جديد', icon: FileText, onSelect: go('sales', 'create') },
+      { id: 'nav_customer_statement', group: 'الشاشات', label: 'كشف حساب العميل', keywords: 'customer statement كشف حساب العميل عميل مديونية ارصدة عملاء', icon: FileText, onSelect: go('accounting', 'analytical_customers') },
       { id: 'nav_qtn', group: 'الشاشات', label: 'عروض الأسعار والفواتير المبدئية', keywords: 'quotations عرض سعر مبدئية', icon: FileText, onSelect: go('quotations') },
       { id: 'nav_inv', group: 'الشاشات', label: 'الفواتير والورديات', keywords: 'invoices shifts فواتير ورديات', icon: Receipt, onSelect: go('invoices') },
       { id: 'nav_sales_ret', group: 'الشاشات', label: 'فاتورة مرتجع مبيعات جديدة', keywords: 'sales return مرتجع مبيعات استرجاع مردود', icon: Receipt, onSelect: go('sales_returns', 'create') },

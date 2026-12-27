@@ -107,6 +107,7 @@ import {
 export type NavTab =
   | 'dashboard'
   | 'pos'
+  | 'sales'
   | 'catalog'
   | 'invoices'
   | 'sales_returns'
@@ -164,7 +165,7 @@ interface PosContextValue {
   currentUser: User;
   switchUser: (userId: string) => void;
   isLoggedIn: boolean;
-  login: (userId: string, serverSessionId?: string) => void;
+  login: (userId: string, serverSessionId?: string, fiscalArchiveId?: string | null) => void;
   logout: () => void;
   isSuperAdmin: boolean;
   activeFiscalArchiveId: string | null;
@@ -232,7 +233,7 @@ interface PosContextValue {
   dismissToast: (id: string) => void;
 
   formatMoney: (val: number) => string;
-  openShift: (openingCash: number) => Promise<Shift | null>;
+  openShift: (openingCash: number, branchIdOverride?: string) => Promise<Shift | null>;
   closeShift: (shiftId: string, closingCash: number) => Promise<boolean>;
   completeInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt'> & { createdAt?: string }) => Promise<Invoice | null>;
   holdInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt' | 'status'>) => void;
@@ -458,13 +459,21 @@ interface PosContextValue {
   deleteStoreDeliveryZone: (id: string) => void;
   upsertStoreDriver: (driver: StoreDriver) => void;
   deleteStoreDriver: (id: string) => void;
-  updateStoreOrderStatus: (orderId: string, status: StoreOrderStatus, driverId?: string) => void;
+  updateStoreOrderStatus: (
+    orderId: string,
+    status: StoreOrderStatus,
+    driverId?: string,
+    opts?: { source?: 'admin' | 'driver_portal' }
+  ) => boolean;
   acceptAndCompleteOnlineOrder: (
     orderId: string,
     shiftId: string,
-    opts?: { paymentStatus?: StorePaymentStatus; driverId?: string }
+    opts?: { paymentStatus?: StorePaymentStatus; driverId?: string; source?: 'admin' | 'driver_portal' }
   ) => Invoice | null;
-  markOnlineOrderPaid: (orderId: string) => void;
+  markOnlineOrderPaid: (
+    orderId: string,
+    opts?: { source?: 'admin' | 'driver_portal' }
+  ) => void;
   settleDriverCustody: (
     driverId: string,
     shiftId: string,
@@ -1176,31 +1185,13 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [activeFiscalArchiveId, currentTenant?.settings?.fiscalArchives, isSuperAdmin]);
 
   const switchFiscalArchive = useCallback(
-    async (archiveId: string | null) => {
-      if (archiveId && !isSuperAdmin) {
-        notifyToast('error', 'الوصول إلى ملفات السنوات المالية المغلقة متاح للمدير العام فقط.');
-        return;
-      }
-      const next = archiveId || null;
-      activeFiscalArchiveIdRef.current = next;
-      setActiveFiscalArchiveId(next);
-      if (next) {
-        localStorage.setItem('mizan_active_fiscal_archive_id', next);
-      } else {
-        localStorage.removeItem('mizan_active_fiscal_archive_id');
-      }
-      await hydrateTenant(currentTenantId, next);
-      if (next) {
-        const meta = (currentTenant?.settings?.fiscalArchives || []).find((a) => a.id === next);
-        notifyToast(
-          'info',
-          `تم فتح ملف السنة المالية المغلقة (${meta?.fiscalYearLabel || ''}) بشكل مستقل.`
-        );
-      } else {
-        notifyToast('success', 'تم العودة إلى السنة المالية الحالية بنجاح.');
-      }
+    async (_archiveId: string | null) => {
+      notifyToast(
+        'warning',
+        'لا يمكن التنقل بين السنة الحالية والسنوات المالية المغلقة من داخل التطبيق. يرجى تسجيل الخروج والدخول للسنة المطلوبة عبر شاشة الدخول بكلمة المرور أو رمز PIN.'
+      );
     },
-    [currentTenant?.settings?.fiscalArchives, currentTenantId, hydrateTenant, isSuperAdmin, notifyToast]
+    [notifyToast]
   );
 
   useEffect(() => {
@@ -1471,11 +1462,19 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [currentUserId, forceRemoteLogout, isLoggedIn, isOnline]);
 
   const login = useCallback(
-    (userId: string, serverSessionId?: string) => {
+    (userId: string, serverSessionId?: string, fiscalArchiveId?: string | null) => {
+      const targetArchive = fiscalArchiveId || null;
       setCurrentUserId(userId);
       const found = users.find((u) => u.id === userId);
       if (found && found.branchId !== 'all') {
         setCurrentBranchId(found.branchId);
+      }
+      activeFiscalArchiveIdRef.current = targetArchive;
+      setActiveFiscalArchiveId(targetArchive);
+      if (targetArchive) {
+        localStorage.setItem('mizan_active_fiscal_archive_id', targetArchive);
+      } else {
+        localStorage.removeItem('mizan_active_fiscal_archive_id');
       }
       if (serverSessionId) {
         sessionIdRef.current = serverSessionId;
@@ -1489,12 +1488,18 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (found?.role === 'driver') {
         setActiveTab('driver_portal');
         setActiveSubTab(null);
+      } else {
+        setActiveTab('dashboard');
+        setActiveSubTab(null);
+      }
+      if (isOnline) {
+        void hydrateTenant(currentTenantId, targetArchive);
       }
       if (!serverSessionId) {
         void registerServerSession(userId);
       }
     },
-    [registerServerSession, users]
+    [currentTenantId, hydrateTenant, isOnline, registerServerSession, users]
   );
 
   const logout = useCallback(() => {
@@ -1507,6 +1512,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.removeItem('mizan_active_fiscal_archive_id');
     localStorage.removeItem('mizan_session_id');
     localStorage.setItem('mizan_logged_in', '0');
+    setActiveTab('dashboard');
+    setActiveSubTab(null);
     setIsLoggedIn(false);
     if (uid && sid && isOnline) {
       fetch('/api/v1/auth/logout-session', {
@@ -2150,6 +2157,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (found.role === 'driver') {
             setActiveTab('driver_portal');
             setActiveSubTab(null);
+          } else {
+            setActiveTab('dashboard');
+            setActiveSubTab(null);
           }
           notifyToast('info', `تم تسجيل الدخول كـ ${found.name}`);
         });
@@ -2159,12 +2169,18 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const openShift = useCallback(
-    async (openingCash: number): Promise<Shift | null> => {
+    async (openingCash: number, branchIdOverride?: string): Promise<Shift | null> => {
       if (!can('shift.open')) {
         notifyToast('error', 'ليس لديك صلاحية فتح وردية.');
         return null;
       }
-      if (!isSuperAdmin && currentUser.branchId !== 'all' && currentBranch.id !== currentUser.branchId) {
+      const targetBranchId =
+        branchIdOverride && (isSuperAdmin || currentUser.branchId === 'all' || branchIdOverride === currentUser.branchId)
+          ? branchIdOverride
+          : currentBranch.id;
+      const targetBranchName =
+        branches.find((b) => b.id === targetBranchId)?.name || currentBranch.name;
+      if (!isSuperAdmin && currentUser.branchId !== 'all' && targetBranchId !== currentUser.branchId) {
         notifyToast('error', 'غير مصرح لك بفتح وردية خارج فرعك المعتمد.');
         return null;
       }
@@ -2173,7 +2189,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return null;
       }
       const alreadyOpen = shifts.find(
-        (s) => s.branchId === currentBranch.id && s.status === 'open' && s.userId === currentUser.id
+        (s) => s.branchId === targetBranchId && s.status === 'open' && s.userId === currentUser.id
       );
       if (alreadyOpen) {
         notifyToast('warning', 'لديك وردية مفتوحة بالفعل في هذا الفرع.');
@@ -2183,7 +2199,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const newShift: Shift = {
         id: `shf_${Date.now().toString(36)}`,
         tenantId: currentTenant.id,
-        branchId: currentBranch.id,
+        branchId: targetBranchId,
         userId: currentUser.id,
         userName: currentUser.name,
         status: 'open',
@@ -2225,18 +2241,18 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('info', 'تم فتح الوردية محلياً (أوفلاين) وستُرفع تلقائياً عند عودة الاتصال.');
       } else {
         await persistSnapshotToServer({ shifts: nextShifts });
-        notifyToast('success', `تم فتح الوردية في ${currentBranch.name} برصيد ${formatMoney(openingCash)}.`);
+        notifyToast('success', `تم فتح الوردية في ${targetBranchName} برصيد ${formatMoney(openingCash)}.`);
       }
 
       triggerNotification(
         'shift.opened',
         'فتح وردية جديدة',
-        `فتح ${currentUser.name} وردية في ${currentBranch.name} برصيد ${formatMoney(openingCash)}`,
+        `فتح ${currentUser.name} وردية في ${targetBranchName} برصيد ${formatMoney(openingCash)}`,
         'dashboard'
       );
       return newShift;
     },
-    [can, currentBranch.id, currentBranch.name, currentTenant.id, currentUser.id, currentUser.name, deviceId, formatMoney, isOnline, notifyToast, persistSnapshotToServer, refreshSyncQueue, shifts, triggerNotification]
+    [branches, can, currentBranch.id, currentBranch.name, currentTenant.id, currentUser.branchId, currentUser.id, currentUser.name, deviceId, formatMoney, isOnline, isSuperAdmin, notifyToast, persistSnapshotToServer, refreshSyncQueue, shifts, triggerNotification]
   );
 
   const closeShift = useCallback(
@@ -2305,7 +2321,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (ev) => ev.type === 'sale' || ev.type === 'return' || ev.type === 'expense'
       );
 
-      const financialInvoices = linkedInvoices.filter(isOnlineInvoicePaid);
+      const financialInvoices = linkedInvoices.filter(
+        (inv) => !inv.driverCustodyPending && isOnlineInvoicePaid(inv)
+      );
       let calcSales = 0;
       let calcReturns = 0;
       let calcCashNet = 0;
@@ -7211,21 +7229,49 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [storeSettings.customAlertSoundDataUrl]);
 
   // Continuous distinctive sound alert while any `status === 'new'` online order awaits acceptance
+  const currentDriverRecord = useMemo(
+    () =>
+      storeDrivers.find((d) => d.userId === currentUser.id) ||
+      storeDrivers.find((d) => d.name === currentUser.name),
+    [currentUser.id, currentUser.name, storeDrivers]
+  );
   const canReceiveOrderAlerts =
     isSuperAdmin ||
     currentUser.role === 'tenant_admin' ||
+    currentUser.role === 'driver' ||
     can('store.orders') ||
     can('store.view') ||
-    can('pos.online_orders');
+    can('pos.online_orders') ||
+    can('driver.portal');
 
   const unacceptedNewStoreOrdersCount = useMemo(() => {
     if (!isLoggedIn || !canReceiveOrderAlerts) return 0;
+    const isDriverActor =
+      currentUser.role === 'driver' ||
+      (!isSuperAdmin &&
+        !can('store.orders') &&
+        !can('store.view') &&
+        !can('pos.online_orders') &&
+        can('driver.portal'));
+    const driverBranchId = currentDriverRecord?.branchId || currentBranch.id;
     return storeOrders.filter((o) => {
       if (o.status !== 'new') return false;
+      if (isDriverActor) {
+        return o.fulfillmentType === 'delivery' && !o.driverId && o.branchId === driverBranchId;
+      }
       if (isSuperAdmin || currentUser.role === 'tenant_admin') return true;
       return o.branchId === currentBranch.id;
     }).length;
-  }, [canReceiveOrderAlerts, currentBranch.id, currentUser.role, isLoggedIn, isSuperAdmin, storeOrders]);
+  }, [
+    can,
+    canReceiveOrderAlerts,
+    currentBranch.id,
+    currentDriverRecord?.branchId,
+    currentUser.role,
+    isLoggedIn,
+    isSuperAdmin,
+    storeOrders,
+  ]);
 
   const hasUnacceptedNewOrder =
     isLoggedIn && Boolean(storeSettings.soundAlertEnabled) && unacceptedNewStoreOrdersCount > 0;
@@ -7496,45 +7542,168 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const updateStoreOrderStatus = useCallback(
-    (orderId: string, status: StoreOrderStatus, driverId?: string) => {
+    (
+      orderId: string,
+      status: StoreOrderStatus,
+      driverId?: string,
+      opts?: { source?: 'admin' | 'driver_portal' }
+    ): boolean => {
       const targetOrder = storeOrders.find((o) => o.id === orderId);
-      if (!targetOrder) return;
+      if (!targetOrder) return false;
       const nowIso = new Date().toISOString();
-      const effectiveDriverId = driverId !== undefined ? driverId || undefined : targetOrder.driverId;
-      const driver = effectiveDriverId ? storeDrivers.find((d) => d.id === effectiveDriverId) : undefined;
+      const source = opts?.source || 'admin';
+      const isDriverPortal = source === 'driver_portal';
 
-      // Completing an order automatically marks it paid and converts/links it into the branch's active open shift
-      if (status === 'completed' && targetOrder.status !== 'completed') {
-        const branchOpenShift =
-          shifts.find((s) => s.status === 'open' && s.branchId === targetOrder.branchId) ||
-          shifts.find((s) => s.status === 'open');
-        if (!branchOpenShift && !targetOrder.linkedInvoiceId) {
+      // Open shift owned by the currently logged-in branch user in the order's branch
+      const myOpenShift = shifts.find(
+        (s) =>
+          s.status === 'open' &&
+          s.branchId === targetOrder.branchId &&
+          s.userId === currentUser.id
+      );
+
+      // Open shift of the branch user who originally accepted/linked this order
+      const acceptedOrderShift = targetOrder.linkedShiftId
+        ? shifts.find(
+            (s) =>
+              s.id === targetOrder.linkedShiftId &&
+              s.status === 'open' &&
+              s.branchId === targetOrder.branchId
+          )
+        : targetOrder.acceptedByUserId
+        ? shifts.find(
+            (s) =>
+              s.status === 'open' &&
+              s.branchId === targetOrder.branchId &&
+              s.userId === targetOrder.acceptedByUserId
+          )
+        : undefined;
+
+      const branchAnyOpenShift = shifts.find(
+        (s) => s.status === 'open' && s.branchId === targetOrder.branchId
+      );
+
+      const isAcceptingNew =
+        targetOrder.status === 'new' && status !== 'new' && status !== 'cancelled';
+      const actorDriver =
+        storeDrivers.find((d) => d.userId === currentUser.id) ||
+        storeDrivers.find((d) => d.name === currentUser.name);
+      const isDriverSelfClaiming =
+        isDriverPortal && !targetOrder.driverId && status !== 'cancelled';
+
+      // Shift to validate against for Driver Portal (must be the accepting user's open shift, or any branch user's open shift if still 'new')
+      const driverTargetShift =
+        acceptedOrderShift ||
+        (!targetOrder.acceptedByUserId ? branchAnyOpenShift : undefined);
+
+      // 1) Strict Open-Shift Gate
+      if (!isDriverPortal && isAcceptingNew && !myOpenShift) {
+        notifyToast(
+          'warning',
+          'لا يمكن استلام الطلب الجديد إلا بوجود وردية مفتوحة لحسابك — يرجى فتح وردية جديدة أولاً.'
+        );
+        return false;
+      }
+
+      if (isDriverPortal && (isAcceptingNew || isDriverSelfClaiming) && !driverTargetShift) {
+        notifyToast(
+          'warning',
+          'لا توجد وردية مفتوحة لمستخدم الفرع — يرجى الاتصال بمستخدم الفرع لفتح وردية جديدة أولاً.'
+        );
+        return false;
+      }
+
+      // 2) Strict Driver Assignment Gate
+      const requestedDriverId =
+        driverId !== undefined ? driverId || undefined : targetOrder.driverId;
+      const isDriverAssignmentChange =
+        driverId !== undefined && requestedDriverId !== targetOrder.driverId;
+
+      if (!isDriverPortal) {
+        if (isDriverAssignmentChange && targetOrder.status !== 'preparing') {
           notifyToast(
             'warning',
-            'لا توجد وردية مفتوحة لإصدار الفاتورة وخصم المخزون للطلب — افتح وردية أو استخدم شاشة إكمال الطلبات أولاً.'
+            'في لوحة الإدارة يُسمح بتعيين السائق في مرحلة التجهيز فقط، أو يقبل السائق الطلب تلقائياً من بوابة السائق.'
           );
-          return;
+          return false;
         }
-        if (branchOpenShift && !targetOrder.linkedInvoiceId) {
-          // Use inline conversion directly with paymentStatus: 'paid' so invoice, stock & shift stay 100% consistent
-          const inv = acceptAndCompleteOnlineOrderRef.current?.(orderId, branchOpenShift.id, {
-            paymentStatus: 'paid',
-            driverId: effectiveDriverId,
-          });
-          if (inv) return;
+        if (
+          status === 'out_for_delivery' &&
+          targetOrder.fulfillmentType === 'delivery' &&
+          !requestedDriverId
+        ) {
+          notifyToast(
+            'warning',
+            'يرجى تعيين سائق في مرحلة التجهيز (أو قبول الطلب من بوابة السائق) قبل إرساله للتوصيل.'
+          );
+          return false;
         }
-        // If already linked to an invoice and still unpaid, mark paid cleanly into its shift
-        if (targetOrder.linkedInvoiceId && targetOrder.paymentStatus !== 'paid') {
-          markOnlineOrderPaidRef.current?.(orderId);
+      } else {
+        if (!actorDriver || !actorDriver.active) {
+          notifyToast('error', 'حسابك غير مرتبط ببطاقة سائق نشطة.');
+          return false;
+        }
+        if (targetOrder.driverId && targetOrder.driverId !== actorDriver.id) {
+          notifyToast('warning', 'تم إسناد هذا الطلب إلى سائق آخر بالفعل.');
+          return false;
+        }
+        if (!targetOrder.driverId) {
+          if (targetOrder.fulfillmentType !== 'delivery') {
+            notifyToast('warning', 'هذا الطلب استلام من الفرع ولا يتطلب توصيلاً.');
+            return false;
+          }
+          if (actorDriver.branchId && targetOrder.branchId !== actorDriver.branchId) {
+            notifyToast('warning', 'هذا الطلب تابع لفرع آخر.');
+            return false;
+          }
         }
       }
 
+      const effectiveDriverId = isDriverPortal
+        ? targetOrder.driverId || actorDriver!.id
+        : requestedDriverId;
+      const driver = effectiveDriverId
+        ? storeDrivers.find((d) => d.id === effectiveDriverId)
+        : undefined;
+
+      // Resolve shift to bind/complete this order into (prioritizes the accepting user's open shift!)
+      const effectiveShift = isDriverPortal
+        ? driverTargetShift
+        : acceptedOrderShift || myOpenShift;
+
+      // 3) Completing an order automatically marks it paid, creates invoice in the accepting user's open shift, and transfers into driver custody if driver assigned
+      if (status === 'completed' && targetOrder.status !== 'completed') {
+        if (!effectiveShift && !targetOrder.linkedInvoiceId) {
+          notifyToast(
+            'warning',
+            isDriverPortal
+              ? 'لا توجد وردية مفتوحة لمستخدم الفرع لإقفال الطلب — يرجى الاتصال بمستخدم الفرع لفتح وردية.'
+              : 'لا توجد وردية مفتوحة لحسابك لإصدار الفاتورة وخصم المخزون — افتح وردية جديدة أولاً.'
+          );
+          return false;
+        }
+        if (effectiveShift && !targetOrder.linkedInvoiceId) {
+          const inv = acceptAndCompleteOnlineOrderRef.current?.(orderId, effectiveShift.id, {
+            paymentStatus: 'paid',
+            driverId: effectiveDriverId,
+            source,
+          });
+          return Boolean(inv);
+        }
+      }
+
+      // 4) Single atomic update (also reconciles linkedInvoice & linkedShift if completing a pre-linked unpaid order)
+      const markPaidOnComplete =
+        status === 'completed' && targetOrder.paymentStatus !== 'paid';
       let nextDrivers = storeDrivers;
+      const acceptingShiftOnTransition = isDriverPortal ? driverTargetShift : myOpenShift;
       const nextOrders = storeOrders.map((o) => {
         if (o.id !== orderId) return o;
         if (status === 'completed' && o.status !== 'completed' && effectiveDriverId) {
           nextDrivers = storeDrivers.map((d) =>
-            d.id === effectiveDriverId ? { ...d, totalDelivered: (d.totalDelivered || 0) + 1 } : d
+            d.id === effectiveDriverId
+              ? { ...d, totalDelivered: (d.totalDelivered || 0) + 1 }
+              : d
           );
         }
         return {
@@ -7546,56 +7715,205 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           assignedToDriverAt:
             driver && driver.id !== o.driverId ? nowIso : o.assignedToDriverAt,
           pickedUpAt: status === 'out_for_delivery' ? o.pickedUpAt || nowIso : o.pickedUpAt,
-          driverId: driver ? driver.id : driverId === '' ? undefined : o.driverId,
-          driverName: driver ? driver.name : driverId === '' ? undefined : o.driverName,
+          driverId: driver ? driver.id : driverId === '' && !isDriverPortal ? undefined : o.driverId,
+          driverName: driver ? driver.name : driverId === '' && !isDriverPortal ? undefined : o.driverName,
+          linkedShiftId:
+            isAcceptingNew || (isDriverSelfClaiming && !o.linkedShiftId)
+              ? o.linkedShiftId || acceptingShiftOnTransition?.id
+              : o.linkedShiftId,
+          acceptedByUserId:
+            isAcceptingNew || (isDriverSelfClaiming && !o.acceptedByUserId)
+              ? o.acceptedByUserId || acceptingShiftOnTransition?.userId || currentUser.id
+              : o.acceptedByUserId,
+          acceptedByUserName:
+            isAcceptingNew || (isDriverSelfClaiming && !o.acceptedByUserName)
+              ? o.acceptedByUserName || acceptingShiftOnTransition?.userName || currentUser.name
+              : o.acceptedByUserName,
           updatedAt: nowIso,
         };
       });
+
+      let nextInvoices = invoices;
+      let nextShifts = shifts;
+      if (markPaidOnComplete && targetOrder.linkedInvoiceId) {
+        const inDriverCustody = Boolean(effectiveDriverId && !targetOrder.driverSettledAt);
+        const pmMatch =
+          (targetOrder.paymentMethodId
+            ? paymentMethods.find((pm) => pm.id === targetOrder.paymentMethodId)
+            : undefined) ||
+          paymentMethods.find((pm) =>
+            targetOrder.paymentMethod === 'cod'
+              ? pm.type === 'cash'
+              : targetOrder.paymentMethod === 'knet'
+              ? pm.type === 'knet'
+              : pm.type === 'card'
+          ) ||
+          paymentMethods[0];
+        const isCashMethod = pmMatch
+          ? pmMatch.type === 'cash'
+          : targetOrder.paymentMethod === 'cod';
+        let linkedInv: Invoice | undefined;
+        nextInvoices = invoices.map((inv) => {
+          if (inv.id === targetOrder.linkedInvoiceId || inv.onlineOrderId === targetOrder.id) {
+            linkedInv = inv;
+            const cleanedNotes = (inv.invoiceNotes || '').replace(
+              ' — غير محتسب مالياً حتى الدفع الفعلي',
+              ''
+            );
+            return {
+              ...inv,
+              invoiceCategory: inDriverCustody ? ('cash_under_collection' as const) : ('cash' as const),
+              collectionStatus: inDriverCustody ? ('pending' as const) : ('collected' as const),
+              collectedAmount: inDriverCustody ? 0 : inv.netTotal,
+              onlinePaymentStatus: 'paid' as const,
+              driverCustodyPending: inDriverCustody,
+              deliveryDriverName: driver?.name || targetOrder.driverName || inv.deliveryDriverName,
+              payments: inDriverCustody
+                ? []
+                : [
+                    {
+                      paymentMethodId: pmMatch?.id || `pm_${targetOrder.paymentMethod}`,
+                      methodName: targetOrder.paymentMethodLabel,
+                      amount: inv.netTotal,
+                    },
+                  ],
+              invoiceNotes: inDriverCustody
+                ? cleanedNotes.includes('عهدة السائق')
+                  ? cleanedNotes
+                  : `${cleanedNotes} — مكتمل في عهدة السائق (تحت التسوية)`
+                : cleanedNotes,
+            };
+          }
+          return inv;
+        });
+        const targetShiftId = linkedInv?.shiftId || targetOrder.linkedShiftId;
+        if (targetShiftId && !inDriverCustody) {
+          nextShifts = shifts.map((s) => {
+            if (s.id !== targetShiftId) return s;
+            return {
+              ...s,
+              totalSales: Number(
+                (s.totalSales + targetOrder.netTotal).toFixed(currentTenant.settings.decimals)
+              ),
+              expectedCash: isCashMethod
+                ? Number(
+                    (s.expectedCash + targetOrder.netTotal).toFixed(
+                      currentTenant.settings.decimals
+                    )
+                  )
+                : s.expectedCash,
+              invoiceCount: s.invoiceCount + 1,
+              events: [
+                ...s.events,
+                {
+                  id: `ev_pay_${Date.now().toString(36)}`,
+                  type: 'sale' as const,
+                  description: `تأكيد دفع وإكمال طلب أونلاين ${targetOrder.orderNumber} (${targetOrder.paymentMethodLabel})`,
+                  amount: targetOrder.netTotal,
+                  createdAt: nowIso,
+                },
+              ],
+            };
+          });
+        }
+      }
+
       setStoreOrders(nextOrders);
       if (nextDrivers !== storeDrivers) setStoreDrivers(nextDrivers);
-      persistSnapshotToServer({ storeOrders: nextOrders, storeDrivers: nextDrivers });
+      if (nextInvoices !== invoices) setInvoices(nextInvoices);
+      if (nextShifts !== shifts) setShifts(nextShifts);
+
+      persistSnapshotToServer({
+        storeOrders: nextOrders,
+        ...(nextDrivers !== storeDrivers ? { storeDrivers: nextDrivers } : {}),
+        ...(nextInvoices !== invoices ? { invoices: nextInvoices } : {}),
+        ...(nextShifts !== shifts ? { shifts: nextShifts } : {}),
+      });
+
       notifyToast(
         'success',
         status === 'completed'
-          ? `تم إكمال الطلب ${targetOrder.orderNumber} وتحويله إلى مدفوع.`
+          ? driver
+            ? `تم إكمال وتحصيل الطلب ${targetOrder.orderNumber} وترحيله تلقائياً إلى عهدة السائق ${driver.name}.`
+            : `تم إكمال الطلب ${targetOrder.orderNumber} وتحويله إلى مدفوع.`
+          : isDriverSelfClaiming && driver
+          ? `تم قبول الطلب ${targetOrder.orderNumber} وتعيينك (${driver.name}) تلقائياً.`
           : `تم تحديث حالة الطلب ${targetOrder.orderNumber}.`
       );
+      return true;
     },
-    [notifyToast, persistSnapshotToServer, shifts, storeDrivers, storeOrders]
+    [
+      currentTenant.settings.decimals,
+      currentUser.id,
+      currentUser.name,
+      invoices,
+      notifyToast,
+      paymentMethods,
+      persistSnapshotToServer,
+      shifts,
+      storeDrivers,
+      storeOrders,
+    ]
   );
 
   const acceptAndCompleteOnlineOrderRef = useRef<
     | ((
         orderId: string,
         shiftId: string,
-        opts?: { paymentStatus?: StorePaymentStatus; driverId?: string }
+        opts?: { paymentStatus?: StorePaymentStatus; driverId?: string; source?: 'admin' | 'driver_portal' }
       ) => Invoice | null)
     | null
   >(null);
-  const markOnlineOrderPaidRef = useRef<((orderId: string) => void) | null>(null);
+  const markOnlineOrderPaidRef = useRef<
+    ((orderId: string, opts?: { source?: 'admin' | 'driver_portal' }) => void) | null
+  >(null);
 
   const acceptAndCompleteOnlineOrder = useCallback(
     (
       orderId: string,
       shiftId: string,
-      opts?: { paymentStatus?: StorePaymentStatus; driverId?: string }
+      opts?: { paymentStatus?: StorePaymentStatus; driverId?: string; source?: 'admin' | 'driver_portal' }
     ): Invoice | null => {
-      if (!isSuperAdmin && !can('pos.online_orders') && !can('store.orders')) {
-        notifyToast('error', 'ليست لديك صلاحية قبول واستلام طلبات المتجر الإلكتروني.');
-        return null;
-      }
       const order = storeOrders.find((o) => o.id === orderId);
       if (!order) {
         notifyToast('error', 'الطلب غير موجود.');
+        return null;
+      }
+      const actorDriver =
+        storeDrivers.find((d) => d.userId === currentUser.id) ||
+        storeDrivers.find((d) => d.name === currentUser.name);
+      const isDriverActor =
+        can('driver.portal') &&
+        Boolean(
+          actorDriver &&
+            (order.driverId === actorDriver.id ||
+              (opts?.source === 'driver_portal' && opts?.driverId === actorDriver.id))
+        );
+      if (!isSuperAdmin && !can('pos.online_orders') && !can('store.orders') && !isDriverActor) {
+        notifyToast('error', 'ليست لديك صلاحية قبول واستلام طلبات المتجر الإلكتروني.');
         return null;
       }
       if (order.linkedInvoiceId) {
         notifyToast('warning', 'تم تحويل هذا الطلب إلى فاتورة في الوردية مسبقاً.');
         return null;
       }
-      const shift = shifts.find((s) => s.id === shiftId && s.status === 'open');
+      const shift = shifts.find(
+        (s) => s.id === shiftId && s.status === 'open' && s.branchId === order.branchId
+      );
       if (!shift) {
-        notifyToast('error', 'يجب وجود وردية مفتوحة لإدخال طلبات المتجر الإلكتروني إليها.');
+        notifyToast(
+          'error',
+          isDriverActor
+            ? 'لا توجد وردية مفتوحة لمستخدم الفرع — يرجى الاتصال بمستخدم الفرع لفتح وردية أولاً.'
+            : 'يجب وجود وردية مفتوحة للفرع لإدخال طلبات المتجر الإلكتروني إليها.'
+        );
+        return null;
+      }
+      if (!isDriverActor && order.status === 'new' && shift.userId !== currentUser.id) {
+        notifyToast(
+          'warning',
+          'لا يمكن استلام الطلب الجديد إلا بوجود وردية مفتوحة لحسابك — يرجى فتح وردية جديدة أولاً.'
+        );
         return null;
       }
 
@@ -7689,6 +8007,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
       const invoiceId = `inv_onl_${Date.now().toString(36)}`;
       const isActuallyPaid = effectivePayStatus === 'paid';
+      const effectiveAssignedDriverId = driver?.id || order.driverId;
+      const effectiveAssignedDriverName = driver?.name || order.driverName;
+      const inDriverCustody = Boolean(effectiveAssignedDriverId && !order.driverSettledAt);
+      const countFinanciallyNow = isActuallyPaid && !inDriverCustody;
       const matchedDeliveryZone = storeDeliveryZones.find(
         (z) =>
           (order.zoneId && z.id === order.zoneId) ||
@@ -7702,23 +8024,23 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         warehouseId: defaultWh?.id,
         warehouseName: defaultWh?.name,
         shiftId: shift.id,
-        userId: currentUser.id,
-        userName: currentUser.name,
+        userId: shift.userId,
+        userName: shift.userName,
         customerId: order.customerId || null,
         customerName: order.customerName,
         invoiceNumber: order.orderNumber,
         type: 'sale',
-        invoiceCategory: isActuallyPaid ? 'cash' : 'cash_under_collection',
+        invoiceCategory: countFinanciallyNow ? 'cash' : 'cash_under_collection',
         printFormat: currentTenant.settings.defaultPrintFormat || 'thermal',
-        collectionStatus: isActuallyPaid ? 'collected' : 'pending',
-        collectedAmount: isActuallyPaid ? order.netTotal : 0,
+        collectionStatus: countFinanciallyNow ? 'collected' : 'pending',
+        collectedAmount: countFinanciallyNow ? order.netTotal : 0,
         status: 'completed',
         subtotal: order.subtotal,
         discount: totalDiscount,
         tax: order.tax,
         netTotal: order.netTotal,
         items: invoiceItems,
-        payments: isActuallyPaid
+        payments: countFinanciallyNow
           ? [
               {
                 paymentMethodId: pmMatch?.id || `pm_${order.paymentMethod}`,
@@ -7732,45 +8054,55 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         onlineOrderNumber: order.orderNumber,
         onlinePaymentStatus: effectivePayStatus,
         onlinePaymentMethod: order.paymentMethodLabel,
+        driverCustodyPending: inDriverCustody,
         deliveryFee: order.deliveryFee,
-        deliveryDriverName: driver?.name || order.driverName,
+        deliveryDriverName: effectiveAssignedDriverName,
         deliveryZoneId: order.zoneId || matchedDeliveryZone?.id,
         deliveryZoneName: order.zoneName || matchedDeliveryZone?.name,
         deliveryAccountId: 'coa_320104_del',
         couponCode: order.couponCode,
-        invoiceNotes: `طلب متجر إلكتروني ${order.orderNumber} (${order.fulfillmentType === 'delivery' ? 'توصيل' : 'استلام من الفرع'})${isActuallyPaid ? '' : ' — غير محتسب مالياً حتى الدفع الفعلي'}`,
+        invoiceNotes: `طلب متجر إلكتروني ${order.orderNumber} (${order.fulfillmentType === 'delivery' ? 'توصيل' : 'استلام من الفرع'})${
+          inDriverCustody
+            ? ' — مكتمل في عهدة السائق (تحت التسوية)'
+            : isActuallyPaid
+            ? ''
+            : ' — غير محتسب مالياً حتى الدفع الفعلي'
+        }`,
         createdOffline: false,
         syncStatus: 'synced',
         deviceId,
         createdAt: new Date().toISOString(),
       };
 
-      const isCashReceived = (pmMatch ? pmMatch.type === 'cash' : order.paymentMethod === 'cod') && isActuallyPaid;
-      const nextShifts = shifts.map((s) => {
-        if (s.id !== shift.id) return s;
-        return {
-          ...s,
-          totalSales: isActuallyPaid
-            ? Number((s.totalSales + order.netTotal).toFixed(currentTenant.settings.decimals))
-            : s.totalSales,
-          expectedCash: isCashReceived
-            ? Number((s.expectedCash + order.netTotal).toFixed(currentTenant.settings.decimals))
-            : s.expectedCash,
-          invoiceCount: isActuallyPaid ? s.invoiceCount + 1 : s.invoiceCount,
-          events: [
-            ...s.events,
-            {
-              id: `ev_${Date.now().toString(36)}`,
-              type: 'sale' as const,
-              description: isActuallyPaid
-                ? `طلب أونلاين مدفوع ${order.orderNumber} (${order.paymentMethodLabel})`
-                : `طلب أونلاين قيد الانتظار ${order.orderNumber} (${order.paymentMethodLabel}) — غير محتسب مالياً`,
-              amount: isActuallyPaid ? order.netTotal : 0,
-              createdAt: new Date().toISOString(),
-            },
-          ],
-        };
-      });
+      const isCashReceived = (pmMatch ? pmMatch.type === 'cash' : order.paymentMethod === 'cod') && countFinanciallyNow;
+      let nextShifts = shifts;
+      if (!inDriverCustody) {
+        nextShifts = shifts.map((s) => {
+          if (s.id !== shift.id) return s;
+          return {
+            ...s,
+            totalSales: isActuallyPaid
+              ? Number((s.totalSales + order.netTotal).toFixed(currentTenant.settings.decimals))
+              : s.totalSales,
+            expectedCash: isCashReceived
+              ? Number((s.expectedCash + order.netTotal).toFixed(currentTenant.settings.decimals))
+              : s.expectedCash,
+            invoiceCount: isActuallyPaid ? s.invoiceCount + 1 : s.invoiceCount,
+            events: [
+              ...s.events,
+              {
+                id: `ev_${Date.now().toString(36)}`,
+                type: 'sale' as const,
+                description: isActuallyPaid
+                  ? `طلب أونلاين مدفوع ${order.orderNumber} (${order.paymentMethodLabel})`
+                  : `طلب أونلاين قيد الانتظار ${order.orderNumber} (${order.paymentMethodLabel}) — غير محتسب مالياً`,
+                amount: isActuallyPaid ? order.netTotal : 0,
+                createdAt: new Date().toISOString(),
+              },
+            ],
+          };
+        });
+      }
 
       const nowCompletionIso = new Date().toISOString();
       const nextOrders = storeOrders.map((o) =>
@@ -7782,35 +8114,34 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               paidAt: isActuallyPaid ? o.paidAt || nowCompletionIso : o.paidAt,
               completedAt: o.completedAt || nowCompletionIso,
               assignedToDriverAt: driver && driver.id !== o.driverId ? nowCompletionIso : o.assignedToDriverAt,
-              driverId: driver?.id || o.driverId,
-              driverName: driver?.name || o.driverName,
+              driverId: effectiveAssignedDriverId,
+              driverName: effectiveAssignedDriverName,
               linkedInvoiceId: invoiceId,
               linkedShiftId: shift.id,
-              acceptedByUserId: currentUser.id,
-              acceptedByUserName: currentUser.name,
+              acceptedByUserId: o.acceptedByUserId || shift.userId,
+              acceptedByUserName: o.acceptedByUserName || shift.userName,
               updatedAt: nowCompletionIso,
             }
           : o
       );
 
       let nextDrivers = storeDrivers;
-      if (driver?.id || order.driverId) {
-        const dId = driver?.id || order.driverId;
+      if (effectiveAssignedDriverId) {
         nextDrivers = storeDrivers.map((d) =>
-          d.id === dId ? { ...d, totalDelivered: (d.totalDelivered || 0) + 1 } : d
+          d.id === effectiveAssignedDriverId ? { ...d, totalDelivered: (d.totalDelivered || 0) + 1 } : d
         );
       }
 
       const nextInvoices = [newInvoice, ...invoices];
       setProducts(nextProducts);
-      setShifts(nextShifts);
+      if (nextShifts !== shifts) setShifts(nextShifts);
       setInvoices(nextInvoices);
       setStoreOrders(nextOrders);
       if (nextDrivers !== storeDrivers) setStoreDrivers(nextDrivers);
 
       persistSnapshotToServer({
         products: nextProducts,
-        shifts: nextShifts,
+        ...(nextShifts !== shifts ? { shifts: nextShifts } : {}),
         invoices: nextInvoices,
         storeOrders: nextOrders,
         storeDrivers: nextDrivers,
@@ -7819,7 +8150,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       notifyToast(
         'success',
         isActuallyPaid
-          ? `تم قبول وإكمال الطلب ${order.orderNumber} واحتسابه مالياً في ورديتك (${formatMoney(order.netTotal)}).`
+          ? inDriverCustody
+            ? `تم إكمال الطلب ${order.orderNumber} (${formatMoney(order.netTotal)}) وترحيله إلى عهدة السائق ${effectiveAssignedDriverName || ''} تحت التسوية — سيُحتسب في الوردية والتقرير بعد التسوية.`
+            : `تم قبول وإكمال الطلب ${order.orderNumber} واحتسابه مالياً في الوردية (${formatMoney(order.netTotal)}).`
           : `تم تسجيل الطلب ${order.orderNumber} ضمن الطلبات الأونلاين للوردية — لن يُحتسب مالياً إلا عند تأكيد الدفع الفعلي.`
       );
       return newInvoice;
@@ -7850,14 +8183,26 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const markOnlineOrderPaid = useCallback(
-    (orderId: string) => {
-      if (!isSuperAdmin && !can('pos.online_orders') && !can('store.orders') && !can('accounting.receipt')) {
-        notifyToast('error', 'ليست لديك صلاحية تأكيد الدفع للطلبات الأونلاين.');
-        return;
-      }
+    (orderId: string, opts?: { source?: 'admin' | 'driver_portal' }) => {
       const order = storeOrders.find((o) => o.id === orderId);
       if (!order) {
         notifyToast('error', 'الطلب غير موجود.');
+        return;
+      }
+      const actorDriver =
+        storeDrivers.find((d) => d.userId === currentUser.id) ||
+        storeDrivers.find((d) => d.name === currentUser.name);
+      const isDriverActor =
+        can('driver.portal') &&
+        Boolean(actorDriver && order.driverId === actorDriver.id && opts?.source === 'driver_portal');
+      if (
+        !isSuperAdmin &&
+        !can('pos.online_orders') &&
+        !can('store.orders') &&
+        !can('accounting.receipt') &&
+        !isDriverActor
+      ) {
+        notifyToast('error', 'ليست لديك صلاحية تأكيد الدفع للطلبات الأونلاين.');
         return;
       }
       if (order.paymentStatus === 'paid') {
@@ -7884,24 +8229,36 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : o
       );
 
+      const inDriverCustody = Boolean(order.driverId && !order.driverSettledAt);
       let linkedInv: Invoice | undefined;
       const nextInvoices = invoices.map((inv) => {
         if (inv.id === order.linkedInvoiceId || inv.onlineOrderId === order.id) {
           linkedInv = inv;
+          const cleanedNotes = (inv.invoiceNotes || '').replace(
+            ' — غير محتسب مالياً حتى الدفع الفعلي',
+            ''
+          );
           return {
             ...inv,
-            invoiceCategory: 'cash' as const,
-            collectionStatus: 'collected' as const,
-            collectedAmount: inv.netTotal,
+            invoiceCategory: inDriverCustody ? ('cash_under_collection' as const) : ('cash' as const),
+            collectionStatus: inDriverCustody ? ('pending' as const) : ('collected' as const),
+            collectedAmount: inDriverCustody ? 0 : inv.netTotal,
             onlinePaymentStatus: 'paid' as const,
-            payments: [
-              {
-                paymentMethodId: pmMatch?.id || `pm_${order.paymentMethod}`,
-                methodName: order.paymentMethodLabel,
-                amount: inv.netTotal,
-              },
-            ],
-            invoiceNotes: (inv.invoiceNotes || '').replace(' — غير محتسب مالياً حتى الدفع الفعلي', ''),
+            driverCustodyPending: inDriverCustody,
+            payments: inDriverCustody
+              ? []
+              : [
+                  {
+                    paymentMethodId: pmMatch?.id || `pm_${order.paymentMethod}`,
+                    methodName: order.paymentMethodLabel,
+                    amount: inv.netTotal,
+                  },
+                ],
+            invoiceNotes: inDriverCustody
+              ? cleanedNotes.includes('عهدة السائق')
+                ? cleanedNotes
+                : `${cleanedNotes} — مكتمل في عهدة السائق (تحت التسوية)`
+              : cleanedNotes,
           };
         }
         return inv;
@@ -7909,7 +8266,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const targetShiftId = linkedInv?.shiftId || order.linkedShiftId;
       let nextShifts = shifts;
-      if (targetShiftId) {
+      if (targetShiftId && !inDriverCustody) {
         nextShifts = shifts.map((s) => {
           if (s.id !== targetShiftId) return s;
           return {
@@ -7953,6 +8310,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [
       can,
       currentTenant.settings.decimals,
+      currentUser.id,
+      currentUser.name,
       formatMoney,
       invoices,
       isSuperAdmin,
@@ -7960,6 +8319,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       paymentMethods,
       persistSnapshotToServer,
       shifts,
+      storeDrivers,
       storeOrders,
     ]
   );
@@ -7974,7 +8334,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       orderIds: string[],
       opts?: { notes?: string }
     ): DriverSettlement | null => {
-      if (!isSuperAdmin && !can('drivers.settle') && !can('shift.close')) {
+      if (!isSuperAdmin && !can('drivers.settle') && !can('shift.close') && !can('pos.online_orders')) {
         notifyToast('error', 'ليست لديك صلاحية تسوية عهدة السائقين.');
         return null;
       }
@@ -7983,9 +8343,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('error', 'السائق غير موجود.');
         return null;
       }
-      const shift = shifts.find((s) => s.id === shiftId && s.status === 'open');
-      if (!shift) {
-        notifyToast('error', 'يجب اختيار وردية مفتوحة للفرع لتسوية عهدة السائق معها.');
+      const fallbackShift = shifts.find((s) => s.id === shiftId && s.status === 'open');
+      if (!fallbackShift) {
+        notifyToast('error', 'يجب وجود وردية مفتوحة لتسوية عهدة السائق معها.');
         return null;
       }
       const targetOrders = storeOrders.filter(
@@ -7995,9 +8355,36 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('warning', 'لا توجد طلبات غير مسواة محددة لهذا السائق.');
         return null;
       }
+
       const nowIso = new Date().toISOString();
       const settlementId = `dset_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const decimals = currentTenant.settings.decimals;
+
+      // Resolve the open shift of the user who accepted each order (fallback to selected shift)
+      const resolveOrderShift = (o: StoreOrder): Shift => {
+        if (o.linkedShiftId) {
+          const byLinked = shifts.find(
+            (s) => s.id === o.linkedShiftId && s.status === 'open' && s.branchId === o.branchId
+          );
+          if (byLinked) return byLinked;
+        }
+        if (o.acceptedByUserId) {
+          const byAcceptor = shifts.find(
+            (s) =>
+              s.status === 'open' &&
+              s.branchId === o.branchId &&
+              s.userId === o.acceptedByUserId
+          );
+          if (byAcceptor) return byAcceptor;
+        }
+        return fallbackShift;
+      };
+
+      const orderShiftMap = new Map<string, Shift>();
+      for (const o of targetOrders) {
+        orderShiftMap.set(o.id, resolveOrderShift(o));
+      }
+      const primaryShift = orderShiftMap.get(targetOrders[0].id) || fallbackShift;
 
       let cashCollected = 0;
       let electronicCollected = 0;
@@ -8012,27 +8399,265 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       electronicCollected = roundMoney(electronicCollected, decimals);
 
       const targetIdSet = new Set(targetOrders.map((o) => o.id));
-      let newlyPaidSales = 0;
-      let newlyPaidCash = 0;
-      let newlyPaidCount = 0;
 
-      // Mark orders settled (and paid/completed if still in_transit COD) without double-counting already paid orders
+      // Per-shift financial adjustments and detailed invoice events
+      type ShiftDelta = {
+        salesDelta: number;
+        cashDelta: number;
+        countDelta: number;
+        events: Shift['events'];
+      };
+      const shiftDeltas = new Map<string, ShiftDelta>();
+      const getShiftDelta = (id: string): ShiftDelta => {
+        let cur = shiftDeltas.get(id);
+        if (!cur) {
+          cur = { salesDelta: 0, cashDelta: 0, countDelta: 0, events: [] };
+          shiftDeltas.set(id, cur);
+        }
+        return cur;
+      };
+
+      let nextProducts = products;
+      let nextInvoices = [...invoices];
+      const orderInvoiceMap = new Map<string, Invoice>();
+
+      const resolvePmMatch = (o: StoreOrder) =>
+        (o.paymentMethodId
+          ? paymentMethods.find((pm) => pm.id === o.paymentMethodId)
+          : undefined) ||
+        paymentMethods.find((pm) =>
+          o.paymentMethod === 'cod'
+            ? pm.type === 'cash'
+            : o.paymentMethod === 'knet'
+            ? pm.type === 'knet'
+            : pm.type === 'card'
+        ) ||
+        paymentMethods[0];
+
+      for (const o of targetOrders) {
+        const targetShift = orderShiftMap.get(o.id) || fallbackShift;
+        const pmMatch = resolvePmMatch(o);
+        const isCash = isCashStoreOrder(o);
+        const existingInvIdx = nextInvoices.findIndex(
+          (inv) =>
+            (o.linkedInvoiceId && inv.id === o.linkedInvoiceId) || inv.onlineOrderId === o.id
+        );
+
+        let finalInv: Invoice;
+        if (existingInvIdx >= 0) {
+          const prevInv = nextInvoices[existingInvIdx];
+          const wasPaidInv = isOnlineInvoicePaid(prevInv);
+          const prevShiftId = prevInv.shiftId;
+          finalInv = {
+            ...prevInv,
+            shiftId: targetShift.id,
+            userId: targetShift.userId,
+            userName: targetShift.userName,
+            invoiceCategory: 'cash' as const,
+            collectionStatus: 'collected' as const,
+            collectedAmount: prevInv.netTotal,
+            onlinePaymentStatus: 'paid' as const,
+            driverCustodyPending: false,
+            deliveryDriverName: driver.name,
+            payments:
+              prevInv.payments && prevInv.payments.length > 0 && wasPaidInv
+                ? prevInv.payments
+                : [
+                    {
+                      paymentMethodId: pmMatch?.id || `pm_${o.paymentMethod}`,
+                      methodName: o.paymentMethodLabel || 'نقداً عند التسوية',
+                      amount: prevInv.netTotal,
+                    },
+                  ],
+            invoiceNotes: (prevInv.invoiceNotes || '')
+              .replace(' — غير محتسب مالياً حتى الدفع الفعلي', '')
+              .replace(' — مكتمل في عهدة السائق (تحت التسوية)', ''),
+          };
+          nextInvoices[existingInvIdx] = finalInv;
+
+          if (!wasPaidInv) {
+            const d = getShiftDelta(targetShift.id);
+            d.salesDelta += o.netTotal || 0;
+            if (isCash) d.cashDelta += o.netTotal || 0;
+            d.countDelta += 1;
+          } else if (prevShiftId && prevShiftId !== targetShift.id) {
+            const oldD = getShiftDelta(prevShiftId);
+            oldD.salesDelta -= o.netTotal || 0;
+            if (isCash) oldD.cashDelta -= o.netTotal || 0;
+            oldD.countDelta -= 1;
+
+            const newD = getShiftDelta(targetShift.id);
+            newD.salesDelta += o.netTotal || 0;
+            if (isCash) newD.cashDelta += o.netTotal || 0;
+            newD.countDelta += 1;
+          }
+        } else {
+          // Order did not yet have an invoice — generate full invoice & deduct stock directly inside accepting user's shift
+          const defaultWh = resolveDefaultWarehouseForBranch(warehouses, o.branchId);
+          const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
+          const invoiceItems = o.items.flatMap((it) => {
+            if (it.kind === 'combo' && it.comboItems?.length) {
+              const origTotal = it.comboItems.reduce((s, ci) => s + ci.unitPrice * ci.qty, 0) || 1;
+              const ratio = it.unitPrice / origTotal;
+              return it.comboItems.map((ci) => {
+                const prod = nextProducts.find((p) => p.id === ci.productId);
+                const variant = prod?.variants.find((v) => v.id === ci.variantId);
+                const totalQty = ci.qty * it.qty;
+                const unitPrice = Number((ci.unitPrice * ratio).toFixed(decimals));
+                return {
+                  productId: ci.productId,
+                  variantId: ci.variantId,
+                  productName: `${ci.productName} (ضمن ${it.name})`,
+                  productNameEn: prod?.nameEn,
+                  variantName: ci.variantName,
+                  unitName: units.find((u) => u.id === variant?.unitId)?.shortName || '',
+                  barcode: variant?.barcode || '',
+                  qty: totalQty,
+                  unitPrice,
+                  cost: variant?.cost || 0,
+                  lineTotal: Number((unitPrice * totalQty).toFixed(decimals)),
+                };
+              });
+            }
+            const prod = nextProducts.find((p) => p.id === it.productId);
+            const variant = prod?.variants.find((v) => v.id === it.variantId);
+            return [
+              {
+                productId: it.productId || 'online_item',
+                variantId: it.variantId || 'online_var',
+                productName: it.name,
+                productNameEn: prod?.nameEn,
+                variantName: it.variantName || '',
+                unitName: it.unitName || '',
+                barcode: variant?.barcode || '',
+                qty: it.qty,
+                unitPrice: it.unitPrice,
+                cost: variant?.cost || 0,
+                lineTotal: it.lineTotal,
+              },
+            ];
+          });
+
+          nextProducts = nextProducts.map((p) => ({
+            ...p,
+            variants: p.variants.map((v) => {
+              const soldQty = invoiceItems
+                .filter((it) => it.productId === p.id && it.variantId === v.id)
+                .reduce((s, it) => s + it.qty, 0);
+              if (soldQty <= 0) return v;
+              if (defaultWh) {
+                return applyWarehouseStockChange(v, warehouses, o.branchId, defaultWh.id, -soldQty, {
+                  allowNegative: allowNeg,
+                }).variant;
+              }
+              return {
+                ...v,
+                stockByBranch: {
+                  ...v.stockByBranch,
+                  [o.branchId]: Number(((v.stockByBranch?.[o.branchId] || 0) - soldQty).toFixed(3)),
+                },
+              };
+            }),
+          }));
+
+          const totalDiscount = Number(
+            (o.offerDiscount + o.cartDiscount + o.couponDiscount).toFixed(decimals)
+          );
+          const matchedDeliveryZone = storeDeliveryZones.find(
+            (z) =>
+              (o.zoneId && z.id === o.zoneId) ||
+              (z.branchId === o.branchId && o.zoneName && z.name === o.zoneName)
+          );
+          finalInv = {
+            id: `inv_onl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+            uuid: uuidv4(),
+            tenantId: currentTenant.id,
+            branchId: o.branchId,
+            warehouseId: defaultWh?.id,
+            warehouseName: defaultWh?.name,
+            shiftId: targetShift.id,
+            userId: targetShift.userId,
+            userName: targetShift.userName,
+            customerId: o.customerId || null,
+            customerName: o.customerName,
+            invoiceNumber: o.orderNumber,
+            type: 'sale',
+            invoiceCategory: 'cash',
+            printFormat: currentTenant.settings.defaultPrintFormat || 'thermal',
+            collectionStatus: 'collected',
+            collectedAmount: o.netTotal,
+            status: 'completed',
+            subtotal: o.subtotal,
+            discount: totalDiscount,
+            tax: o.tax,
+            netTotal: o.netTotal,
+            items: invoiceItems,
+            payments: [
+              {
+                paymentMethodId: pmMatch?.id || `pm_${o.paymentMethod}`,
+                methodName: o.paymentMethodLabel || 'نقداً عند التسوية',
+                amount: o.netTotal,
+              },
+            ],
+            isOnlineOrder: true,
+            onlineOrderId: o.id,
+            onlineOrderNumber: o.orderNumber,
+            onlinePaymentStatus: 'paid',
+            onlinePaymentMethod: o.paymentMethodLabel,
+            deliveryFee: o.deliveryFee,
+            deliveryDriverName: driver.name,
+            deliveryZoneId: o.zoneId || matchedDeliveryZone?.id,
+            deliveryZoneName: o.zoneName || matchedDeliveryZone?.name,
+            deliveryAccountId: 'coa_320104_del',
+            couponCode: o.couponCode,
+            invoiceNotes: `تسوية عهدة السائق ${driver.name} — طلب متجر إلكتروني ${o.orderNumber}`,
+            createdOffline: false,
+            syncStatus: 'synced',
+            deviceId,
+            createdAt: nowIso,
+          };
+          nextInvoices = [finalInv, ...nextInvoices];
+
+          const d = getShiftDelta(targetShift.id);
+          d.salesDelta += o.netTotal || 0;
+          if (isCash) d.cashDelta += o.netTotal || 0;
+          d.countDelta += 1;
+        }
+
+        orderInvoiceMap.set(o.id, finalInv);
+
+        // Always append the detailed invoice settlement record into the accepting user's shift events
+        const itemsBrief = finalInv.items
+          .slice(0, 3)
+          .map((it) => `${it.productName} ×${it.qty}`)
+          .join('، ');
+        const moreItems =
+          finalInv.items.length > 3 ? ` (+${finalInv.items.length - 3} صنف)` : '';
+        getShiftDelta(targetShift.id).events.push({
+          id: `ev_dset_inv_${o.id}_${Date.now().toString(36)}`,
+          type: 'sale' as const,
+          description: `تسوية عهدة ${driver.name} — فاتورة ${finalInv.invoiceNumber} · العميل: ${o.customerName} · ${o.paymentMethodLabel}${itemsBrief ? ` (${itemsBrief}${moreItems})` : ''}`,
+          amount: o.netTotal,
+          createdAt: nowIso,
+        });
+      }
+
       const nextOrders = storeOrders.map((o) => {
         if (!targetIdSet.has(o.id)) return o;
-        const wasPaid = o.paymentStatus === 'paid';
-        if (!wasPaid) {
-          newlyPaidSales += o.netTotal || 0;
-          if (isCashStoreOrder(o)) newlyPaidCash += o.netTotal || 0;
-          newlyPaidCount += 1;
-        }
+        const settledShift = orderShiftMap.get(o.id) || fallbackShift;
+        const linkedInv = orderInvoiceMap.get(o.id);
         return {
           ...o,
           status: 'completed' as const,
           paymentStatus: 'paid' as const,
           paidAt: o.paidAt || nowIso,
           completedAt: o.completedAt || nowIso,
+          linkedInvoiceId: linkedInv?.id || o.linkedInvoiceId,
+          linkedShiftId: settledShift.id,
+          acceptedByUserId: o.acceptedByUserId || settledShift.userId,
+          acceptedByUserName: o.acceptedByUserName || settledShift.userName,
           driverSettledAt: nowIso,
-          driverSettledShiftId: shift.id,
+          driverSettledShiftId: settledShift.id,
           driverSettledByUserId: currentUser.id,
           driverSettledByUserName: currentUser.name,
           driverSettlementId: settlementId,
@@ -8040,60 +8665,27 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       });
 
-      const nextInvoices = invoices.map((inv) => {
-        if (!inv.onlineOrderId || !targetIdSet.has(inv.onlineOrderId)) return inv;
-        if (isOnlineInvoicePaid(inv)) return inv;
-        const matchedOrd = targetOrders.find((o) => o.id === inv.onlineOrderId);
-        const pmMatch =
-          paymentMethods.find((pm) =>
-            matchedOrd && isCashStoreOrder(matchedOrd) ? pm.type === 'cash' : pm.type !== 'cash'
-          ) || paymentMethods[0];
-        return {
-          ...inv,
-          invoiceCategory: 'cash' as const,
-          collectionStatus: 'collected' as const,
-          collectedAmount: inv.netTotal,
-          onlinePaymentStatus: 'paid' as const,
-          payments: [
-            {
-              paymentMethodId: pmMatch?.id || 'pm_cash',
-              methodName: matchedOrd?.paymentMethodLabel || 'نقداً عند التسوية',
-              amount: inv.netTotal,
-            },
-          ],
-          invoiceNotes: (inv.invoiceNotes || '').replace(' — غير محتسب مالياً حتى الدفع الفعلي', ''),
-        };
-      });
-
       const nextShifts = shifts.map((s) => {
-        if (s.id !== shift.id) return s;
+        const d = shiftDeltas.get(s.id);
+        if (!d) return s;
         return {
           ...s,
-          totalSales: roundMoney(s.totalSales + newlyPaidSales, decimals),
-          expectedCash: roundMoney(s.expectedCash + newlyPaidCash, decimals),
-          invoiceCount: s.invoiceCount + newlyPaidCount,
-          events: [
-            ...s.events,
-            {
-              id: `ev_dset_${Date.now().toString(36)}`,
-              type: 'sale' as const,
-              description: `تسوية عهدة السائق ${driver.name} (${targetOrders.length} طلب · نقدي ${formatMoney(cashCollected)} · إلكتروني ${formatMoney(electronicCollected)})`,
-              amount: newlyPaidCash,
-              createdAt: nowIso,
-            },
-          ],
+          totalSales: roundMoney(s.totalSales + d.salesDelta, decimals),
+          expectedCash: roundMoney(s.expectedCash + d.cashDelta, decimals),
+          invoiceCount: Math.max(0, s.invoiceCount + d.countDelta),
+          events: [...s.events, ...d.events],
         };
       });
 
       const settlement: DriverSettlement = {
         id: settlementId,
         tenantId: currentTenant.id,
-        branchId: shift.branchId,
+        branchId: primaryShift.branchId,
         driverId: driver.id,
         driverName: driver.name,
-        shiftId: shift.id,
-        cashierUserId: currentUser.id,
-        cashierUserName: currentUser.name,
+        shiftId: primaryShift.id,
+        cashierUserId: primaryShift.userId,
+        cashierUserName: primaryShift.userName,
         orderIds: Array.from(targetIdSet),
         orderCount: targetOrders.length,
         totalOrderValue,
@@ -8105,12 +8697,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
 
       const nextSettlements = [settlement, ...driverSettlements];
+      if (nextProducts !== products) setProducts(nextProducts);
       setStoreOrders(nextOrders);
       setInvoices(nextInvoices);
       setShifts(nextShifts);
       setDriverSettlements(nextSettlements);
 
       persistSnapshotToServer({
+        ...(nextProducts !== products ? { products: nextProducts } : {}),
         storeOrders: nextOrders,
         invoices: nextInvoices,
         shifts: nextShifts,
@@ -8119,16 +8713,19 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       notifyToast(
         'success',
-        `تمت تسوية عهدة السائق ${driver.name} (${targetOrders.length} طلب · إجمالي ${formatMoney(totalOrderValue)}) مع الوردية.`
+        `تمت تسوية عهدة السائق ${driver.name} (${targetOrders.length} فاتورة · إجمالي ${formatMoney(totalOrderValue)}) وإدراج تفاصيل الفواتير في وردية ${primaryShift.userName}.`
       );
       return settlement;
     },
     [
       can,
       currentTenant.id,
+      currentTenant.settings.allowNegativeStock,
       currentTenant.settings.decimals,
+      currentTenant.settings.defaultPrintFormat,
       currentUser.id,
       currentUser.name,
+      deviceId,
       driverSettlements,
       formatMoney,
       invoices,
@@ -8136,9 +8733,13 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       notifyToast,
       paymentMethods,
       persistSnapshotToServer,
+      products,
       shifts,
+      storeDeliveryZones,
       storeDrivers,
       storeOrders,
+      units,
+      warehouses,
     ]
   );
 

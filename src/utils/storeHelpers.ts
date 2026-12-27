@@ -298,7 +298,12 @@ export const STORE_PAYMENT_STATUS_LABELS: Record<'pending' | 'paid' | 'cod', str
   cod: 'عند الاستلام',
 };
 
-export function isOnlineInvoicePaid(inv: { isOnlineOrder?: boolean; onlinePaymentStatus?: string }): boolean {
+export function isOnlineInvoicePaid(inv: {
+  isOnlineOrder?: boolean;
+  onlinePaymentStatus?: string;
+  driverCustodyPending?: boolean;
+}): boolean {
+  if (inv.driverCustodyPending) return false;
   return !inv.isOnlineOrder || inv.onlinePaymentStatus === 'paid';
 }
 

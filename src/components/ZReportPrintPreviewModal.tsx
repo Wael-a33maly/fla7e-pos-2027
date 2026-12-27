@@ -24,7 +24,7 @@ export const ZReportPrintPreviewModal: React.FC<ZReportPrintPreviewModalProps> =
   initialFormat = 'thermal',
   onClose,
 }) => {
-  const { currentTenant, branches, invoices, paymentMethods, expenses, formatMoney } = usePos();
+  const { currentTenant, branches, invoices, storeOrders, paymentMethods, expenses, formatMoney } = usePos();
   const [paperFormat, setPaperFormat] = useState<ZReportPaperFormat>(initialFormat);
 
   const branch = branches.find((b) => b.id === shift.branchId);
@@ -37,9 +37,10 @@ export const ZReportPrintPreviewModal: React.FC<ZReportPrintPreviewModalProps> =
         invoices,
         paymentMethods,
         expenses,
-        currentTenant.settings
+        currentTenant.settings,
+        storeOrders
       ),
-    [currentTenant.settings, expenses, invoices, paymentMethods, shift.branchId, shift.id]
+    [currentTenant.settings, expenses, invoices, paymentMethods, shift.branchId, shift.id, storeOrders]
   );
 
   const effectiveClosingCash =
@@ -392,6 +393,31 @@ export const ZReportPrintPreviewModal: React.FC<ZReportPrintPreviewModalProps> =
                   <div className="flex justify-between">
                     <span>غير مدفوع (معلّق):</span>
                     <span className="tabular-nums font-bold">{formatMoney(zStats.onlineUnpaidTotal)}</span>
+                  </div>
+                )}
+                {zStats.onlineInvoices.length > 0 && (
+                  <div className={paperFormat === 'thermal' ? 'pt-1.5 mt-1 border-t border-dotted border-slate-300 space-y-1' : 'pt-2 mt-2 border-t border-slate-200 divide-y divide-slate-200'}>
+                    {zStats.onlineInvoices.map((inv) => {
+                      const itemsBrief = inv.items
+                        .slice(0, 2)
+                        .map((it) => `${it.productName} ×${it.qty}`)
+                        .join('، ');
+                      return (
+                        <div key={inv.id} className={paperFormat === 'thermal' ? 'flex justify-between gap-2 text-[10px]' : 'py-1.5 flex justify-between gap-3 text-[11px]'}>
+                          <div className="min-w-0">
+                            <span className="font-mono font-bold">{inv.invoiceNumber}</span>
+                            {inv.customerName ? ` — ${inv.customerName}` : ''}
+                            {inv.deliveryDriverName ? ` (سائق: ${inv.deliveryDriverName})` : ''}
+                            {paperFormat === 'a4' && itemsBrief ? (
+                              <span className="block text-[10px] text-slate-500">
+                                {itemsBrief}{inv.items.length > 2 ? ` (+${inv.items.length - 2})` : ''}
+                              </span>
+                            ) : null}
+                          </div>
+                          <span className="tabular-nums font-bold shrink-0">{formatMoney(inv.netTotal)}</span>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

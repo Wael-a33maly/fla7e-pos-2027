@@ -1,6 +1,7 @@
-import { Expense, Invoice, PaymentMethod, TenantSettings } from '../types/pos';
+import { Expense, Invoice, PaymentMethod, StoreOrder, TenantSettings } from '../types/pos';
 import { classifyPaymentMethodType } from './accountingEngine';
 import { isTaxEnabled } from './accountingCore';
+import { isOrderInDriverCustody } from './driverHelpers';
 import { isOnlineInvoicePaid } from './storeHelpers';
 import { resolveInvoiceCategory } from '../services/printTemplates';
 
@@ -97,15 +98,33 @@ export function computeShiftZReportStats(
   invoices: Invoice[],
   paymentMethods: PaymentMethod[],
   expenses: Expense[],
-  settings?: Pick<TenantSettings, 'taxEnabled' | 'taxRate'> | null
+  settings?: Pick<TenantSettings, 'taxEnabled' | 'taxRate'> | null,
+  storeOrders?: StoreOrder[]
 ): ShiftZReportStats {
   const taxEnabled = isTaxEnabled(settings);
+
+  const pendingCustodyOrderIds = new Set<string>();
+  const pendingCustodyInvoiceIds = new Set<string>();
+  if (storeOrders) {
+    for (const o of storeOrders) {
+      if (isOrderInDriverCustody(o)) {
+        pendingCustodyOrderIds.add(o.id);
+        if (o.linkedInvoiceId) pendingCustodyInvoiceIds.add(o.linkedInvoiceId);
+      }
+    }
+  }
+  const isPendingCustodyInvoice = (inv: Invoice) =>
+    Boolean(inv.driverCustodyPending) ||
+    pendingCustodyInvoiceIds.has(inv.id) ||
+    (Boolean(inv.onlineOrderId) && pendingCustodyOrderIds.has(inv.onlineOrderId!));
 
   const shiftInvoices = invoices.filter(
     (i) => i.shiftId === shiftId && i.branchId === branchId && i.status === 'completed'
   );
   const saleInvoices = shiftInvoices.filter((i) => i.type === 'sale');
-  const financialSaleInvoices = saleInvoices.filter(isOnlineInvoicePaid);
+  const financialSaleInvoices = saleInvoices.filter(
+    (i) => !isPendingCustodyInvoice(i) && isOnlineInvoicePaid(i)
+  );
   const returnInvoices = shiftInvoices.filter((i) => i.type === 'return');
   const financialInvoices = [...financialSaleInvoices, ...returnInvoices];
 
@@ -254,8 +273,10 @@ export function computeShiftZReportStats(
   const shiftExpenses = expenses.filter((e) => e.shiftId === shiftId && e.branchId === branchId);
   const shiftExpensesTotal = shiftExpenses.reduce((s, e) => s + e.amount, 0);
 
-  // Online store orders breakdown by status & method (all appear; only paid counted financially)
-  const onlineInvoices = saleInvoices.filter((i) => i.isOnlineOrder);
+  // Online store orders breakdown by status & method (excludes orders pending driver custody settlement)
+  const onlineInvoices = saleInvoices.filter(
+    (i) => i.isOnlineOrder && !isPendingCustodyInvoice(i)
+  );
   const onlineTotal = onlineInvoices.reduce((s, i) => s + i.netTotal, 0);
   const onlinePaidTotal = onlineInvoices
     .filter((i) => i.onlinePaymentStatus === 'paid')

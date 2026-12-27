@@ -75,7 +75,7 @@ import {
   getVariantWarehouseStock,
   resolveBestPosWarehouseForBranch,
 } from '../utils/warehouseHelpers';
-import { isOrderUnpaidOnline } from '../utils/driverHelpers';
+import { isCashStoreOrder, isOrderInDriverCustody, isOrderUnpaidOnline } from '../utils/driverHelpers';
 import { StoreOrderDetailPrintModal } from './store/StoreOrderDetailPrintModal';
 import { computeMarginPercent } from '../utils/businessAnalytics';
 import { publishCustomerDisplay } from '../utils/customerDisplaySync';
@@ -205,6 +205,7 @@ export const PosTerminalView: React.FC = () => {
     storeDrivers,
     acceptAndCompleteOnlineOrder,
     markOnlineOrderPaid,
+    settleDriverCustody,
   } = usePos();
 
   const [showOnlineOrdersModal, setShowOnlineOrdersModal] = useState(false);
@@ -219,7 +220,9 @@ export const PosTerminalView: React.FC = () => {
         (o) =>
           o.branchId === currentBranch.id &&
           o.status !== 'cancelled' &&
-          ((!o.linkedInvoiceId && o.status !== 'completed') || isOrderUnpaidOnline(o, invoices))
+          ((!o.linkedInvoiceId && o.status !== 'completed') ||
+            isOrderUnpaidOnline(o, invoices) ||
+            isOrderInDriverCustody(o))
       ),
     [storeOrders, currentBranch.id, invoices]
   );
@@ -388,18 +391,6 @@ export const PosTerminalView: React.FC = () => {
   const activeShift = useMemo(
     () => shifts.find((s) => s.branchId === currentBranch.id && s.status === 'open' && s.userId === currentUser.id) || null,
     [currentBranch.id, currentUser.id, shifts]
-  );
-
-  const branchOtherOpenShifts = useMemo(
-    () =>
-      shifts.filter(
-        (s) =>
-          s.branchId === currentBranch.id &&
-          s.status === 'open' &&
-          s.userId !== currentUser.id &&
-          canAccessShift(s)
-      ),
-    [canAccessShift, currentBranch.id, currentUser.id, shifts]
   );
 
   const activeShiftExpenses = useMemo(
@@ -1308,6 +1299,7 @@ export const PosTerminalView: React.FC = () => {
         setCreditDueDate('');
         setInvoiceNotes('');
         setInvoiceNotesEn('');
+        setPosMobilePane('products');
         removeStorageKey(cartDraftKey);
       }
     } finally {
@@ -1548,6 +1540,7 @@ export const PosTerminalView: React.FC = () => {
         setInstDownPayment('0');
         setInstCount('12');
         setInstAmount('');
+        setPosMobilePane('products');
         removeStorageKey(cartDraftKey);
       }
     } finally {
@@ -1720,7 +1713,11 @@ export const PosTerminalView: React.FC = () => {
       if (showCustomerDisplay) return setShowCustomerDisplay(false);
       if (showExpenseModal) return setShowExpenseModal(false);
       if (showOnlineOrdersModal) return setShowOnlineOrdersModal(false);
-      if (receiptInvoice) return setReceiptInvoice(null);
+      if (receiptInvoice) {
+        setReceiptInvoice(null);
+        setPosMobilePane('products');
+        return;
+      }
       if (zReportMode) return setZReportMode(null);
       if (inspectingShift) return setInspectingShift(null);
     },
@@ -1973,56 +1970,6 @@ export const PosTerminalView: React.FC = () => {
               {!isOnline && ' (يدعم فتح وردية محلية دون اتصال)'}
             </p>
           </div>
-
-          {branchOtherOpenShifts.length > 0 && (
-            <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/25 p-3.5 space-y-2.5 text-right">
-              <div className="flex items-start gap-2">
-                <Info className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
-                <div className="text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
-                  <strong>توجد وردية مفتوحة حالياً في هذا الفرع لموظف آخر:</strong> نظراً لنظام فصل المستخدمين وعهدة الصندوق، تظل عهدة كل موظف مستقلة عن حسابك ({currentUser.name})، لذا يطلب النظام رصيدك الافتتاحي الخاص عند البيع من حسابك.
-                </div>
-              </div>
-              <div className="space-y-2">
-                {branchOtherOpenShifts.map((other) => (
-                  <div
-                    key={other.id}
-                    className="rounded-lg bg-white/90 dark:bg-slate-900/90 border border-amber-200/80 dark:border-amber-800/50 p-2.5 flex flex-wrap items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                        <Users className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 shrink-0" />
-                        <span className="truncate">{other.userName}</span>
-                        <span className="text-[11px] font-normal text-slate-500 tabular-nums">
-                          (فتحت {formatTimeEn(other.openedAt)})
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums mt-0.5">
-                        الافتتاحي: {formatMoney(other.openingCash)} · المتوقع: {formatMoney(other.expectedCash)}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setInspectingShift({ shift: other, mode: 'view' })}
-                        className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                      >
-                        Z-Report
-                      </button>
-                      {can('shift.close') && (
-                        <button
-                          type="button"
-                          onClick={() => setInspectingShift({ shift: other, mode: 'close' })}
-                          className="px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100"
-                        >
-                          إغلاق ورديته
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
 
           <form
             onSubmit={async (e) => {
@@ -2287,11 +2234,11 @@ export const PosTerminalView: React.FC = () => {
               <span className="inline-flex items-center gap-1">
                 <Clock className="w-3 h-3 text-emerald-600 shrink-0" />
                 <span>الدرج:</span>
-                <strong className="text-teal-700 dark:text-teal-400">{formatMoney(activeShift.expectedCash)}</strong>
+                <strong className="text-teal-700 dark:text-teal-400">{formatMoney(activeShift?.expectedCash ?? 0)}</strong>
               </span>
               <span className="hidden sm:inline mx-1.5 text-slate-300 dark:text-slate-700">|</span>
               <span className="hidden sm:inline">
-                مبيعات: <strong className="text-slate-900 dark:text-slate-100">{formatMoney(activeShift.totalSales)}</strong>
+                مبيعات: <strong className="text-slate-900 dark:text-slate-100">{formatMoney(activeShift?.totalSales ?? 0)}</strong>
               </span>
             </div>
 
@@ -2332,13 +2279,13 @@ export const PosTerminalView: React.FC = () => {
             <div className="hidden xl:flex items-center gap-3 text-xs text-slate-500 tabular-nums px-2">
               <span className="inline-flex items-center gap-1">
                 <Clock className="w-3.5 h-3.5 text-emerald-600" />
-                <span>مبيعات: <strong className="text-slate-900 dark:text-slate-100">{formatMoney(activeShift.totalSales)}</strong></span>
+                <span>مبيعات: <strong className="text-slate-900 dark:text-slate-100">{formatMoney(activeShift?.totalSales ?? 0)}</strong></span>
               </span>
               <span>
-                مصروفات: <strong className="text-rose-600">{formatMoney(activeShift.totalExpenses)}</strong>
+                مصروفات: <strong className="text-rose-600">{formatMoney(activeShift?.totalExpenses ?? 0)}</strong>
               </span>
               <span>
-                بالدرج: <strong className="text-teal-700 dark:text-teal-400">{formatMoney(activeShift.expectedCash)}</strong>
+                بالدرج: <strong className="text-teal-700 dark:text-teal-400">{formatMoney(activeShift?.expectedCash ?? 0)}</strong>
               </span>
             </div>
             <button
@@ -2360,15 +2307,15 @@ export const PosTerminalView: React.FC = () => {
             <div className="grid grid-cols-3 gap-1.5 text-[11px] tabular-nums bg-slate-50 dark:bg-slate-950/60 rounded-lg px-2.5 py-1.5">
               <div>
                 <span className="text-slate-500">مبيعات: </span>
-                <strong className="text-slate-900 dark:text-slate-100">{formatMoney(activeShift.totalSales)}</strong>
+                <strong className="text-slate-900 dark:text-slate-100">{formatMoney(activeShift?.totalSales ?? 0)}</strong>
               </div>
               <div className="text-center">
                 <span className="text-slate-500">مصروف: </span>
-                <strong className="text-rose-600">{formatMoney(activeShift.totalExpenses)}</strong>
+                <strong className="text-rose-600">{formatMoney(activeShift?.totalExpenses ?? 0)}</strong>
               </div>
               <div className="text-left">
                 <span className="text-slate-500">الدرج: </span>
-                <strong className="text-teal-700 dark:text-teal-400">{formatMoney(activeShift.expectedCash)}</strong>
+                <strong className="text-teal-700 dark:text-teal-400">{formatMoney(activeShift?.expectedCash ?? 0)}</strong>
               </div>
             </div>
 
@@ -3578,26 +3525,17 @@ export const PosTerminalView: React.FC = () => {
               </button>
             )}
 
-            <div className="grid grid-cols-2 gap-2">
-              {can('pos.hold') && (
-                <button
-                  onClick={handleHoldCurrentCart}
-                  disabled={cart.length === 0}
-                  title="تعليق الفاتورة (F8)"
-                  className="py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 flex items-center justify-center gap-1.5"
-                >
-                  <PauseCircle className="w-3.5 h-3.5" />
-                  <span>تعليق (F8)</span>
-                </button>
-              )}
+            {can('pos.hold') && (
               <button
-                onClick={() => setActiveTab('labels')}
-                className="py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-center gap-1.5"
+                onClick={handleHoldCurrentCart}
+                disabled={cart.length === 0}
+                title="تعليق الفاتورة (F8)"
+                className="w-full py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 flex items-center justify-center gap-1.5"
               >
-                <Tag className="w-3.5 h-3.5" />
-                <span>طباعة ملصقات</span>
+                <PauseCircle className="w-3.5 h-3.5" />
+                <span>تعليق (F8)</span>
               </button>
-            </div>
+            )}
           </div>
         </div>
       </div>
@@ -4381,12 +4319,15 @@ export const PosTerminalView: React.FC = () => {
         <InstallmentPrintModal
           plan={createdInstallmentPlan}
           initialMode="schedule"
-          onClose={() => setCreatedInstallmentPlan(null)}
+          onClose={() => {
+            setCreatedInstallmentPlan(null);
+            setPosMobilePane('products');
+          }}
         />
       )}
 
       {/* Full Z-Report Modal for Shift Details & Shift Closing */}
-      {zReportMode && (
+      {zReportMode && activeShift && (
         <ZReportModal
           shift={activeShift}
           mode={zReportMode}
@@ -4440,11 +4381,18 @@ export const PosTerminalView: React.FC = () => {
                   </div>
                 )}
               </div>
-              <button onClick={() => setReceiptInvoice(null)} className="text-slate-400 hover:text-slate-600">
+              <button
+                onClick={() => {
+                  setReceiptInvoice(null);
+                  setPosMobilePane('products');
+                }}
+                className="text-slate-400 hover:text-slate-600"
+                aria-label="إغلاق المعاينة"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-4 sm:p-5 bg-slate-100 dark:bg-slate-950 overflow-y-auto print-scroll-area print:bg-white print:p-0">
+            <div className="p-4 sm:p-5 bg-slate-100 dark:bg-slate-950 overflow-x-auto overflow-y-auto print-scroll-area print:bg-white print:p-0">
               <div ref={posReceiptPrintRef}>
                 <InvoicePrintDocument
                   invoice={receiptInvoice}
@@ -4477,15 +4425,6 @@ export const PosTerminalView: React.FC = () => {
                 format={receiptPreviewFormat === 'thermal' ? 'thermal' : 'a4'}
                 notify={notifyToast}
               />
-              <button
-                onClick={() => {
-                  setReceiptInvoice(null);
-                  setActiveTab('labels');
-                }}
-                className="py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold whitespace-nowrap shrink-0"
-              >
-                طباعة ملصقات
-              </button>
             </div>
           </div>
         </div>
@@ -4875,24 +4814,24 @@ export const PosTerminalView: React.FC = () => {
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
                 <div>
                   <div className="text-slate-500">الرصيد الافتتاحي</div>
-                  <div className="font-bold tabular-nums mt-0.5">{formatMoney(activeShift.openingCash)}</div>
+                  <div className="font-bold tabular-nums mt-0.5">{formatMoney(activeShift?.openingCash ?? 0)}</div>
                 </div>
                 <div>
                   <div className="text-slate-500">مبيعات الوردية</div>
                   <div className="font-bold tabular-nums text-teal-700 dark:text-teal-400 mt-0.5">
-                    {formatMoney(activeShift.totalSales)}
+                    {formatMoney(activeShift?.totalSales ?? 0)}
                   </div>
                 </div>
                 <div>
                   <div className="text-slate-500">إجمالي المصروفات</div>
                   <div className="font-bold tabular-nums text-rose-600 mt-0.5">
-                    {formatMoney(activeShift.totalExpenses)}
+                    {formatMoney(activeShift?.totalExpenses ?? 0)}
                   </div>
                 </div>
                 <div>
                   <div className="text-slate-500">المتوقع بالدرج</div>
                   <div className="font-bold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
-                    {formatMoney(activeShift.expectedCash)}
+                    {formatMoney(activeShift?.expectedCash ?? 0)}
                   </div>
                 </div>
               </div>
@@ -5014,7 +4953,7 @@ export const PosTerminalView: React.FC = () => {
               <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
                 <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between font-bold">
                   <span>مصروفات هذه الوردية ({activeShiftExpenses.length})</span>
-                  <span className="tabular-nums text-rose-600">{formatMoney(activeShift.totalExpenses)}</span>
+                  <span className="tabular-nums text-rose-600">{formatMoney(activeShift?.totalExpenses ?? 0)}</span>
                 </div>
                 {activeShiftExpenses.length === 0 ? (
                   <div className="py-6 text-center text-slate-400">لم تُسجّل أي مصروفات في هذه الوردية بعد.</div>
@@ -5107,15 +5046,30 @@ export const PosTerminalView: React.FC = () => {
                   const chosenStatus: StorePaymentStatus = onlineOrderPayStatus[o.id] || o.paymentStatus;
                   const chosenDriver = onlineOrderDriverId[o.id] ?? o.driverId ?? '';
                   const branchDrivers = storeDrivers.filter((d) => d.active && d.branchId === currentBranch.id);
+                  const inCustody = isOrderInDriverCustody(o);
+                  const isCompletedUnderSettlement = o.status === 'completed' && inCustody;
                   return (
                     <div key={o.id} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-3 bg-slate-50/50 dark:bg-slate-950/40">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="font-mono font-extrabold text-sm text-teal-700">{o.orderNumber}</span>
-                            <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800">
-                              {STORE_ORDER_STATUS_LABELS[o.status]}
+                            <span
+                              className={`text-[11px] font-bold px-2 py-0.5 rounded ${
+                                isCompletedUnderSettlement
+                                  ? 'bg-amber-500/20 text-amber-900 dark:text-amber-200'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {isCompletedUnderSettlement
+                                ? 'مكتملة تحت التسوية'
+                                : STORE_ORDER_STATUS_LABELS[o.status]}
                             </span>
+                            {inCustody && o.driverName && (
+                              <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-sky-500/15 text-sky-800 dark:text-sky-200">
+                                عهدة السائق: {o.driverName} · {isCashStoreOrder(o) ? 'نقدي للتسليم' : 'إلكتروني'}
+                              </span>
+                            )}
                           </div>
                           <div className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
                             <strong>{o.customerName}</strong> · <span className="tabular-nums">{o.customerPhone}</span> · {o.fulfillmentType === 'pickup' ? 'استلام من الفرع' : o.zoneName || 'توصيل'}
@@ -5139,33 +5093,41 @@ export const PosTerminalView: React.FC = () => {
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <select
-                            value={chosenStatus}
-                            onChange={(e) =>
-                              setOnlineOrderPayStatus((prev) => ({ ...prev, [o.id]: e.target.value as StorePaymentStatus }))
-                            }
-                            className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
-                          >
-                            <option value="paid">{STORE_PAYMENT_STATUS_LABELS.paid}</option>
-                            <option value="cod">{STORE_PAYMENT_STATUS_LABELS.cod}</option>
-                            <option value="pending">{STORE_PAYMENT_STATUS_LABELS.pending}</option>
-                          </select>
-                          {o.fulfillmentType === 'delivery' && branchDrivers.length > 0 && (
+                          {!isCompletedUnderSettlement && (
                             <select
-                              value={chosenDriver}
+                              value={chosenStatus}
                               onChange={(e) =>
-                                setOnlineOrderDriverId((prev) => ({ ...prev, [o.id]: e.target.value }))
+                                setOnlineOrderPayStatus((prev) => ({ ...prev, [o.id]: e.target.value as StorePaymentStatus }))
                               }
-                              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
                             >
-                              <option value="">بدون سائق</option>
-                              {branchDrivers.map((d) => (
-                                <option key={d.id} value={d.id}>{d.name}</option>
-                              ))}
+                              <option value="paid">{STORE_PAYMENT_STATUS_LABELS.paid}</option>
+                              <option value="cod">{STORE_PAYMENT_STATUS_LABELS.cod}</option>
+                              <option value="pending">{STORE_PAYMENT_STATUS_LABELS.pending}</option>
                             </select>
                           )}
+                          {o.fulfillmentType === 'delivery' && branchDrivers.length > 0 && (
+                            o.status === 'preparing' ? (
+                              <select
+                                value={chosenDriver}
+                                onChange={(e) =>
+                                  setOnlineOrderDriverId((prev) => ({ ...prev, [o.id]: e.target.value }))
+                                }
+                                className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                              >
+                                <option value="">تعيين سائق (التجهيز)...</option>
+                                {branchDrivers.map((d) => (
+                                  <option key={d.id} value={d.id}>{d.name}</option>
+                                ))}
+                              </select>
+                            ) : o.driverName ? (
+                              <span className="inline-flex items-center px-2.5 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                                السائق: {o.driverName}
+                              </span>
+                            ) : null
+                          )}
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
                             onClick={() => setSelectedOnlineOrderId(o.id)}
@@ -5174,10 +5136,49 @@ export const PosTerminalView: React.FC = () => {
                             <Printer className="w-3.5 h-3.5" />
                             <span>تفاصيل / طباعة</span>
                           </button>
-                          {o.linkedInvoiceId ? (
+                          {inCustody && o.driverId ? (
                             <button
                               type="button"
-                              onClick={() => markOnlineOrderPaid(o.id)}
+                              onClick={() => {
+                                const targetShift =
+                                  (o.linkedShiftId
+                                    ? shifts.find(
+                                        (s) =>
+                                          s.id === o.linkedShiftId &&
+                                          s.status === 'open' &&
+                                          s.branchId === o.branchId
+                                      )
+                                    : undefined) ||
+                                  (o.acceptedByUserId
+                                    ? shifts.find(
+                                        (s) =>
+                                          s.status === 'open' &&
+                                          s.branchId === o.branchId &&
+                                          s.userId === o.acceptedByUserId
+                                      )
+                                    : undefined) ||
+                                  activeShift;
+                                if (!targetShift) {
+                                  notifyToast('warning', 'يرجى فتح وردية أولاً لإتمام تسوية عهدة السائق.');
+                                  return;
+                                }
+                                settleDriverCustody(o.driverId!, targetShift.id, [o.id], {
+                                  notes: 'تسوية مباشرة من شاشة البيع (الطلبات الأونلاين)',
+                                });
+                              }}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shadow-xs"
+                            >
+                              <Check className="w-4 h-4" />
+                              <span>
+                                {o.status === 'completed'
+                                  ? 'تسوية العهدة واستلام المبلغ'
+                                  : 'إكمال وتسوية العهدة واستلام المبلغ'}
+                              </span>
+                            </button>
+                          ) : o.linkedInvoiceId ? (
+                            <button
+                              type="button"
+                              onClick={() => markOnlineOrderPaid(o.id, { source: 'admin' })}
                               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shadow-xs"
                             >
                               <Check className="w-4 h-4" />
@@ -5189,13 +5190,16 @@ export const PosTerminalView: React.FC = () => {
                               onClick={() => {
                                 const inv = acceptAndCompleteOnlineOrder(o.id, activeShift.id, {
                                   paymentStatus: chosenStatus,
-                                  driverId: chosenDriver || undefined,
+                                  driverId: o.status === 'preparing' ? chosenDriver || undefined : o.driverId,
+                                  source: 'admin',
                                 });
                                 if (inv) {
                                   notifyToast(
                                     'success',
                                     chosenStatus === 'paid'
-                                      ? `تم قبول وإكمال الطلب ${o.orderNumber} واحتسابه مالياً في ورديتك (${inv.invoiceNumber})`
+                                      ? o.driverId || (o.status === 'preparing' && chosenDriver)
+                                        ? `تم إكمال الطلب ${o.orderNumber} وترحيله إلى عهدة السائق تحت التسوية.`
+                                        : `تم قبول وإكمال الطلب ${o.orderNumber} واحتسابه مالياً في ورديتك (${inv.invoiceNumber})`
                                       : `تم تسجيل الطلب ${o.orderNumber} بالطلبات الأونلاين للوردية — لن يُحتسب مالياً إلا عند الدفع الفعلي.`
                                   );
                                 }
@@ -5208,12 +5212,17 @@ export const PosTerminalView: React.FC = () => {
                           )}
                         </div>
                       </div>
-                      {!o.linkedInvoiceId && chosenStatus !== 'paid' && (
+                      {isCompletedUnderSettlement && (
+                        <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-lg px-2.5 py-1.5">
+                          هذا الطلب مكتمل في عهدة السائق ({o.driverName || 'السائق'}) وتحت التسوية — لن يُدرج في تقرير الوردية (Z-Report) أو الإغلاق حتى تسوية العهدة واستلام المبلغ.
+                        </div>
+                      )}
+                      {!o.linkedInvoiceId && chosenStatus !== 'paid' && !isCompletedUnderSettlement && (
                         <div className="text-[11px] font-semibold text-amber-700 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-lg px-2.5 py-1.5">
                           سيظهر الطلب في بند الطلبات الأونلاين للوردية، ولن يُحتسب مالياً أو بالدرج إلا عند تأكيد الدفع الفعلي.
                         </div>
                       )}
-                      {o.linkedInvoiceId && (
+                      {o.linkedInvoiceId && !inCustody && (
                         <div className="text-[11px] font-semibold text-amber-700 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-lg px-2.5 py-1.5">
                           هذا الطلب مدرج بالوردية ولكنه غير مدفوع بعد — يجب تأكيد الدفع قبل إغلاق الوردية.
                         </div>

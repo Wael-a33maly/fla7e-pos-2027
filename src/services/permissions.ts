@@ -17,7 +17,7 @@ export const ALL_PERMISSIONS: { key: PermissionKey; label: string; group: string
   // نقطة البيع
   { key: 'pos.sell', label: 'البيع في نقطة البيع', group: 'نقطة البيع' },
   { key: 'pos.return', label: 'إصدار مرتجعات المبيعات', group: 'نقطة البيع' },
-  { key: 'pos.discount', label: 'منح خصم على إجمالي الفاتورة', group: 'نقطة البيع' },
+  { key: 'pos.discount', label: 'منح خصم على إجمالي الفاتورة (البيع، المرتجعات، عروض الأسعار)', group: 'نقطة البيع' },
   { key: 'pos.price_override', label: 'تعديل سعر البيع يدوياً داخل السلة', group: 'نقطة البيع' },
   { key: 'pos.hold', label: 'تعليق واسترجاع الفواتير', group: 'نقطة البيع' },
   { key: 'pos.scale', label: 'استخدام الميزان الإلكتروني', group: 'نقطة البيع' },

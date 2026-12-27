@@ -71,6 +71,7 @@ export const QuotationsView: React.FC = () => {
 
   const canViewQuotes = can('quotations.view') || can('quotations.manage') || can('invoice.view');
   const canManageQuotes = can('quotations.manage') || (!isSalesRep && can('pos.sell'));
+  const canDiscount = can('pos.discount');
 
   const storageKey = useMemo(
     () => buildScopedStorageKey('quotations_v1', currentTenant.id),
@@ -270,7 +271,7 @@ export const QuotationsView: React.FC = () => {
     () => Number(items.reduce((s, i) => s + i.qty * i.unitPrice, 0).toFixed(decimals)),
     [decimals, items]
   );
-  const discount = Math.min(subtotal, Math.max(0, Number(discountInput) || 0));
+  const discount = canDiscount ? Math.min(subtotal, Math.max(0, Number(discountInput) || 0)) : 0;
   const taxableBase = Math.max(0, subtotal - discount);
   const tax = taxRate > 0 ? Number(((taxableBase * taxRate) / 100).toFixed(decimals)) : 0;
   const netTotal = Number((taxableBase + tax).toFixed(decimals));
@@ -730,14 +731,23 @@ export const QuotationsView: React.FC = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end pt-2 border-t border-slate-200 dark:border-slate-800">
             <div>
-              <label className="block mb-1 text-slate-500">خصم ({currentTenant.settings.currency})</label>
+              <label className="block mb-1 text-slate-500">
+                خصم ({currentTenant.settings.currency})
+                {!canDiscount && (
+                  <span className="mr-1 text-[10px] text-amber-600 font-semibold">(غير مصرح)</span>
+                )}
+              </label>
               <input
                 type="number"
                 min="0"
                 step="any"
-                value={discountInput}
-                onChange={(e) => setDiscountInput(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums"
+                disabled={!canDiscount}
+                value={canDiscount ? discountInput : '0'}
+                onChange={(e) => {
+                  if (!canDiscount) return;
+                  setDiscountInput(e.target.value);
+                }}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 tabular-nums disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </div>
             <div>

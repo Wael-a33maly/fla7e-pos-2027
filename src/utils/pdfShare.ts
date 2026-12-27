@@ -12,6 +12,12 @@ export type PdfShareOptions = {
   title: string;
   /** Layout preset */
   format?: 'a4' | 'a4-landscape' | 'thermal';
+  /** Optional physical paper size override ('a4' | 'letter') */
+  paperSize?: 'a4' | 'letter';
+  /** Optional 4-side page margins in mm */
+  margins?: { top: number; right: number; bottom: number; left: number };
+  /** Optional thermal roll width in mm (58 or 80) */
+  receiptWidthMm?: number;
   /** Include the electronic review banner at top & footer watermark on PDF pages */
   includeReviewNotice?: boolean;
   /** Optional custom notice text */
@@ -59,11 +65,57 @@ export async function generateElementPdf(
 ): Promise<GeneratedPdfResult> {
   const format = options.format || 'a4';
   const includeNotice = options.includeReviewNotice !== false;
-  const noticeAr = options.reviewNotice || ELECTRONIC_REVIEW_NOTICE_AR;
 
-  // Target capture width in CSS pixels matched to paper aspect
-  const targetWidthPx =
-    format === 'thermal' ? 320 : format === 'a4-landscape' ? 1122 : 794;
+  const ds = typeof document !== 'undefined' ? document.documentElement.dataset : undefined;
+  const resolvedPaperSize: 'a4' | 'letter' =
+    options.paperSize || (ds?.paperSize === 'letter' ? 'letter' : 'a4');
+  const resolvedReceiptMm =
+    options.receiptWidthMm || (ds?.receiptWidth === '58' ? 58 : 80);
+
+  const parseDsMargin = (val: string | undefined, fallback: number) => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.min(45, Math.max(0, n)) : fallback;
+  };
+  const resolvedMargins = options.margins || {
+    top: parseDsMargin(ds?.marginTop, 10),
+    right: parseDsMargin(ds?.marginRight, 10),
+    bottom: parseDsMargin(ds?.marginBottom, 10),
+    left: parseDsMargin(ds?.marginLeft, 10),
+  };
+
+  // Deep clone the printable element
+  const clone = sourceEl.cloneNode(true) as HTMLElement;
+  // Remove elements marked no-print / print:hidden inside the clone
+  clone.querySelectorAll('.no-print, .print\\:hidden').forEach((el) => el.remove());
+
+  const invoiceA4Sheet = clone.classList.contains('invoice-print-a4')
+    ? clone
+    : (clone.querySelector('.invoice-print-a4') as HTMLElement | null);
+  const invoiceThermalSheet = clone.classList.contains('invoice-print-thermal')
+    ? clone
+    : (clone.querySelector('.invoice-print-thermal') as HTMLElement | null);
+
+  const effectivePaperSize: 'a4' | 'letter' =
+    invoiceA4Sheet?.dataset.invoicePaper === 'letter'
+      ? 'letter'
+      : invoiceA4Sheet?.dataset.invoicePaper === 'A4'
+      ? 'a4'
+      : resolvedPaperSize;
+  const effectiveReceiptMm =
+    invoiceThermalSheet?.dataset.invoicePaper === 'thermal-58mm'
+      ? 58
+      : invoiceThermalSheet?.dataset.invoicePaper === 'thermal-80mm'
+      ? 80
+      : resolvedReceiptMm;
+
+  const effectiveTargetWidthPx =
+    format === 'thermal'
+      ? Math.round((effectiveReceiptMm / 80) * 320)
+      : format === 'a4-landscape'
+      ? 1122
+      : effectivePaperSize === 'letter'
+      ? 816
+      : 794;
 
   // Build off-screen wrapper with crisp white paper background
   const host = document.createElement('div');
@@ -71,7 +123,7 @@ export async function generateElementPdf(
   host.style.position = 'fixed';
   host.style.left = '-99999px';
   host.style.top = '0';
-  host.style.width = `${targetWidthPx}px`;
+  host.style.width = `${effectiveTargetWidthPx}px`;
   host.style.backgroundColor = '#ffffff';
   host.style.color = '#0f172a';
   host.style.zIndex = '-1';
@@ -85,25 +137,13 @@ export async function generateElementPdf(
   paper.style.backgroundColor = '#ffffff';
   paper.style.color = '#0f172a';
   paper.style.boxSizing = 'border-box';
-  paper.style.padding = format === 'thermal' ? '12px' : '24px';
+  paper.style.padding =
+    invoiceA4Sheet || invoiceThermalSheet
+      ? '0px'
+      : format === 'thermal'
+      ? '12px'
+      : '24px';
   paper.style.position = 'relative';
-
-  // Ensure electronic review banner at top of captured document
-  if (includeNotice) {
-    const banner = document.createElement('div');
-    banner.style.cssText =
-      'display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px;' +
-      'margin-bottom:14px;padding:7px 12px;border:1.5px dashed #b45309;' +
-      'background:#fffbeb;color:#92400e;border-radius:8px;text-align:center;' +
-      `font-size:${format === 'thermal' ? '10px' : '11.5px'};font-weight:700;line-height:1.4;`;
-    banner.textContent = `${noticeAr}  •  ${ELECTRONIC_REVIEW_NOTICE_EN}`;
-    paper.appendChild(banner);
-  }
-
-  // Deep clone the printable element
-  const clone = sourceEl.cloneNode(true) as HTMLElement;
-  // Remove elements marked no-print / print:hidden inside the clone
-  clone.querySelectorAll('.no-print, .print\\:hidden').forEach((el) => el.remove());
 
   // Normalize clone container so overflow/scroll/dark borders never clip in PDF
   clone.style.maxHeight = 'none';
@@ -115,6 +155,26 @@ export async function generateElementPdf(
   clone.style.boxShadow = 'none';
   clone.style.backgroundColor = '#ffffff';
   clone.style.color = '#0f172a';
+
+  if (invoiceA4Sheet) {
+    // Let jsPDF apply exact configured mm margins cleanly without forcing blank trailing pages
+    invoiceA4Sheet.style.padding = '0px';
+    invoiceA4Sheet.style.border = 'none';
+    invoiceA4Sheet.style.borderRadius = '0px';
+    invoiceA4Sheet.style.boxShadow = 'none';
+    invoiceA4Sheet.style.maxWidth = 'none';
+    invoiceA4Sheet.style.minWidth = '0px';
+    invoiceA4Sheet.style.minHeight = 'auto';
+    invoiceA4Sheet.style.width = '100%';
+  }
+  if (invoiceThermalSheet) {
+    invoiceThermalSheet.style.border = 'none';
+    invoiceThermalSheet.style.borderRadius = '0px';
+    invoiceThermalSheet.style.boxShadow = 'none';
+    invoiceThermalSheet.style.maxWidth = 'none';
+    invoiceThermalSheet.style.width = '100%';
+  }
+
   // Force scrollable tables inside clone to expand fully so columns aren't cut off
   clone.querySelectorAll('.overflow-x-auto, .overflow-y-auto, .print-scroll-area').forEach((node) => {
     const el = node as HTMLElement;
@@ -181,8 +241,8 @@ export async function generateElementPdf(
     const filename = sanitizePdfFilename(options.filename);
 
     if (format === 'thermal') {
-      // Single continuous receipt page sized to exact thermal width (80mm)
-      const mmWidth = 80;
+      // Single continuous receipt page sized to exact thermal width (58mm or 80mm)
+      const mmWidth = effectiveReceiptMm;
       const mmHeight = Math.max(60, (canvas.height * mmWidth) / canvas.width);
       const pdf = new jsPDF({
         orientation: 'portrait',
@@ -197,22 +257,39 @@ export async function generateElementPdf(
       return { blob, file, filename, pageCount: 1 };
     }
 
-    // Standard A4 (portrait or landscape) multi-page clean slicing
+    // Standard A4 / Letter (portrait or landscape) multi-page clean slicing with user margins
     const orientation = format === 'a4-landscape' ? 'landscape' : 'portrait';
     const pdf = new jsPDF({
       orientation,
       unit: 'mm',
-      format: 'a4',
+      format: effectivePaperSize === 'letter' ? 'letter' : 'a4',
       compress: true,
     });
 
+    let effPdfMargins = resolvedMargins;
+    if (invoiceA4Sheet?.dataset.effMargins) {
+      try {
+        const parsed = JSON.parse(invoiceA4Sheet.dataset.effMargins) as Partial<typeof resolvedMargins>;
+        effPdfMargins = {
+          top: Number.isFinite(Number(parsed.top)) ? Math.min(45, Math.max(0, Number(parsed.top))) : resolvedMargins.top,
+          right: Number.isFinite(Number(parsed.right)) ? Math.min(45, Math.max(0, Number(parsed.right))) : resolvedMargins.right,
+          bottom: Number.isFinite(Number(parsed.bottom)) ? Math.min(45, Math.max(0, Number(parsed.bottom))) : resolvedMargins.bottom,
+          left: Number.isFinite(Number(parsed.left)) ? Math.min(45, Math.max(0, Number(parsed.left))) : resolvedMargins.left,
+        };
+      } catch {
+        // Keep resolvedMargins fallback
+      }
+    }
+
     const pageW = pdf.internal.pageSize.getWidth();
     const pageH = pdf.internal.pageSize.getHeight();
-    const marginX = 6;
-    const marginTop = 6;
-    const marginBottom = includeNotice ? 11 : 6;
-    const usableW = pageW - marginX * 2;
-    const usableH = pageH - marginTop - marginBottom;
+    const marginLeft = invoiceA4Sheet ? effPdfMargins.left : 6;
+    const marginRight = invoiceA4Sheet ? effPdfMargins.right : 6;
+    const marginTop = invoiceA4Sheet ? effPdfMargins.top : 6;
+    const baseBottom = invoiceA4Sheet ? effPdfMargins.bottom : 6;
+    const marginBottom = includeNotice ? Math.max(baseBottom, 11) : baseBottom;
+    const usableW = Math.max(40, pageW - marginLeft - marginRight);
+    const usableH = Math.max(40, pageH - marginTop - marginBottom);
 
     // Height of one PDF page in canvas pixels
     const pxPerMm = canvas.width / usableW;
@@ -237,7 +314,7 @@ export async function generateElementPdf(
 
       const sliceMmH = srcH / pxPerMm;
       const imgData = pageCanvas.toDataURL('image/jpeg', 0.92);
-      pdf.addImage(imgData, 'JPEG', marginX, marginTop, usableW, sliceMmH, undefined, 'FAST');
+      pdf.addImage(imgData, 'JPEG', marginLeft, marginTop, usableW, sliceMmH, undefined, 'FAST');
 
       if (includeNotice) {
         pdf.setFontSize(7.5);

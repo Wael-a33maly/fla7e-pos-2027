@@ -12,7 +12,7 @@ export function isOrderUnpaidOnline(order: StoreOrder, invoices: Invoice[]): boo
   if (order.paymentStatus !== 'paid') return true;
   if (order.linkedInvoiceId) {
     const inv = invoices.find((i) => i.id === order.linkedInvoiceId);
-    if (inv && inv.status !== 'voided' && !isOnlineInvoicePaid(inv)) {
+    if (inv && inv.status !== 'voided' && !inv.driverCustodyPending && !isOnlineInvoicePaid(inv)) {
       return true;
     }
   }

@@ -92,6 +92,7 @@ export const SalesReturnView: React.FC = () => {
 
   const canReturn = can('pos.return');
   const canDeleteInv = can('invoice.delete');
+  const canDiscount = can('pos.discount');
   const decimals = currentTenant.settings.decimals ?? 3;
   const lockedUntilDate = currentTenant.settings.accountingPeriodLockDate || '';
   const taxRate = getEffectiveTaxRate(currentTenant.settings);
@@ -477,7 +478,7 @@ export const SalesReturnView: React.FC = () => {
       ),
     [decimals, draftItems]
   );
-  const discount = Math.min(subtotal, Math.max(0, parseFloat(discountInput) || 0));
+  const discount = canDiscount ? Math.min(subtotal, Math.max(0, parseFloat(discountInput) || 0)) : 0;
   const taxableBase = Math.max(0, subtotal - discount);
   const tax = Number(((taxableBase * taxRate) / 100).toFixed(decimals));
   const netTotal = Number((taxableBase + tax).toFixed(decimals));
@@ -1102,14 +1103,23 @@ export const SalesReturnView: React.FC = () => {
                   <strong className="tabular-nums">{formatMoney(subtotal)}</strong>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-slate-500">الخصم</span>
+                  <span className="text-slate-500">
+                    الخصم
+                    {!canDiscount && (
+                      <span className="block text-[10px] text-amber-600 font-semibold">غير مصرح لحسابك</span>
+                    )}
+                  </span>
                   <input
                     type="number"
                     min={0}
                     step="any"
-                    value={discountInput}
-                    onChange={(e) => setDiscountInput(e.target.value)}
-                    className="w-28 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-left tabular-nums"
+                    disabled={!canDiscount}
+                    value={canDiscount ? discountInput : '0'}
+                    onChange={(e) => {
+                      if (!canDiscount) return;
+                      setDiscountInput(e.target.value);
+                    }}
+                    className="w-28 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-left tabular-nums disabled:opacity-50 disabled:cursor-not-allowed"
                   />
                 </div>
                 {taxRate > 0 && (

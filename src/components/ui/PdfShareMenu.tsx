@@ -16,9 +16,10 @@ import {
   sharePdfViaEmail,
   sharePdfViaWhatsApp,
   withElectronicReviewNotice,
+  type GeneratedPdfResult,
   type PdfShareOptions,
 } from '../../utils/pdfShare';
-import { copyTextToClipboard } from '../../utils/shareDocument';
+import { buildWhatsAppShareUrl, copyTextToClipboard } from '../../utils/shareDocument';
 
 interface PdfShareMenuProps {
   /** Ref pointing to the exact printable DOM element to convert to PDF */
@@ -35,6 +36,8 @@ interface PdfShareMenuProps {
   email?: string;
   /** Paper layout format */
   format?: PdfShareOptions['format'];
+  /** Optional custom PDF generator (e.g., row-aware paginated A4 statement PDF) */
+  customGeneratePdf?: () => Promise<GeneratedPdfResult>;
   /** Optional custom button label */
   label?: string;
   /** Compact icon/text styling */
@@ -53,6 +56,7 @@ export const PdfShareMenu: React.FC<PdfShareMenuProps> = ({
   phone,
   email,
   format = 'a4',
+  customGeneratePdf,
   label = 'مشاركة PDF',
   compact = false,
   className = '',
@@ -147,9 +151,9 @@ export const PdfShareMenu: React.FC<PdfShareMenuProps> = ({
     return el;
   };
 
-  const runAction = async (actionKey: string, fn: (el: HTMLElement) => Promise<void>) => {
-    const el = ensureElement();
-    if (!el) return;
+  const runAction = async (actionKey: string, fn: (el: HTMLElement | null) => Promise<void>) => {
+    const el = customGeneratePdf ? targetRef.current : ensureElement();
+    if (!customGeneratePdf && !el) return;
     setBusyAction(actionKey);
     try {
       await fn(el);
@@ -160,6 +164,41 @@ export const PdfShareMenu: React.FC<PdfShareMenuProps> = ({
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleNativeCustomShare = async (result: GeneratedPdfResult) => {
+    const textWithNotice = withElectronicReviewNotice(shareText);
+    const nav = navigator as Navigator & {
+      canShare?: (data?: ShareData) => boolean;
+      share?: (data?: ShareData) => Promise<void>;
+    };
+    const canShareFile =
+      typeof nav.share === 'function' &&
+      typeof nav.canShare === 'function' &&
+      (() => {
+        try {
+          return nav.canShare({ files: [result.file] });
+        } catch {
+          return false;
+        }
+      })();
+    if (canShareFile) {
+      try {
+        await nav.share({ title, text: textWithNotice, files: [result.file] });
+        notify?.('success', 'تمت مشاركة ملف PDF بنجاح (نسخة إلكترونية للمراجعة فقط).');
+        return;
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+      }
+    }
+    downloadPdfBlob(result.blob, result.filename);
+    const copied = await copyTextToClipboard(textWithNotice);
+    notify?.(
+      'success',
+      copied
+        ? `تم تنزيل ملف PDF (${result.filename}) ونسخ ملخص المستند لمشاركته فوراً.`
+        : `تم تنزيل ملف PDF (${result.filename}) بنجاح (نسخة إلكترونية للمراجعة فقط).`
+    );
   };
 
   const opts: PdfShareOptions = {
@@ -181,7 +220,7 @@ export const PdfShareMenu: React.FC<PdfShareMenuProps> = ({
         className={`inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 font-semibold whitespace-nowrap shrink-0 disabled:opacity-60 transition-colors ${
           compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3 py-2 text-xs'
         } ${className}`}
-        title="تصدير ومشاركة نسخة PDF مطابقة للمطبوع (نسخة إلكترونية للمراجعة فقط)"
+        title="تصدير ومشاركة نسخة PDF احترافية (نسخة إلكترونية للمراجعة فقط)"
       >
         {isBusy ? (
           <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
@@ -213,7 +252,9 @@ export const PdfShareMenu: React.FC<PdfShareMenuProps> = ({
             <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 bg-amber-50/70 dark:bg-amber-950/30 text-[11px] font-semibold text-amber-900 dark:text-amber-200 leading-snug sticky top-0">
               نسخة إلكترونية للمراجعة فقط
               <span className="block text-[10px] font-normal text-amber-800/80 dark:text-amber-300/80">
-                ملف PDF مطابق للشكل المطبوع وموسوم كنسخة مراجعة
+                {customGeneratePdf
+                  ? 'ملف PDF رسمي A4 متعدد الصفحات (دون قص الصفوف)'
+                  : 'ملف PDF مطابق للشكل المطبوع وموسوم كنسخة مراجعة'}
               </span>
             </div>
 
@@ -223,7 +264,9 @@ export const PdfShareMenu: React.FC<PdfShareMenuProps> = ({
                 disabled={isBusy}
                 onClick={() =>
                   runAction('download', async (el) => {
-                    const res = await generateElementPdf(el, opts);
+                    const res = customGeneratePdf
+                      ? await customGeneratePdf()
+                      : await generateElementPdf(el!, opts);
                     downloadPdfBlob(res.blob, res.filename);
                     notify?.('success', `تم تنزيل ${res.filename} (${res.pageCount} صفحة) — نسخة إلكترونية للمراجعة فقط.`);
                   })
@@ -233,7 +276,9 @@ export const PdfShareMenu: React.FC<PdfShareMenuProps> = ({
                 <FileDown className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
                 <div>
                   <div>تنزيل ملف PDF</div>
-                  <div className="text-[10px] font-normal text-slate-500">حفظ مطابق للمستند المطبوع</div>
+                  <div className="text-[10px] font-normal text-slate-500">
+                    {customGeneratePdf ? 'مستند A4 رسمي منسّق بالصفحات' : 'حفظ مطابق للمستند المطبوع'}
+                  </div>
                 </div>
               </button>
 
@@ -242,12 +287,17 @@ export const PdfShareMenu: React.FC<PdfShareMenuProps> = ({
                 disabled={isBusy}
                 onClick={() =>
                   runAction('native', async (el) => {
-                    await sharePdfDocument({
-                      sourceEl: el,
-                      options: opts,
-                      shareText,
-                      notify,
-                    });
+                    if (customGeneratePdf) {
+                      const res = await customGeneratePdf();
+                      await handleNativeCustomShare(res);
+                    } else {
+                      await sharePdfDocument({
+                        sourceEl: el!,
+                        options: opts,
+                        shareText,
+                        notify,
+                      });
+                    }
                   })
                 }
                 className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-right font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
@@ -264,13 +314,27 @@ export const PdfShareMenu: React.FC<PdfShareMenuProps> = ({
                 disabled={isBusy}
                 onClick={() =>
                   runAction('whatsapp', async (el) => {
-                    await sharePdfViaWhatsApp({
-                      sourceEl: el,
-                      options: opts,
-                      shareText,
-                      phone,
-                      notify,
-                    });
+                    if (customGeneratePdf) {
+                      const textWithNotice = withElectronicReviewNotice(shareText);
+                      const res = await customGeneratePdf();
+                      downloadPdfBlob(res.blob, res.filename);
+                      const a = document.createElement('a');
+                      a.href = buildWhatsAppShareUrl(phone, textWithNotice);
+                      a.target = '_blank';
+                      a.rel = 'noopener noreferrer';
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                      notify?.('info', `تم تنزيل ${res.filename} — يرجى إرفاقه في رسالة واتساب المفتوحة.`);
+                    } else {
+                      await sharePdfViaWhatsApp({
+                        sourceEl: el!,
+                        options: opts,
+                        shareText,
+                        phone,
+                        notify,
+                      });
+                    }
                   })
                 }
                 className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-right font-semibold text-slate-700 dark:text-slate-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50"
@@ -287,13 +351,29 @@ export const PdfShareMenu: React.FC<PdfShareMenuProps> = ({
                 disabled={isBusy}
                 onClick={() =>
                   runAction('email', async (el) => {
-                    await sharePdfViaEmail({
-                      sourceEl: el,
-                      options: opts,
-                      shareText,
-                      email,
-                      notify,
-                    });
+                    if (customGeneratePdf) {
+                      const textWithNotice = withElectronicReviewNotice(shareText);
+                      const res = await customGeneratePdf();
+                      downloadPdfBlob(res.blob, res.filename);
+                      const mailto = `mailto:${encodeURIComponent(email || '')}?subject=${encodeURIComponent(
+                        `${title} — نسخة إلكترونية للمراجعة فقط`
+                      )}&body=${encodeURIComponent(textWithNotice)}`;
+                      const a = document.createElement('a');
+                      a.href = mailto;
+                      a.rel = 'noopener noreferrer';
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                      notify?.('info', `تم تنزيل ${res.filename} — يرجى إرفاقه بالبريد الإلكتروني.`);
+                    } else {
+                      await sharePdfViaEmail({
+                        sourceEl: el!,
+                        options: opts,
+                        shareText,
+                        email,
+                        notify,
+                      });
+                    }
                   })
                 }
                 className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-right font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"

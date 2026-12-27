@@ -329,7 +329,7 @@ export const AccountingView: React.FC = () => {
     currentBranch,
     isSuperAdmin,
     activeFiscalArchiveId,
-    switchFiscalArchive,
+    logout,
     isBranchManager,
     can,
     canAccessRecord,
@@ -1885,7 +1885,8 @@ export const AccountingView: React.FC = () => {
 
   return (
     <div className="space-y-5">
-      {/* Print Header */}
+      {/* Print Header (hidden on customer statement tab since FormalAccountStatement has its own official A4 letterhead) */}
+      {viewTab !== 'analytical_customers' && viewTab !== 'analytical' && (
       <div className="hidden print:block border-b border-slate-300 pb-3 mb-4 text-xs">
         <CompanyDocumentHeader
           tenant={currentTenant}
@@ -1898,6 +1899,7 @@ export const AccountingView: React.FC = () => {
           subtitle={`النظام المحاسبي المتكامل — ${VIEW_PAGE_HEADERS[viewTab].title}`}
         />
       </div>
+      )}
 
       {/* Header — Standalone per page */}
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
@@ -3055,7 +3057,7 @@ export const AccountingView: React.FC = () => {
          ========================================================= */}
       {(viewTab === 'analytical_customers' || viewTab === 'analytical') && canAnalytical && (
         <div className="space-y-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden no-print">
             <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <span className="font-bold text-sm">دفتر الأستاذ التحليلي للعملاء (الذمم المدينة)</span>
               <span className="text-xs text-slate-500 tabular-nums">
@@ -4629,16 +4631,26 @@ export const AccountingView: React.FC = () => {
           branchFilter={effectiveBranchFilter}
           isSuperAdmin={isSuperAdmin}
           activeFiscalArchiveId={activeFiscalArchiveId}
-          onOpenArchive={(archiveId) => {
-            void switchFiscalArchive(archiveId);
+          onOpenArchive={(_archiveId) => {
+            notifyToast(
+              'info',
+              'سيتم تسجيل الخروج الآن. اختر تبويب السنة المالية المغلقة من شاشة الدخول وأعد إدخال كلمة المرور أو رمز PIN.'
+            );
+            window.setTimeout(() => {
+              logout();
+            }, 350);
           }}
           formatMoney={formatMoney}
           getAuthHeaders={getAuthHeaders}
           notifyToast={notifyToast}
           onRolloverCompleted={() => {
+            notifyToast(
+              'success',
+              'تم تدوير السنة المالية بنجاح. يرجى إعادة تسجيل الدخول لاختيار السنة الحالية أو السنة المغلقة.'
+            );
             window.setTimeout(() => {
-              window.location.reload();
-            }, 600);
+              logout();
+            }, 900);
           }}
         />
       )}

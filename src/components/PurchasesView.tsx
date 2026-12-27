@@ -16,6 +16,7 @@ import {
   Printer,
   RotateCcw,
   Search,
+  Tag,
   Trash2,
   User,
   X,
@@ -30,6 +31,7 @@ import { CameraBarcodeModal } from './CameraBarcodeModal';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import { printDocument } from '../utils/print';
 import { PurchaseOrdersPanel } from './purchases/PurchaseOrdersPanel';
+import { PurchaseLabelsPrintModal } from './purchases/PurchaseLabelsPrintModal';
 import { ProductScanInput, ProductScanOption } from './ui/ProductScanInput';
 import { SearchableOption, SearchablePicker } from './ui/SearchablePicker';
 import { PdfShareMenu } from './ui/PdfShareMenu';
@@ -109,6 +111,7 @@ export const PurchasesView: React.FC = () => {
   const [cameraOpen, setCameraOpen] = useState(false);
   const [pendingPrintAfterSave, setPendingPrintAfterSave] = useState(false);
   const printAfterSaveRef = useRef(false);
+  const [labelPrintPurchase, setLabelPrintPurchase] = useState<PurchaseInvoice | null>(null);
 
   // Sync activeViewTab from sidebar / command palette navigation
   useEffect(() => {
@@ -1898,6 +1901,16 @@ export const PurchasesView: React.FC = () => {
                 format="a4"
                 notify={notifyToast}
               />
+              {previewPurchase.type === 'purchase' && (
+                <button
+                  type="button"
+                  onClick={() => setLabelPrintPurchase(previewPurchase)}
+                  className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white dark:text-slate-900 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Tag className="w-3.5 h-3.5" />
+                  <span>طباعة ملصقات الأصناف ({previewPurchase.items.reduce((s, it) => s + Math.max(0, Math.round(Number(it.qty || 0))), 0)})</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() =>
@@ -1930,6 +1943,12 @@ export const PurchasesView: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+      {labelPrintPurchase && (
+        <PurchaseLabelsPrintModal
+          purchase={labelPrintPurchase}
+          onClose={() => setLabelPrintPurchase(null)}
+        />
       )}
       {cameraOpen && (
         <CameraBarcodeModal

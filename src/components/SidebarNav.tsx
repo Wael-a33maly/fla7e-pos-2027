@@ -102,6 +102,25 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
     children: [
       { id: 'dashboard', tab: 'dashboard', label: 'لوحة التحكم', keywords: 'home main الرئيسية', icon: LayoutDashboard },
       { id: 'pos', tab: 'pos', label: 'شاشة البيع POS', keywords: 'pos sale sell بيع كاشير', icon: ShoppingCart, permission: 'pos.sell' },
+      {
+        id: 'sales_invoices_create',
+        tab: 'sales',
+        subTab: 'create',
+        isDefaultForTab: true,
+        label: 'المبيعات',
+        keywords: 'sales invoice فاتورة مبيعات بيع جديد خارج الكاشير',
+        icon: FilePlus2,
+        permission: 'pos.sell',
+      },
+      {
+        id: 'sales_customer_statement',
+        tab: 'accounting',
+        subTab: 'analytical_customers',
+        label: 'كشف حساب العميل',
+        keywords: 'customer statement كشف حساب العميل عميل مديونية ارصدة عملاء',
+        icon: FileText,
+        permission: 'accounting.analytical',
+      },
     ],
   },
   {
@@ -1037,11 +1056,12 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
       },
       {
         id: 'sys_print_templates',
-        tab: 'print_templates',
-        label: 'قوالب الطباعة',
-        keywords: 'print template قالب طباعة فاتورة',
+        tab: 'settings',
+        subTab: 'printing',
+        label: 'قوالب طباعة الفواتير والهوامش',
+        keywords: 'print template قالب طباعة فاتورة هوامش ورق',
         icon: FileText,
-        permission: 'settings.print_templates',
+        anyPermissions: ['settings.print_templates', 'settings.invoicing', 'settings.manage'],
       },
     ],
   },
@@ -1134,10 +1154,10 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
             id: 'set_printing',
             tab: 'settings',
             subTab: 'printing',
-            label: 'الفواتير والورق والهوامش',
-            keywords: 'printing paper margins ورق هوامش طباعة فاتورة',
+            label: 'الفواتير وقوالب الطباعة والهوامش',
+            keywords: 'printing paper margins templates ورق هوامش طباعة فاتورة قوالب',
             icon: Printer,
-            anyPermissions: ['settings.invoicing', 'settings.manage'],
+            anyPermissions: ['settings.invoicing', 'settings.print_templates', 'settings.manage'],
           },
           {
             id: 'set_pos_sales',
@@ -1243,6 +1263,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     const parsed = readStorageJson<unknown>(pinsStorageKey, []);
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
   });
+  const [preferredLeafId, setPreferredLeafId] = useState<string | null>(null);
 
   useEffect(() => {
     const parsed = readStorageJson<unknown>(pinsStorageKey, []);
@@ -1464,10 +1485,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     pos_ops: true,
   }));
 
-  const isLeafActive = (item: TreeLeafItem): boolean => {
-    if (item.children && item.children.length > 0) {
-      return item.children.some((sub) => isLeafActive(sub));
-    }
+  const doesLeafMatchRoute = (item: TreeLeafItem): boolean => {
     const matchesTab =
       item.tab === activeTab || (item.tab === 'warehouse_report' && activeTab === 'inventory_report');
     if (!matchesTab) return false;
@@ -1478,6 +1496,25 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       return activeSubTab === item.subTab;
     }
     return Boolean(item.isDefaultForTab);
+  };
+
+  const preferredMatchesActiveRoute = useMemo(() => {
+    if (!preferredLeafId) return null;
+    const match = flatLeaves.find(
+      (entry) => entry.item.id === preferredLeafId && doesLeafMatchRoute(entry.item)
+    );
+    return match ? preferredLeafId : null;
+  }, [activeSubTab, activeTab, flatLeaves, preferredLeafId]);
+
+  const isLeafActive = (item: TreeLeafItem): boolean => {
+    if (item.children && item.children.length > 0) {
+      return item.children.some((sub) => isLeafActive(sub));
+    }
+    if (!doesLeafMatchRoute(item)) return false;
+    if (preferredMatchesActiveRoute) {
+      return item.id === preferredMatchesActiveRoute;
+    }
+    return true;
   };
 
   // Auto-open strictly the active route's ancestor chain (collapsing other top-level groups)
@@ -1502,7 +1539,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         return next;
       });
     }
-  }, [activeSubTab, activeTab, visibleCategories]);
+  }, [activeSubTab, activeTab, preferredMatchesActiveRoute, visibleCategories]);
 
   const findSiblingIds = (targetId: string): string[] | null => {
     if (visibleCategories.some((g) => g.id === targetId)) {
@@ -1808,6 +1845,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                         if (item.tab === 'pos') void import('./PosTerminalView');
                       }}
                       onClick={() => {
+                        setPreferredLeafId(item.id);
                         navigateTo(item.tab, item.subTab ?? null);
                         setSearchQuery('');
                         onCloseMobile();
@@ -1881,6 +1919,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                           if (item.tab === 'pos') void import('./PosTerminalView');
                         }}
                         onClick={() => {
+                          setPreferredLeafId(item.id);
                           navigateTo(item.tab, item.subTab ?? null);
                           onCloseMobile();
                         }}
@@ -2030,6 +2069,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                         if (item.tab === 'pos') void import('./PosTerminalView');
                       }}
                       onClick={() => {
+                        setPreferredLeafId(item.id);
                         navigateTo(item.tab, item.subTab ?? null);
                         onCloseMobile();
                       }}

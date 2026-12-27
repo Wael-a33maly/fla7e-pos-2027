@@ -54,6 +54,7 @@ import {
 import { printDocument } from '../utils/print';
 import { FulfillmentBoardPanel } from './store/FulfillmentBoardPanel';
 import { StoreOrderDetailPrintModal } from './store/StoreOrderDetailPrintModal';
+import { OpenShiftPromptModal } from './store/OpenShiftPromptModal';
 
 type StoreAdminTab =
   | 'orders'
@@ -142,6 +143,11 @@ export const StoreAdminView: React.FC = () => {
   const [orderBranchFilter, setOrderBranchFilter] = useState<string>('all');
   const [orderSearch, setOrderSearch] = useState('');
   const [selectedOrder, setSelectedOrder] = useState<StoreOrder | null>(null);
+  const [tableShiftPrompt, setTableShiftPrompt] = useState<{
+    branchId: string;
+    branchName?: string;
+    actionLabel?: string;
+  } | null>(null);
 
   const filteredOrders = useMemo(() => {
     return storeOrders
@@ -173,7 +179,7 @@ export const StoreAdminView: React.FC = () => {
     () =>
       shifts.find(
         (s) => s.status === 'open' && s.branchId === currentBranch.id && s.userId === currentUser.id
-      ) || shifts.find((s) => s.status === 'open' && s.branchId === currentBranch.id),
+      ) || null,
     [shifts, currentBranch.id, currentUser.id]
   );
 
@@ -1013,16 +1019,44 @@ export const StoreAdminView: React.FC = () => {
                           <td className="px-3 py-2.5 font-extrabold tabular-nums">{formatMoney(o.netTotal)}</td>
                           <td className="px-3 py-2.5">
                             {o.fulfillmentType === 'delivery' ? (
-                              <select
-                                value={o.driverId || ''}
-                                onChange={(e) => updateStoreOrderStatus(o.id, o.status, e.target.value || undefined)}
-                                className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px]"
-                              >
-                                <option value="">تعيين سائق...</option>
-                                {branchDrivers.map((d) => (
-                                  <option key={d.id} value={d.id}>{d.name}</option>
-                                ))}
-                              </select>
+                              o.status === 'preparing' ? (
+                                <select
+                                  value={o.driverId || ''}
+                                  onChange={(e) =>
+                                    updateStoreOrderStatus(o.id, o.status, e.target.value || '', {
+                                      source: 'admin',
+                                    })
+                                  }
+                                  className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px]"
+                                >
+                                  <option value="">تعيين سائق...</option>
+                                  {branchDrivers.map((d) => (
+                                    <option key={d.id} value={d.id}>{d.name}</option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <div className="space-y-0.5">
+                                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                                    {o.driverName ||
+                                      (o.status === 'new' || o.status === 'accepted'
+                                        ? 'يُعيّن بالتجهيز / قبول السائق'
+                                        : 'لم يُعيّن')}
+                                  </span>
+                                  {o.status === 'completed' && o.paymentStatus === 'paid' && o.driverId && (
+                                    <div>
+                                      <span
+                                        className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                          o.driverSettledAt
+                                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                            : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                        }`}
+                                      >
+                                        {o.driverSettledAt ? 'تمت التسوية' : 'في عهدة السائق'}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              )
                             ) : (
                               <span className="text-slate-400">—</span>
                             )}
@@ -1030,7 +1064,47 @@ export const StoreAdminView: React.FC = () => {
                           <td className="px-3 py-2.5">
                             <select
                               value={o.status}
-                              onChange={(e) => updateStoreOrderStatus(o.id, e.target.value as StoreOrderStatus, o.driverId)}
+                              onChange={(e) => {
+                                const nextStatus = e.target.value as StoreOrderStatus;
+                                const myOpenShift = shifts.find(
+                                  (s) =>
+                                    s.status === 'open' &&
+                                    s.branchId === o.branchId &&
+                                    s.userId === currentUser.id
+                                );
+                                const targetOrderShift = o.linkedShiftId
+                                  ? shifts.find(
+                                      (s) =>
+                                        s.id === o.linkedShiftId &&
+                                        s.status === 'open' &&
+                                        s.branchId === o.branchId
+                                    )
+                                  : o.acceptedByUserId
+                                  ? shifts.find(
+                                      (s) =>
+                                        s.status === 'open' &&
+                                        s.branchId === o.branchId &&
+                                        s.userId === o.acceptedByUserId
+                                    )
+                                  : myOpenShift;
+                                if (
+                                  (o.status === 'new' &&
+                                    nextStatus !== 'new' &&
+                                    nextStatus !== 'cancelled' &&
+                                    !myOpenShift) ||
+                                  (nextStatus === 'completed' && !o.linkedInvoiceId && !targetOrderShift)
+                                ) {
+                                  setTableShiftPrompt({
+                                    branchId: o.branchId,
+                                    branchName: o.branchName,
+                                    actionLabel: `تحديث الطلب ${o.orderNumber}`,
+                                  });
+                                  return;
+                                }
+                                updateStoreOrderStatus(o.id, nextStatus, o.driverId, {
+                                  source: 'admin',
+                                });
+                              }}
                               className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-bold"
                             >
                               {Object.entries(STORE_ORDER_STATUS_LABELS).map(([k, label]) => (
@@ -1050,19 +1124,20 @@ export const StoreAdminView: React.FC = () => {
                               {o.paymentStatus !== 'paid' && o.status !== 'cancelled' && (
                                 <button
                                   type="button"
-                                  onClick={() => markOnlineOrderPaid(o.id)}
+                                  onClick={() => markOnlineOrderPaid(o.id, { source: 'admin' })}
                                   className="px-2 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold"
                                 >
                                   تأكيد الدفع
                                 </button>
                               )}
-                              {!o.linkedInvoiceId && o.status !== 'cancelled' && openShiftForCurrentUser && (
+                              {!o.linkedInvoiceId && o.status !== 'cancelled' && openShiftForCurrentUser && openShiftForCurrentUser.branchId === o.branchId && (
                                 <button
                                   type="button"
                                   onClick={() => {
                                     const inv = acceptAndCompleteOnlineOrder(o.id, openShiftForCurrentUser.id, {
                                       paymentStatus: o.paymentStatus,
                                       driverId: o.driverId,
+                                      source: 'admin',
                                     });
                                     if (inv) {
                                       notifyToast(
@@ -1088,6 +1163,14 @@ export const StoreAdminView: React.FC = () => {
               </div>
             )}
           </div>
+          {tableShiftPrompt && (
+            <OpenShiftPromptModal
+              branchId={tableShiftPrompt.branchId}
+              branchName={tableShiftPrompt.branchName}
+              actionLabel={tableShiftPrompt.actionLabel}
+              onClose={() => setTableShiftPrompt(null)}
+            />
+          )}
         </div>
       )}
 

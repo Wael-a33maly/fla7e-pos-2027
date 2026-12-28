@@ -1,5 +1,3 @@
-import { toCanvas } from 'html-to-image';
-import { jsPDF } from 'jspdf';
 import { buildWhatsAppShareUrl, copyTextToClipboard } from './shareDocument';
 
 export const ELECTRONIC_REVIEW_NOTICE_AR = 'نسخة إلكترونية للمراجعة فقط — لا تُعد مستنداً مالياً معتمداً بدون توقيع أو ختم';
@@ -63,6 +61,10 @@ export async function generateElementPdf(
   sourceEl: HTMLElement,
   options: PdfShareOptions
 ): Promise<GeneratedPdfResult> {
+  const [{ toCanvas }, { jsPDF }] = await Promise.all([
+    import('html-to-image'),
+    import('jspdf'),
+  ]);
   const format = options.format || 'a4';
   const includeNotice = options.includeReviewNotice !== false;
 

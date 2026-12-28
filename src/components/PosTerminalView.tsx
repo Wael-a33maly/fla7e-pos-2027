@@ -20,6 +20,7 @@ import {
   Maximize2,
   Minimize2,
   Monitor,
+  Package,
   PauseCircle,
   Plus,
   Printer,
@@ -99,6 +100,36 @@ import {
   removeStorageKey,
   writeStorageJson,
 } from '../utils/storage';
+
+const PosProductThumb: React.FC<{
+  src?: string;
+  alt: string;
+  imgClassName?: string;
+  fallback: React.ReactNode;
+}> = ({ src, alt, imgClassName = 'w-full h-full object-cover', fallback }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+  const trimmedSrc = (src || '').trim();
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [trimmedSrc]);
+
+  if (!trimmedSrc || imgFailed) {
+    return <>{fallback}</>;
+  }
+
+  return (
+    <img
+      src={trimmedSrc}
+      alt={alt}
+      referrerPolicy="no-referrer"
+      loading="lazy"
+      decoding="async"
+      onError={() => setImgFailed(true)}
+      className={imgClassName}
+    />
+  );
+};
 
 interface PersistedCartDraft {
   items: Array<{
@@ -3016,20 +3047,17 @@ export const PosTerminalView: React.FC = () => {
                               <span>ميزان</span>
                             </span>
                           )}
-                          {product.imageUrl ? (
-                            <img
-                              src={product.imageUrl}
-                              alt={product.name}
-                              referrerPolicy="no-referrer"
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                            />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center text-slate-400 text-[11px] font-semibold px-1.5 text-center leading-tight">
-                              {product.name}
-                            </div>
-                          )}
+                          <PosProductThumb
+                            src={product.imageUrl}
+                            alt={product.name}
+                            imgClassName="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                            fallback={
+                              <div className="w-full h-full flex flex-col items-center justify-center gap-0.5 text-slate-400 text-[11px] font-semibold px-1.5 text-center leading-tight">
+                                <Package className="w-4 h-4 opacity-70" />
+                                <span className="line-clamp-1">{product.name}</span>
+                              </div>
+                            }
+                          />
                         </div>
                         <div className="p-2 space-y-1 w-full">
                           <div className="text-[11px] font-bold text-slate-900 dark:text-slate-100 line-clamp-1 leading-tight">
@@ -3217,18 +3245,16 @@ export const PosTerminalView: React.FC = () => {
                     }`}
                   >
                     <div className="w-10 h-10 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 shrink-0 flex items-center justify-center">
-                      {line.product.imageUrl ? (
-                        <img
-                          src={line.product.imageUrl}
-                          alt={line.product.name}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                          {line.product.name.slice(0, 2)}
-                        </span>
-                      )}
+                      <PosProductThumb
+                        src={line.product.imageUrl}
+                        alt={line.product.name}
+                        imgClassName="w-full h-full object-cover"
+                        fallback={
+                          <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                            {line.product.name.slice(0, 2)}
+                          </span>
+                        }
+                      />
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="font-bold text-slate-900 dark:text-slate-100 truncate flex items-center gap-1">

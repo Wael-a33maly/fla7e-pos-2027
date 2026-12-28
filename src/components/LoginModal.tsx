@@ -112,12 +112,18 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
   };
 
   const completeLogin = useCallback(
-    (userId: string, displayName: string, serverSessionId?: string, archiveId?: string | null) => {
+    (
+      userId: string,
+      displayName: string,
+      serverSessionId?: string,
+      archiveId?: string | null,
+      refreshToken?: string
+    ) => {
       setVerifiedName(displayName);
       setError('');
       setFailedAttempts(0);
       window.setTimeout(() => {
-        login(userId, serverSessionId, archiveId ?? null);
+        login(userId, serverSessionId, archiveId ?? null, refreshToken);
         onSuccess();
       }, 260);
     },
@@ -149,7 +155,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
             : 'متصفح';
           const res = await fetch('/api/v1/auth/verify-pin', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'fetch',
+            },
             body: JSON.stringify({
               tenantId: currentTenant.id,
               userId: chosenUserId,
@@ -171,6 +181,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
             candidates?: CandidateUser[];
             user?: { id: string; name: string; role?: RoleKey; authMode?: UserAuthMode };
             session?: { sessionId?: string; fiscalArchiveId?: string | null };
+            refreshToken?: string;
           } | null;
 
           if (!res.ok || !data?.success) {
@@ -210,7 +221,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onSuccess }) => {
               data.user.id,
               data.user.name,
               data.session?.sessionId,
-              data.session?.fiscalArchiveId ?? selectedArchiveId
+              data.session?.fiscalArchiveId ?? selectedArchiveId,
+              data.refreshToken
             );
             return;
           }

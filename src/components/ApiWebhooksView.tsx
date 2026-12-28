@@ -3,7 +3,7 @@ import { Code2, Key, Play, Plus, ShieldOff, Webhook } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 
 export const ApiWebhooksView: React.FC = () => {
-  const { currentTenant, apiKeys, webhooks, createApiKey, revokeApiKey, addWebhook, can } = usePos();
+  const { currentTenant, currentUser, apiKeys, webhooks, createApiKey, revokeApiKey, addWebhook, can } = usePos();
 
   const [keyName, setKeyName] = useState('');
   const [whUrl, setWhUrl] = useState('');
@@ -23,10 +23,12 @@ export const ApiWebhooksView: React.FC = () => {
   const runApiTest = async () => {
     setIsTesting(true);
     try {
+      const sid = localStorage.getItem('mizan_session_id') || '';
       const res = await fetch(testEndpoint, {
         headers: {
           'X-Tenant-ID': currentTenant.id,
           'Accept-Language': 'ar',
+          ...(currentUser?.id && sid ? { 'X-User-ID': currentUser.id, 'X-Session-ID': sid } : {}),
         },
       });
       const json = await res.json();

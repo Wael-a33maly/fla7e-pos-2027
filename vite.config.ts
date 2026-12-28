@@ -126,7 +126,12 @@ export default defineConfig(() => {
         output: {
           manualChunks(id: string) {
             if (id.includes('node_modules')) {
-              if (id.includes('xlsx')) return 'vendor-xlsx';
+              if (id.includes('exceljs')) return 'vendor-exceljs';
+              if (id.includes('jspdf') || id.includes('fflate') || id.includes('fast-png')) return 'vendor-pdf';
+              if (id.includes('html2canvas')) return 'vendor-html2canvas';
+              if (id.includes('html-to-image')) return 'vendor-html-to-image';
+              if (id.includes('canvg') || id.includes('stackblur-canvas') || id.includes('rgbcolor')) return 'vendor-canvg';
+              if (id.includes('@zxing')) return 'vendor-zxing';
               if (id.includes('chart.js') || id.includes('react-chartjs-2')) return 'vendor-charts';
               if (id.includes('lucide-react')) return 'vendor-icons';
               if (id.includes('jsbarcode') || id.includes('qrcode') || id.includes('jszip')) return 'vendor-media';

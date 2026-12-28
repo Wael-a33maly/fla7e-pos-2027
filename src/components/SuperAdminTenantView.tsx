@@ -4,7 +4,7 @@ import { usePos } from '../context/PosContext';
 import { IsolationMode, Tenant } from '../types/pos';
 
 export const SuperAdminTenantView: React.FC = () => {
-  const { tenants, currentTenant, switchTenant, createNewTenant, resetTenantData, updateTenantSettings } = usePos();
+  const { tenants, currentTenant, currentUser, switchTenant, createNewTenant, resetTenantData, updateTenantSettings } = usePos();
 
   const [name, setName] = useState('');
   const [slug, setSlug] = useState('');
@@ -15,8 +15,12 @@ export const SuperAdminTenantView: React.FC = () => {
   const [resetTargets, setResetTargets] = useState<string[]>(['invoices', 'shifts']);
 
   const handleBackupDownload = async (tenantId: string, tenantSlug: string) => {
+    const sid = localStorage.getItem('mizan_session_id') || '';
     const res = await fetch(`/api/v1/bootstrap?tenantId=${encodeURIComponent(tenantId)}`, {
-      headers: { 'X-Tenant-ID': tenantId },
+      headers: {
+        'X-Tenant-ID': tenantId,
+        ...(currentUser?.id && sid ? { 'X-User-ID': currentUser.id, 'X-Session-ID': sid } : {}),
+      },
     });
     if (!res.ok) return;
     const json = await res.json();

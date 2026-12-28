@@ -8,6 +8,7 @@ import {
   Eye,
   FileSpreadsheet,
   FolderTree,
+  Image as ImageIcon,
   Layers,
   Lock,
   MapPin,
@@ -49,6 +50,7 @@ import {
   normalizeGeoLabel,
   resolveEntityGeo,
 } from '../utils/deliveryHelpers';
+import { compressProductImageFile } from '../utils/productImage';
 
 type CatalogSubTab =
   | 'products'
@@ -201,6 +203,9 @@ export const CatalogAdminView: React.FC = () => {
   const [previewProductId, setPreviewProductId] = useState<string | null>(null);
   const [previewVarSearch, setPreviewVarSearch] = useState('');
   const [previewShowBarcodes, setPreviewShowBarcodes] = useState(false);
+  const [imageUploading, setImageUploading] = useState(false);
+  const [imageUploadError, setImageUploadError] = useState('');
+  const productImageInputRef = useRef<HTMLInputElement | null>(null);
 
   const openProductPreview = (product: Product) => {
     setPreviewProductId(product.id);
@@ -695,6 +700,7 @@ export const CatalogAdminView: React.FC = () => {
       categoryId: categories[0]?.id || '',
       name: '',
       nameEn: '',
+      imageUrl: '',
       branchIds: defaultBranchIds,
       warehouseIds: defaultWhIds,
       active: true,
@@ -718,7 +724,28 @@ export const CatalogAdminView: React.FC = () => {
     });
     setProductModalTab('basic');
     setExpandedVariantId(initialVarId);
+    setImageUploadError('');
     setShowProductModal(true);
+  };
+
+  const handleProductImageFileChange = async (file: File | null) => {
+    if (!file || !canCatalog || !editingProduct) return;
+    setImageUploadError('');
+    setImageUploading(true);
+    try {
+      const compressed = await compressProductImageFile(file);
+      setEditingProduct((prev) => (prev ? { ...prev, imageUrl: compressed.dataUrl } : prev));
+      notifyToast('success', `تم تجهيز وضغط صورة المنتج (${Math.round(compressed.byteSize / 1024)} KB).`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'يرجى استخدام JPG أو PNG';
+      setImageUploadError(msg);
+      notifyToast('warning', `${msg} — يمكنك حفظ المنتج بدون صورة.`);
+    } finally {
+      setImageUploading(false);
+      if (productImageInputRef.current) {
+        productImageInputRef.current.value = '';
+      }
+    }
   };
 
   const addVariantToEditing = () => {
@@ -1900,18 +1927,35 @@ export const CatalogAdminView: React.FC = () => {
                       return (
                         <tr key={product.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors">
                           <td className="py-3 px-4 font-bold text-slate-900 dark:text-slate-100">
-                            <button
-                              type="button"
-                              onClick={() => openProductPreview(product)}
-                              className="text-right hover:text-teal-700 dark:hover:text-teal-400 transition-colors"
-                            >
-                              {product.name}
-                            </button>
-                            {product.nameEn && (
-                              <div dir="ltr" className="text-[11px] font-normal text-slate-400">
-                                {product.nameEn}
+                            <div className="flex items-center gap-2.5">
+                              <div className="w-9 h-9 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0 flex items-center justify-center">
+                                {product.imageUrl ? (
+                                  <img
+                                    src={product.imageUrl}
+                                    alt={product.name}
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <Package className="w-4 h-4 text-slate-400" />
+                                )}
                               </div>
-                            )}
+                              <div className="min-w-0">
+                                <button
+                                  type="button"
+                                  onClick={() => openProductPreview(product)}
+                                  className="text-right hover:text-teal-700 dark:hover:text-teal-400 transition-colors"
+                                >
+                                  {product.name}
+                                </button>
+                                {product.nameEn && (
+                                  <div dir="ltr" className="text-[11px] font-normal text-slate-400">
+                                    {product.nameEn}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
                           </td>
                           <td className="py-3 px-4 text-slate-600 dark:text-slate-300 whitespace-nowrap">
                             {catName}
@@ -1954,6 +1998,7 @@ export const CatalogAdminView: React.FC = () => {
                                   setEditingProduct(clone);
                                   setProductModalTab('basic');
                                   setExpandedVariantId(clone.variants[0]?.id || null);
+                                  setImageUploadError('');
                                   setShowProductModal(true);
                                 }}
                                 title="تعديل المنتج والتباينات"
@@ -4336,6 +4381,79 @@ export const CatalogAdminView: React.FC = () => {
                         />
                         <span>المنتج نشط في شاشة البيع</span>
                       </label>
+                    </div>
+                  </div>
+
+                  {/* Product Image Upload & Square Preview */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 flex flex-col sm:flex-row sm:items-center gap-3.5">
+                    <div className="w-24 h-24 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden shrink-0 flex items-center justify-center">
+                      {editingProduct.imageUrl ? (
+                        <img
+                          src={editingProduct.imageUrl}
+                          alt={editingProduct.name || 'صورة المنتج'}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex flex-col items-center justify-center text-slate-400 gap-1 p-2 text-center">
+                          <ImageIcon className="w-6 h-6" />
+                          <span className="text-[10px] font-semibold">بدون صورة</span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex-1 space-y-2 min-w-0">
+                      <div className="font-bold text-slate-800 dark:text-slate-200">
+                        صورة المنتج (اختيارية)
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                        تظهر في بطاقات شاشة البيع (POS) والمتجر الإلكتروني (/store). يُسمح بحد أقصى 5 ميجابايت قبل الضغط، ويتم تصغيرها تلقائياً إلى 800px بصيغة JPEG.
+                      </p>
+                      {canCatalog && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            ref={productImageInputRef}
+                            type="file"
+                            accept="image/*"
+                            aria-label="رفع صورة المنتج"
+                            onChange={(e) => {
+                              void handleProductImageFileChange(e.target.files?.[0] || null);
+                            }}
+                            className="hidden"
+                          />
+                          <button
+                            type="button"
+                            disabled={imageUploading}
+                            onClick={() => productImageInputRef.current?.click()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold disabled:opacity-60 transition-colors"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>
+                              {imageUploading
+                                ? 'جارٍ ضغط الصورة...'
+                                : editingProduct.imageUrl
+                                ? 'تغيير الصورة'
+                                : 'اختيار صورة من الجهاز'}
+                            </span>
+                          </button>
+                          {editingProduct.imageUrl && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setImageUploadError('');
+                                setEditingProduct({ ...editingProduct, imageUrl: '' });
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-900/40 font-semibold transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>إزالة الصورة</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {imageUploadError && (
+                        <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1.5">
+                          {imageUploadError}
+                        </div>
+                      )}
                     </div>
                   </div>
 

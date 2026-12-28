@@ -142,12 +142,21 @@ const ProductImageOrLogo: React.FC<{
   const trimmedSrc = (src || '').trim();
   const trimmedLogo = (logoUrl || '').trim();
 
+  useEffect(() => {
+    setImgFailed(false);
+  }, [trimmedSrc]);
+
+  useEffect(() => {
+    setLogoFailed(false);
+  }, [trimmedLogo]);
+
   if (trimmedSrc && !imgFailed) {
     return (
       <img
         src={trimmedSrc}
         alt={alt}
         loading="lazy"
+        decoding="async"
         className={imgClassName}
         onError={() => setImgFailed(true)}
       />
@@ -160,6 +169,7 @@ const ProductImageOrLogo: React.FC<{
           src={trimmedLogo}
           alt={companyName || alt}
           loading="lazy"
+          decoding="async"
           className="max-w-full max-h-full object-contain opacity-90"
           onError={() => setLogoFailed(true)}
         />

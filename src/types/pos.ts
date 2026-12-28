@@ -408,7 +408,7 @@ export interface Product {
   categoryId: string;
   name: string;
   nameEn?: string;
-  imageUrl?: string;
+  imageUrl?: string; // Compressed client-side data URL, static asset path, https URL, or empty
   description?: string;
   branchIds: string[]; // Branches where this product appears
   warehouseIds?: string[]; // Warehouses where this product is stocked/available

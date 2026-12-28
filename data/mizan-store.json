@@ -1874,14 +1874,7 @@
   ],
   "processedIdempotencyKeys": {},
   "conflicts": [],
-  "activeSessions": {
-    "usr_super": {
-      "sessionId": "sess_5EvhBPTI1PT9CuBo53SP3Gl0i-D5mszl",
-      "deviceId": "POS-WEB-2KLU26",
-      "deviceLabel": "Chrome · POS-WEB-2KLU26",
-      "loginAt": "2026-12-26T10:18:10.364Z"
-    }
-  },
+  "activeSessions": {},
   "warehouses": [
     {
       "id": "wh_slm_main",
@@ -3697,7 +3690,7 @@
   ],
   "salesRepCommissionSchemes": [],
   "stateRevisions": {
-    "tenant_nakheel": 11
+    "tenant_nakheel": 34
   },
   "driverSettlements": [],
   "purchaseOrders": [],

@@ -329,7 +329,7 @@ export const INITIAL_SEED: AppSeedBundle = {
       name: 'سلطان العتيبي',
       email: 'super@mizan-pos.local',
       role: 'super_admin',
-      pinCode: '1000',
+      pinCode: import.meta.env?.PROD ? '' : '1000',
       active: true,
     },
     {
@@ -339,7 +339,7 @@ export const INITIAL_SEED: AppSeedBundle = {
       name: 'فهد الدوسري',
       email: 'fahad@nakheel.local',
       role: 'branch_manager',
-      pinCode: '2020',
+      pinCode: import.meta.env?.PROD ? '' : '2020',
       active: true,
     },
     {
@@ -349,7 +349,7 @@ export const INITIAL_SEED: AppSeedBundle = {
       name: 'أحمد الشمري',
       email: 'ahmed@nakheel.local',
       role: 'cashier',
-      pinCode: '3030',
+      pinCode: import.meta.env?.PROD ? '' : '3030',
       active: true,
     },
     {
@@ -359,7 +359,7 @@ export const INITIAL_SEED: AppSeedBundle = {
       name: 'مريم العنزي',
       email: 'mariam@nakheel.local',
       role: 'cashier',
-      pinCode: '4040',
+      pinCode: import.meta.env?.PROD ? '' : '4040',
       active: true,
     },
     {
@@ -369,7 +369,7 @@ export const INITIAL_SEED: AppSeedBundle = {
       name: 'سعد المطيري',
       email: 'saad@nakheel.local',
       role: 'warehouse',
-      pinCode: '5050',
+      pinCode: import.meta.env?.PROD ? '' : '5050',
       active: true,
     },
   ],

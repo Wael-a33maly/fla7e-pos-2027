@@ -1,5 +1,3 @@
-import { toCanvas } from 'html-to-image';
-import { jsPDF } from 'jspdf';
 import type { FormalStatementModel, FormalStatementRow } from '../components/statements/FormalAccountStatement';
 import { formatDateEn, formatDateTimeEn } from './formatters';
 import { numberToArabicTafqeet } from './tafqeetAr';
@@ -593,6 +591,10 @@ export async function generateStatementPdf(
     }
 
     // 3. Render each exact A4 page via native browser SVG foreignObject -> crisp PDF
+    const [{ toCanvas }, { jsPDF }] = await Promise.all([
+      import('html-to-image'),
+      import('jspdf'),
+    ]);
     const totalPages = Math.max(1, pages.length);
     const pdf = new jsPDF({
       orientation: 'portrait',

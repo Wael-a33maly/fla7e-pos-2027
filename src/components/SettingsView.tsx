@@ -215,8 +215,10 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
   useEffect(() => {
     if (activeTab === 'security') {
       void loadAuditLogs('');
-    } else if (activeTab === 'hosting') {
-      fetch('/api/v1/db/health')
+    } else if (activeTab === 'hosting' && canHosting) {
+      fetch('/api/v1/db/health', {
+        headers: getAuthHeaders(),
+      })
         .then((r) => (r.ok ? r.json() : null))
         .then((json) => {
           if (json?.success) setDbHealth(json);

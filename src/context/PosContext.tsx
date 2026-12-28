@@ -165,7 +165,7 @@ interface PosContextValue {
   currentUser: User;
   switchUser: (userId: string) => void;
   isLoggedIn: boolean;
-  login: (userId: string, serverSessionId?: string, fiscalArchiveId?: string | null) => void;
+  login: (userId: string, serverSessionId?: string, fiscalArchiveId?: string | null, refreshToken?: string) => void;
   logout: () => void;
   isSuperAdmin: boolean;
   activeFiscalArchiveId: string | null;
@@ -527,7 +527,13 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
   const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => localStorage.getItem('mizan_logged_in') !== '0');
   const sessionIdRef = useRef<string>(localStorage.getItem('mizan_session_id') || '');
+  const refreshTokenRef = useRef<string>('');
   const sessionRegisteredRef = useRef<boolean>(false);
+  const [sessionVerified, setSessionVerified] = useState<boolean>(false);
+  const markSessionVerified = useCallback((v: boolean) => {
+    sessionRegisteredRef.current = v;
+    setSessionVerified(v);
+  }, []);
   const [activeFiscalArchiveId, setActiveFiscalArchiveId] = useState<string | null>(
     () => localStorage.getItem('mizan_active_fiscal_archive_id') || null
   );
@@ -665,13 +671,44 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshAllTenants = useCallback(async () => {
     if (!simulatedOffline && navigator.onLine) {
       try {
-        const res = await fetch('/api/v1/tenants');
-        if (res.ok) {
-          const json = await res.json();
-          if (Array.isArray(json.data) && json.data.length > 0) {
-            setTenants(json.data);
-            void cacheAllTenantsOffline(json.data).catch(() => {});
-            return;
+        const uid = currentUserId;
+        const sid = sessionIdRef.current;
+        if (sessionRegisteredRef.current && uid && sid) {
+          const res = await fetch('/api/v1/tenants', {
+            headers: {
+              'X-User-ID': uid,
+              'X-Session-ID': sid,
+            },
+          });
+          if (res.ok) {
+            const json = await res.json();
+            if (Array.isArray(json.data) && json.data.length > 0) {
+              setTenants(json.data);
+              void cacheAllTenantsOffline(json.data).catch(() => {});
+              return;
+            }
+          }
+        } else {
+          const pubRes = await fetch('/api/v1/tenants/public');
+          if (pubRes.ok) {
+            const pubJson = await pubRes.json();
+            if (Array.isArray(pubJson.data) && pubJson.data.length > 0) {
+              setTenants((prev) =>
+                prev.map((existing) => {
+                  const found = pubJson.data.find((p: { id: string }) => p.id === existing.id);
+                  return found
+                    ? {
+                        ...existing,
+                        name: found.name || existing.name,
+                        slug: found.slug || existing.slug,
+                        status: found.status || existing.status,
+                        logoSvgColor: found.logoSvgColor || existing.logoSvgColor,
+                      }
+                    : existing;
+                })
+              );
+              return;
+            }
           }
         }
       } catch {
@@ -686,10 +723,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // ignore IndexedDB errors
     }
-  }, [simulatedOffline]);
+  }, [currentUserId, simulatedOffline]);
 
   // Hydrate tenant from server, standalone closed fiscal archive (Super Admin only), or IndexedDB fallback
-  const hydrateTenant = useCallback(async (tenantId: string, archiveOverride?: string | null) => {
+  const hydrateTenant = useCallback(async (
+    tenantId: string,
+    archiveOverride?: string | null,
+    authOverride?: { userId: string; sessionId: string }
+  ) => {
     const requestedArchiveId =
       archiveOverride !== undefined ? archiveOverride : activeFiscalArchiveIdRef.current;
 
@@ -788,10 +829,61 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     await refreshSyncQueue(tenantId);
     if (!simulatedOffline && navigator.onLine) {
+      const authUid = authOverride?.userId || currentUserId;
+      const authSid = authOverride?.sessionId || sessionIdRef.current;
+      const hasVerifiedSession = Boolean(
+        authOverride?.userId && authOverride?.sessionId
+          ? true
+          : sessionRegisteredRef.current && authUid && authSid
+      );
+      if (!hasVerifiedSession) {
+        try {
+          const pubRes = await fetch(`/api/v1/bootstrap/public?tenantId=${encodeURIComponent(tenantId)}`, {
+            headers: { 'X-Tenant-ID': tenantId },
+          });
+          if (pubRes.ok) {
+            const pubJson = await pubRes.json();
+            const pd = pubJson?.data;
+            if (pd?.tenantId) {
+              setTenants((prev) =>
+                prev.map((t) =>
+                  t.id === pd.tenantId
+                    ? {
+                        ...t,
+                        name: pd.tenantName || t.name,
+                        settings: {
+                          ...t.settings,
+                          currency: pd.currency || t.settings.currency,
+                          ...(pd.logoUrl ? { logoDataUrl: pd.logoUrl } : {}),
+                        },
+                      }
+                    : t
+                )
+              );
+            }
+          }
+        } catch {
+          // ignore offline public bootstrap failure
+        }
+        return;
+      }
       try {
         const res = await fetch(`/api/v1/bootstrap?tenantId=${encodeURIComponent(tenantId)}`, {
-          headers: { 'X-Tenant-ID': tenantId },
+          headers: {
+            'X-Tenant-ID': tenantId,
+            'X-User-ID': authUid,
+            'X-Session-ID': authSid,
+          },
         });
+        if (res.status === 401) {
+          markSessionVerified(false);
+          sessionIdRef.current = '';
+          refreshTokenRef.current = '';
+          localStorage.removeItem('mizan_session_id');
+          localStorage.setItem('mizan_logged_in', '0');
+          setIsLoggedIn(false);
+          return;
+        }
         if (res.ok) {
           const json = await res.json();
           if (Number.isFinite(Number(json?.revision))) {
@@ -861,7 +953,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             } else if (Array.isArray(localPlans) && localPlans.length > 0) {
               hydratedInstallmentPlans = localPlans;
               setInstallmentPlans(localPlans);
-              if (currentUserId && sessionIdRef.current) {
+              if (currentUserId && sessionIdRef.current && sessionRegisteredRef.current) {
                 fetch('/api/v1/installments', {
                   method: 'PUT',
                   headers: {
@@ -887,7 +979,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setPurchaseOrders(effectivePOs);
           if (serverPOs.length > 0) {
             writeStorageJson(poKey, serverPOs);
-          } else if (localPOs.length > 0 && currentUserId && sessionIdRef.current) {
+          } else if (localPOs.length > 0 && currentUserId && sessionIdRef.current && sessionRegisteredRef.current) {
             fetch('/api/v1/purchase-orders', {
               method: 'PUT',
               headers: {
@@ -913,7 +1005,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (serverBatches.length > 0) writeStorageJson(batchKey, serverBatches);
           if (serverSerials.length > 0) writeStorageJson(serialKey, serverSerials);
           if ((serverBatches.length === 0 && localBatches.length > 0) || (serverSerials.length === 0 && localSerials.length > 0)) {
-            if (currentUserId && sessionIdRef.current) {
+            if (currentUserId && sessionIdRef.current && sessionRegisteredRef.current) {
               fetch('/api/v1/inventory-pro', {
                 method: 'PUT',
                 headers: {
@@ -1290,18 +1382,77 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const forceRemoteLogout = useCallback(
-    (activeDeviceLabel?: string) => {
-      sessionRegisteredRef.current = false;
+    (activeDeviceLabel?: string, customMessage?: string) => {
+      markSessionVerified(false);
       sessionIdRef.current = '';
+      refreshTokenRef.current = '';
       localStorage.removeItem('mizan_session_id');
       localStorage.setItem('mizan_logged_in', '0');
       setIsLoggedIn(false);
       notifyToast(
         'warning',
-        `تم تسجيل الدخول بحسابك من جهاز آخر${activeDeviceLabel ? ` (${activeDeviceLabel})` : ''}، لذا تم تسجيل خروجك تلقائياً.`
+        customMessage ||
+          `تم تسجيل الدخول بحسابك من جهاز آخر${activeDeviceLabel ? ` (${activeDeviceLabel})` : ''}، لذا تم تسجيل خروجك تلقائياً.`
       );
     },
-    [notifyToast]
+    [markSessionVerified, notifyToast]
+  );
+
+  const refreshServerSession = useCallback(
+    async (userId?: string): Promise<boolean> => {
+      if (!isOnline) return true;
+      try {
+        const res = await fetch('/api/v1/auth/refresh-session', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'fetch',
+            'X-Tenant-ID': currentTenant.id,
+          },
+          body: JSON.stringify({
+            userId: userId || currentUserId || undefined,
+            ...(refreshTokenRef.current ? { refreshToken: refreshTokenRef.current } : {}),
+          }),
+        });
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) {
+            forceRemoteLogout(undefined, 'انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول.');
+          }
+          return false;
+        }
+        const json = (await res.json().catch(() => null)) as {
+          success?: boolean;
+          refreshToken?: string;
+          data?: { sessionId?: string };
+          user?: { id?: string };
+        } | null;
+        if (!json?.success || !json.data?.sessionId) {
+          return false;
+        }
+        const resolvedUid = json.user?.id || userId || currentUserId;
+        const resolvedSid = json.data.sessionId;
+        sessionIdRef.current = resolvedSid;
+        if (typeof json.refreshToken === 'string' && json.refreshToken) {
+          refreshTokenRef.current = json.refreshToken;
+        }
+        markSessionVerified(true);
+        localStorage.setItem('mizan_session_id', resolvedSid);
+        if (resolvedUid) {
+          localStorage.setItem('mizan_current_user_id', resolvedUid);
+          localStorage.setItem(
+            'mizan_active_user_session',
+            JSON.stringify({ userId: resolvedUid, sessionId: resolvedSid, ts: Date.now() })
+          );
+          void hydrateTenant(currentTenant.id, undefined, { userId: resolvedUid, sessionId: resolvedSid });
+        }
+        return true;
+      } catch {
+        // Offline / transient network fallback
+        return true;
+      }
+    },
+    [currentTenant.id, currentUserId, forceRemoteLogout, hydrateTenant, isOnline, markSessionVerified]
   );
 
   const registerServerSession = useCallback(
@@ -1333,6 +1484,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : 'متصفح';
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'fetch',
           'X-Tenant-ID': currentTenant.id,
         };
         if (prevUserId && prevSessionId) {
@@ -1341,6 +1493,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         const res = await fetch('/api/v1/auth/login-session', {
           method: 'POST',
+          credentials: 'include',
           headers,
           body: JSON.stringify({
             userId,
@@ -1352,40 +1505,67 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!res.ok) {
           const errJson = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
           if (res.status === 401 && !options?.isAdminSwitch) {
-            forceRemoteLogout();
+            forceRemoteLogout(undefined, errJson.message || 'يلزم إعادة تسجيل الدخول للمتابعة.');
           } else if (options?.isAdminSwitch) {
             notifyToast('error', errJson.message || 'تعذر تسجيل جلسة المستخدم الجديد على الخادم.');
           }
           return false;
         }
-        sessionIdRef.current = sid;
-        sessionRegisteredRef.current = true;
-        localStorage.setItem('mizan_session_id', sid);
+        const okJson = (await res.json().catch(() => null)) as {
+          data?: { sessionId?: string };
+          refreshToken?: string;
+        } | null;
+        const resolvedSid = okJson?.data?.sessionId || sid;
+        sessionIdRef.current = resolvedSid;
+        if (typeof okJson?.refreshToken === 'string' && okJson.refreshToken) {
+          refreshTokenRef.current = okJson.refreshToken;
+        }
+        markSessionVerified(true);
+        localStorage.setItem('mizan_session_id', resolvedSid);
         localStorage.setItem('mizan_current_user_id', userId);
-        localStorage.setItem('mizan_active_user_session', JSON.stringify({ userId, sessionId: sid, ts: Date.now() }));
+        localStorage.setItem('mizan_active_user_session', JSON.stringify({ userId, sessionId: resolvedSid, ts: Date.now() }));
         return true;
       } catch {
         // Offline / transient network fallback
         sessionIdRef.current = sid;
-        sessionRegisteredRef.current = true;
+        markSessionVerified(true);
         localStorage.setItem('mizan_session_id', sid);
         localStorage.setItem('mizan_current_user_id', userId);
         localStorage.setItem('mizan_active_user_session', JSON.stringify({ userId, sessionId: sid, ts: Date.now() }));
         return true;
       }
     },
-    [currentTenant.id, currentUserId, deviceId, forceRemoteLogout, isOnline, notifyToast]
+    [currentTenant.id, currentUserId, deviceId, forceRemoteLogout, isOnline, markSessionVerified, notifyToast]
   );
 
-  // Register initial session once when already logged in on browser without a sessionId
+  // Restore/validate active session on mount using refresh cookie (never unauthenticated login-session or blind 401 refresh)
   useEffect(() => {
     if (!isLoggedIn || !currentUserId) return;
     if (!sessionIdRef.current) {
-      registerServerSession(currentUserId);
+      if (!isOnline) return;
+      fetch(`/api/v1/auth/session-status?userId=${encodeURIComponent(currentUserId)}`, {
+        credentials: 'include',
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((json) => {
+          if (json?.canRefresh || refreshTokenRef.current) {
+            void refreshServerSession(currentUserId);
+          } else {
+            markSessionVerified(false);
+            localStorage.setItem('mizan_logged_in', '0');
+            setIsLoggedIn(false);
+          }
+        })
+        .catch(() => {
+          // Offline / transient error: keep local UI ready
+        });
       return;
     }
     if (!sessionRegisteredRef.current && isOnline) {
-      fetch(`/api/v1/auth/session-status?userId=${encodeURIComponent(currentUserId)}&sessionId=${encodeURIComponent(sessionIdRef.current)}`)
+      fetch(
+        `/api/v1/auth/session-status?userId=${encodeURIComponent(currentUserId)}&sessionId=${encodeURIComponent(sessionIdRef.current)}`,
+        { credentials: 'include' }
+      )
         .then((r) => (r.ok ? r.json() : null))
         .then((json) => {
           if (!json) {
@@ -1395,19 +1575,21 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (!json.valid) {
             if (json.reason === 'replaced_by_other_device') {
               forceRemoteLogout(json.activeDeviceLabel);
+            } else if (json.canRefresh || refreshTokenRef.current) {
+              void refreshServerSession(currentUserId);
             } else {
-              // Server restarted or session cleared — re-register this active device cleanly
-              registerServerSession(currentUserId);
+              forceRemoteLogout(undefined, 'انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول.');
             }
           } else {
-            sessionRegisteredRef.current = true;
+            markSessionVerified(true);
+            void hydrateTenant(currentTenantId, undefined, { userId: currentUserId, sessionId: sessionIdRef.current });
           }
         })
         .catch(() => {
-          sessionRegisteredRef.current = true;
+          markSessionVerified(true);
         });
     }
-  }, [currentUserId, forceRemoteLogout, isLoggedIn, isOnline, registerServerSession]);
+  }, [currentTenantId, currentUserId, forceRemoteLogout, hydrateTenant, isLoggedIn, isOnline, markSessionVerified, refreshServerSession]);
 
   // Continuous single-session heartbeat + instant storage/focus check to kick out superseded sessions
   useEffect(() => {
@@ -1417,12 +1599,19 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!isOnline || !sessionIdRef.current || !sessionRegisteredRef.current) return;
       try {
         const res = await fetch(
-          `/api/v1/auth/session-status?userId=${encodeURIComponent(currentUserId)}&sessionId=${encodeURIComponent(sessionIdRef.current)}`
+          `/api/v1/auth/session-status?userId=${encodeURIComponent(currentUserId)}&sessionId=${encodeURIComponent(sessionIdRef.current)}`,
+          { credentials: 'include' }
         );
         if (!res.ok) return;
         const json = await res.json();
         if (json && json.valid === false) {
-          forceRemoteLogout(json.activeDeviceLabel);
+          if (json.reason === 'session_expired' && (json.canRefresh || refreshTokenRef.current)) {
+            await refreshServerSession(currentUserId);
+          } else if (json.reason === 'session_expired') {
+            forceRemoteLogout(undefined, 'انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول.');
+          } else {
+            forceRemoteLogout(json.activeDeviceLabel);
+          }
         }
       } catch {
         // ignore transient network errors
@@ -1459,10 +1648,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.removeEventListener('storage', handleStorage);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [currentUserId, forceRemoteLogout, isLoggedIn, isOnline]);
+  }, [currentUserId, forceRemoteLogout, isLoggedIn, isOnline, refreshServerSession]);
 
   const login = useCallback(
-    (userId: string, serverSessionId?: string, fiscalArchiveId?: string | null) => {
+    (userId: string, serverSessionId?: string, fiscalArchiveId?: string | null, refreshToken?: string) => {
       const targetArchive = fiscalArchiveId || null;
       setCurrentUserId(userId);
       const found = users.find((u) => u.id === userId);
@@ -1476,9 +1665,12 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else {
         localStorage.removeItem('mizan_active_fiscal_archive_id');
       }
+      if (typeof refreshToken === 'string' && refreshToken) {
+        refreshTokenRef.current = refreshToken;
+      }
       if (serverSessionId) {
         sessionIdRef.current = serverSessionId;
-        sessionRegisteredRef.current = true;
+        markSessionVerified(true);
         localStorage.setItem('mizan_session_id', serverSessionId);
         localStorage.setItem('mizan_active_user_session', JSON.stringify({ userId, sessionId: serverSessionId, ts: Date.now() }));
       }
@@ -1492,21 +1684,28 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setActiveTab('dashboard');
         setActiveSubTab(null);
       }
-      if (isOnline) {
+      if (isOnline && serverSessionId) {
+        void hydrateTenant(currentTenantId, targetArchive, { userId, sessionId: serverSessionId });
+      } else if (isOnline) {
         void hydrateTenant(currentTenantId, targetArchive);
       }
       if (!serverSessionId) {
-        void registerServerSession(userId);
+        if (isOnline) {
+          void refreshServerSession(userId);
+        } else {
+          void registerServerSession(userId);
+        }
       }
     },
-    [currentTenantId, hydrateTenant, isOnline, registerServerSession, users]
+    [currentTenantId, hydrateTenant, isOnline, markSessionVerified, refreshServerSession, registerServerSession, users]
   );
 
   const logout = useCallback(() => {
     const uid = currentUserId;
     const sid = sessionIdRef.current;
-    sessionRegisteredRef.current = false;
+    markSessionVerified(false);
     sessionIdRef.current = '';
+    refreshTokenRef.current = '';
     activeFiscalArchiveIdRef.current = null;
     setActiveFiscalArchiveId(null);
     localStorage.removeItem('mizan_active_fiscal_archive_id');
@@ -1515,11 +1714,15 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveTab('dashboard');
     setActiveSubTab(null);
     setIsLoggedIn(false);
-    if (uid && sid && isOnline) {
+    if (isOnline) {
       fetch('/api/v1/auth/logout-session', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: uid, sessionId: sid }),
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'fetch',
+        },
+        body: JSON.stringify({ userId: uid || undefined, sessionId: sid || undefined }),
       }).catch(() => {});
     }
   }, [currentUserId, isOnline]);
@@ -1530,7 +1733,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // ignore storage quota
     }
-    if (isOnline && isLoggedIn && isSuperAdmin && currentUserId && sessionIdRef.current) {
+    if (isOnline && isLoggedIn && isSuperAdmin && currentUserId && sessionIdRef.current && sessionRegisteredRef.current) {
       fetch('/api/v1/role-templates', {
         method: 'PUT',
         headers: {
@@ -5735,7 +5938,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const upsertProduct = useCallback(
     (product: Product) => {
-      const reconciled = reconcileProductsWithWarehouses([product], warehouses, branches).products[0];
+      const normalizedInput: Product = {
+        ...product,
+        imageUrl: typeof product.imageUrl === 'string' ? product.imageUrl.trim() : '',
+      };
+      const reconciled = reconcileProductsWithWarehouses([normalizedInput], warehouses, branches).products[0];
       const exists = products.some((p) => p.id === reconciled.id);
       const next = exists ? products.map((p) => (p.id === reconciled.id ? reconciled : p)) : [reconciled, ...products];
       setProducts(next);
@@ -7124,7 +7331,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // E-COMMERCE STORE ACTIONS & REAL-TIME NEW ORDER SOUND NOTIFICATION
   // =========================================================================
   useEffect(() => {
-    if (!isOnline || !isLoggedIn || !currentTenant.id) return;
+    if (!isOnline || !isLoggedIn || !sessionVerified || !currentTenant.id || !currentUserId || !sessionIdRef.current) return;
     let active = true;
 
     let activeController: AbortController | null = null;
@@ -7134,7 +7341,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const controller = new AbortController();
         activeController = controller;
         const res = await fetch('/api/v1/store/orders', {
-          headers: { 'X-Tenant-ID': currentTenant.id },
+          headers: {
+            'X-Tenant-ID': currentTenant.id,
+            'X-User-ID': currentUserId,
+            'X-Session-ID': sessionIdRef.current,
+          },
           signal: controller.signal,
         });
         if (!res.ok || !active) return;
@@ -7179,7 +7390,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let eventSource: EventSource | null = null;
     if (typeof EventSource !== 'undefined') {
       try {
-        eventSource = new EventSource(`/api/v1/events?tenantId=${encodeURIComponent(currentTenant.id)}`);
+        eventSource = new EventSource(
+          `/api/v1/events?tenantId=${encodeURIComponent(currentTenant.id)}&userId=${encodeURIComponent(currentUserId)}&sessionId=${encodeURIComponent(sessionIdRef.current)}`
+        );
         eventSource.addEventListener('connected', (evt) => {
           try {
             const payload = JSON.parse((evt as MessageEvent).data || '{}');
@@ -7221,7 +7434,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         eventSource.close();
       }
     };
-  }, [currentTenant.id, formatMoney, isLoggedIn, isOnline, notifyToast, triggerNotification]);
+  }, [currentTenant.id, currentUserId, formatMoney, isLoggedIn, isOnline, notifyToast, sessionVerified, triggerNotification]);
 
   // Pre-unlock both persistent HTMLAudioElement and AudioContext on the very first gesture anywhere
   useEffect(() => {

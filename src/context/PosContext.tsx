@@ -51,6 +51,7 @@ import {
   readCachedUiTheme,
 } from '../utils/themeEngine';
 import { getShiftCloseBlockers, isCashStoreOrder, isOrderInDriverCustody } from '../utils/driverHelpers';
+import { normalizeProductImages } from '../utils/productImage';
 import {
   AccountingVoucher,
   ApiKeyRecord,
@@ -121,6 +122,7 @@ export type NavTab =
   | 'expenses'
   | 'reports'
   | 'sales_report'
+  | 'driver_orders_report'
   | 'inventory_report'
   | 'labels'
   | 'notifications'
@@ -417,7 +419,8 @@ interface PosContextValue {
   deleteSupplier: (supplierId: string) => void;
   upsertUser: (user: User) => void;
   deleteUser: (userId: string) => void;
-  upsertLabelTemplate: (tpl: LabelTemplate) => void;
+  upsertLabelTemplate: (tpl: LabelTemplate, options?: { silent?: boolean; persist?: boolean }) => void;
+  setDefaultLabelTemplate: (tplId: string) => void;
   deleteLabelTemplate: (tplId: string) => void;
   logPrintJob: (job: Omit<PrintJob, 'id' | 'tenantId' | 'createdAt'>) => void;
   markNotificationRead: (id: string) => void;
@@ -435,7 +438,7 @@ interface PosContextValue {
   createNewTenant: (name: string, slug: string, plan: Tenant['plan'], isolationMode: Tenant['isolationMode']) => Promise<void>;
   resetTenantData: (tenantId: string, targets: string[]) => Promise<void>;
   resolveConflict: (conflictId: string) => void;
-  refreshAllTenants: () => Promise<void>;
+  refreshAllTenants: () => Promise<string>;
 
   // E-Commerce Store State & Actions
   storeSettings: StoreSettings;
@@ -486,6 +489,128 @@ interface PosContextValue {
 
 const PosContext = createContext<PosContextValue | null>(null);
 
+const IS_PROD_BUILD = Boolean(import.meta.env?.PROD);
+
+const CURRENT_TENANT_STORAGE_KEY = 'mizan_current_tenant_id';
+
+interface PublicTenantSummary {
+  id: string;
+  name?: string;
+  slug?: string;
+  status?: Tenant['status'];
+  logoSvgColor?: string;
+}
+
+function resolvePreferredTenantId(list: PublicTenantSummary[]): string {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  const active = list.filter((t) => t && t.id && t.status !== 'suspended');
+  const candidates = active.length > 0 ? active : list.filter((t) => t && t.id);
+  if (candidates.length === 0) return '';
+
+  // 1) Subdomain / slug match for multi-tenant deployments
+  if (typeof window !== 'undefined' && window.location?.hostname) {
+    const host = window.location.hostname.toLowerCase().trim();
+    const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
+    if (!isIp && host !== 'localhost') {
+      const parts = host.split('.').filter(Boolean);
+      const sub = parts.length >= 3 ? parts[0] : '';
+      if (sub && sub !== 'www') {
+        const bySlug = candidates.find((t) => (t.slug || '').toLowerCase() === sub);
+        if (bySlug) return bySlug.id;
+      }
+    }
+  }
+
+  // 2) Validated saved tenantId in localStorage
+  try {
+    const saved = localStorage.getItem(CURRENT_TENANT_STORAGE_KEY);
+    if (saved && candidates.some((t) => t.id === saved)) {
+      return saved;
+    }
+  } catch {
+    // ignore storage access errors
+  }
+
+  // 3) First active tenant
+  return candidates[0].id;
+}
+
+const CLEAN_PLACEHOLDER_TENANT: Tenant = {
+  id: '',
+  name: 'A33maly',
+  slug: 'main',
+  domain: '',
+  plan: 'enterprise',
+  status: 'active',
+  isolationMode: 'shared_db',
+  subscriptionEndsAt: '2099-12-31',
+  vapidPublicKey: '',
+  vapidPrivateKeyMasked: '',
+  logoSvgColor: '#0F766E',
+  settings: {
+    currency: 'د.ك',
+    decimals: 3,
+    taxRate: 0,
+    receiptWidth: '80mm',
+    defaultPrintFormat: 'thermal',
+    invoiceSystemMode: 'thermal_only',
+    receiptHeader: 'A33maly',
+    receiptFooter: '',
+    printerConnection: 'qz_tray',
+    printerIp: '',
+    printerPort: 9100,
+    lowStockDefaultThreshold: 10,
+    expenseAlertThreshold: 100,
+    pendingSyncAlertMinutes: 15,
+    offlineShiftAllowed: true,
+    allowNegativeStock: true,
+    installmentsEnabled: true,
+    defaultFeaturesAutoEnabledV1: true,
+    offlineSingleInvoiceNumber: false,
+    scaleBarcodePrefixes: ['20', '21', '22', '27', '28', '29'],
+    logoDataUrl: '',
+    companyPhone: '',
+    companyEmail: '',
+    companyAddress: '',
+    companyNameEn: '',
+    companyAddressEn: '',
+    companyTaxNumber: '',
+    companyCommercialReg: '',
+    salesRepCommissionSchemes: [],
+  },
+  createdAt: new Date(0).toISOString(),
+};
+
+const CLEAN_PLACEHOLDER_BRANCH: Branch = {
+  id: 'br_main',
+  tenantId: '',
+  name: 'الفرع الرئيسي',
+  code: 'MAIN-01',
+  phone: '',
+  address: '',
+  printerIp: '',
+  active: true,
+};
+
+const CLEAN_PLACEHOLDER_USER: User = {
+  id: '',
+  tenantId: '',
+  branchId: 'br_main',
+  name: '',
+  email: '',
+  role: 'cashier',
+  pinCode: '',
+  active: true,
+};
+
+const CLEAN_STORE_SETTINGS: StoreSettings = {
+  ...DEFAULT_STORE_SETTINGS,
+  storeTitle: '',
+  contactPhone: '',
+  whatsappNumber: '',
+  contactEmail: '',
+};
+
 export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [activeTab, setActiveTabState] = useState<NavTab>('dashboard');
   const [activeSubTab, setActiveSubTab] = useState<string | null>(null);
@@ -516,16 +641,30 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
   const [deviceId] = useState(() => getOrCreateDeviceId());
 
-  const [tenants, setTenants] = useState<Tenant[]>(INITIAL_SEED.tenants);
-  const [currentTenantId, setCurrentTenantId] = useState<string>(INITIAL_SEED.tenants[0].id);
-  const [branches, setBranches] = useState<Branch[]>(INITIAL_SEED.branches);
-  const [warehouses, setWarehouses] = useState<Warehouse[]>(INITIAL_SEED.warehouses);
-  const [currentBranchId, setCurrentBranchId] = useState<string>(INITIAL_SEED.branches[0].id);
-  const [users, setUsers] = useState<User[]>(INITIAL_SEED.users);
-  const [currentUserId, setCurrentUserId] = useState<string>(
-    () => localStorage.getItem('mizan_current_user_id') || INITIAL_SEED.users[0].id
+  const [tenants, setTenants] = useState<Tenant[]>(() =>
+    IS_PROD_BUILD ? [CLEAN_PLACEHOLDER_TENANT] : INITIAL_SEED.tenants
   );
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => localStorage.getItem('mizan_logged_in') !== '0');
+  const [currentTenantId, setCurrentTenantId] = useState<string>(() =>
+    IS_PROD_BUILD ? '' : INITIAL_SEED.tenants[0].id
+  );
+  const [branches, setBranches] = useState<Branch[]>(() =>
+    IS_PROD_BUILD ? [CLEAN_PLACEHOLDER_BRANCH] : INITIAL_SEED.branches
+  );
+  const [warehouses, setWarehouses] = useState<Warehouse[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.warehouses
+  );
+  const [currentBranchId, setCurrentBranchId] = useState<string>(() =>
+    IS_PROD_BUILD ? CLEAN_PLACEHOLDER_BRANCH.id : INITIAL_SEED.branches[0].id
+  );
+  const [users, setUsers] = useState<User[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.users));
+  const [currentUserId, setCurrentUserId] = useState<string>(
+    () => localStorage.getItem('mizan_current_user_id') || (IS_PROD_BUILD ? '' : INITIAL_SEED.users[0].id)
+  );
+  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() =>
+    IS_PROD_BUILD
+      ? localStorage.getItem('mizan_logged_in') === '1' && Boolean(localStorage.getItem('mizan_session_id'))
+      : localStorage.getItem('mizan_logged_in') !== '0'
+  );
   const sessionIdRef = useRef<string>(localStorage.getItem('mizan_session_id') || '');
   const refreshTokenRef = useRef<string>('');
   const sessionRegisteredRef = useRef<boolean>(false);
@@ -559,53 +698,77 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return DEFAULT_ROLE_TEMPLATES;
   });
 
-  const [categories, setCategories] = useState<Category[]>(INITIAL_SEED.categories);
-  const [units, setUnits] = useState<Unit[]>(INITIAL_SEED.units);
-  const [products, setProducts] = useState<Product[]>(INITIAL_SEED.products);
-  const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>(INITIAL_SEED.paymentMethods);
-  const [salesReps, setSalesReps] = useState<SalesRep[]>(INITIAL_SEED.salesReps);
-  const [customers, setCustomers] = useState<Customer[]>(INITIAL_SEED.customers);
-  const [shifts, setShifts] = useState<Shift[]>(INITIAL_SEED.shifts);
-  const [invoices, setInvoices] = useState<Invoice[]>(INITIAL_SEED.invoices);
-  const [suppliers, setSuppliers] = useState<Supplier[]>(INITIAL_SEED.suppliers);
-  const [purchases, setPurchases] = useState<PurchaseInvoice[]>(INITIAL_SEED.purchases);
+  const [categories, setCategories] = useState<Category[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.categories));
+  const [units, setUnits] = useState<Unit[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.units));
+  const [products, setProducts] = useState<Product[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.products));
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.paymentMethods
+  );
+  const [salesReps, setSalesReps] = useState<SalesRep[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.salesReps));
+  const [customers, setCustomers] = useState<Customer[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.customers));
+  const [shifts, setShifts] = useState<Shift[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.shifts));
+  const [invoices, setInvoices] = useState<Invoice[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.invoices));
+  const [suppliers, setSuppliers] = useState<Supplier[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.suppliers));
+  const [purchases, setPurchases] = useState<PurchaseInvoice[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.purchases));
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
-  const [warehouseInvoices, setWarehouseInvoices] = useState<WarehouseInvoice[]>(INITIAL_SEED.warehouseInvoices);
+  const [warehouseInvoices, setWarehouseInvoices] = useState<WarehouseInvoice[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.warehouseInvoices
+  );
   const [productBatches, setProductBatches] = useState<ProductBatch[]>([]);
   const [serialRecords, setSerialRecords] = useState<SerialNumberRecord[]>([]);
-  const [expenses, setExpenses] = useState<Expense[]>(INITIAL_SEED.expenses);
-  const [accountingVouchers, setAccountingVouchers] = useState<AccountingVoucher[]>(INITIAL_SEED.accountingVouchers);
+  const [expenses, setExpenses] = useState<Expense[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.expenses));
+  const [accountingVouchers, setAccountingVouchers] = useState<AccountingVoucher[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.accountingVouchers
+  );
   const [installmentPlans, setInstallmentPlans] = useState<InstallmentPlan[]>([]);
-  const [labelTemplates, setLabelTemplates] = useState<LabelTemplate[]>(INITIAL_SEED.labelTemplates);
-  const [printJobs, setPrintJobs] = useState<PrintJob[]>(INITIAL_SEED.printJobs);
-  const [pushRules, setPushRules] = useState<PushRule[]>(INITIAL_SEED.pushRules);
-  const [pushSubscriptions, setPushSubscriptions] = useState<PushSubscriptionRecord[]>(INITIAL_SEED.pushSubscriptions);
-  const [notifications, setNotifications] = useState<AppNotification[]>(INITIAL_SEED.notifications);
-  const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>(INITIAL_SEED.apiKeys);
-  const [webhooks, setWebhooks] = useState<WebhookRecord[]>(INITIAL_SEED.webhooks);
-  const [auditLogs, setAuditLogs] = useState<AuditLog[]>(INITIAL_SEED.auditLogs);
+  const [labelTemplates, setLabelTemplates] = useState<LabelTemplate[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.labelTemplates
+  );
+  const [printJobs, setPrintJobs] = useState<PrintJob[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.printJobs));
+  const [pushRules, setPushRules] = useState<PushRule[]>(() => INITIAL_SEED.pushRules);
+  const [pushSubscriptions, setPushSubscriptions] = useState<PushSubscriptionRecord[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.pushSubscriptions
+  );
+  const [notifications, setNotifications] = useState<AppNotification[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.notifications
+  );
+  const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.apiKeys));
+  const [webhooks, setWebhooks] = useState<WebhookRecord[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.webhooks));
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>(() => (IS_PROD_BUILD ? [] : INITIAL_SEED.auditLogs));
   const [conflicts, setConflicts] = useState<ConflictRecord[]>([]);
   const [syncQueueItems, setSyncQueueItems] = useState<SyncQueueItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   // E-Commerce Store state
-  const [storeSettings, setStoreSettings] = useState<StoreSettings>(
-    INITIAL_SEED.storeSettings?.[INITIAL_SEED.tenants[0].id] || { ...DEFAULT_STORE_SETTINGS }
+  const [storeSettings, setStoreSettings] = useState<StoreSettings>(() =>
+    IS_PROD_BUILD
+      ? { ...CLEAN_STORE_SETTINGS }
+      : INITIAL_SEED.storeSettings?.[INITIAL_SEED.tenants[0].id] || { ...DEFAULT_STORE_SETTINGS }
   );
-  const [storeSlides, setStoreSlides] = useState<StoreSlide[]>(INITIAL_SEED.storeSlides || []);
-  const [storeOffers, setStoreOffers] = useState<StoreOffer[]>(INITIAL_SEED.storeOffers || []);
-  const [storeCoupons, setStoreCoupons] = useState<StoreCoupon[]>(INITIAL_SEED.storeCoupons || []);
-  const [storeDeliveryZones, setStoreDeliveryZones] = useState<StoreDeliveryZone[]>(
-    INITIAL_SEED.storeDeliveryZones || []
+  const [storeSlides, setStoreSlides] = useState<StoreSlide[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.storeSlides || []
   );
-  const [storeDrivers, setStoreDrivers] = useState<StoreDriver[]>(INITIAL_SEED.storeDrivers || []);
-  const [driverSettlements, setDriverSettlements] = useState<DriverSettlement[]>(
-    INITIAL_SEED.driverSettlements || []
+  const [storeOffers, setStoreOffers] = useState<StoreOffer[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.storeOffers || []
   );
-  const [storeCustomers, setStoreCustomers] = useState<StoreCustomerAccount[]>(
-    INITIAL_SEED.storeCustomers || []
+  const [storeCoupons, setStoreCoupons] = useState<StoreCoupon[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.storeCoupons || []
   );
-  const [storeOrders, setStoreOrders] = useState<StoreOrder[]>(INITIAL_SEED.storeOrders || []);
+  const [storeDeliveryZones, setStoreDeliveryZones] = useState<StoreDeliveryZone[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.storeDeliveryZones || []
+  );
+  const [storeDrivers, setStoreDrivers] = useState<StoreDriver[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.storeDrivers || []
+  );
+  const [driverSettlements, setDriverSettlements] = useState<DriverSettlement[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.driverSettlements || []
+  );
+  const [storeCustomers, setStoreCustomers] = useState<StoreCustomerAccount[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.storeCustomers || []
+  );
+  const [storeOrders, setStoreOrders] = useState<StoreOrder[]>(() =>
+    IS_PROD_BUILD ? [] : INITIAL_SEED.storeOrders || []
+  );
   const storeOrdersRef = useRef<StoreOrder[]>(storeOrders);
   storeOrdersRef.current = storeOrders;
   const knownNewOrderIdsRef = useRef<Set<string>>(new Set());
@@ -664,11 +827,69 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const refreshSyncQueue = useCallback(async (tenantId: string) => {
+    if (!tenantId) {
+      setSyncQueueItems([]);
+      return;
+    }
     const list = await getPendingSyncItems(tenantId);
     setSyncQueueItems(list);
   }, []);
 
-  const refreshAllTenants = useCallback(async () => {
+  const applyPublicTenantList = useCallback((pubList: PublicTenantSummary[]): string => {
+    setTenants((prev) => {
+      const matched = prev.some((existing) => pubList.some((p) => p.id === existing.id));
+      if (matched) {
+        return prev.map((existing) => {
+          const found = pubList.find((p) => p.id === existing.id);
+          return found
+            ? {
+                ...existing,
+                name: found.name || existing.name,
+                slug: found.slug || existing.slug,
+                status: found.status || existing.status,
+                logoSvgColor: found.logoSvgColor || existing.logoSvgColor,
+              }
+            : existing;
+        });
+      }
+      const base = prev[0] || CLEAN_PLACEHOLDER_TENANT;
+      return pubList.map((p) => ({
+        ...base,
+        id: p.id,
+        name: p.name || base.name,
+        slug: p.slug || base.slug,
+        status: p.status || base.status,
+        logoSvgColor: p.logoSvgColor || base.logoSvgColor,
+      }));
+    });
+    const resolved = resolvePreferredTenantId(pubList);
+    if (resolved) {
+      setCurrentTenantId(resolved);
+      try {
+        localStorage.setItem(CURRENT_TENANT_STORAGE_KEY, resolved);
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return resolved;
+  }, []);
+
+  const fetchPublicTenantsAndResolve = useCallback(async (): Promise<string> => {
+    try {
+      const pubRes = await fetch('/api/v1/tenants/public');
+      if (pubRes.ok) {
+        const pubJson = await pubRes.json();
+        if (Array.isArray(pubJson.data) && pubJson.data.length > 0) {
+          return applyPublicTenantList(pubJson.data as PublicTenantSummary[]);
+        }
+      }
+    } catch {
+      // ignore network error
+    }
+    return '';
+  }, [applyPublicTenantList]);
+
+  const refreshAllTenants = useCallback(async (): Promise<string> => {
     if (!simulatedOffline && navigator.onLine) {
       try {
         const uid = currentUserId;
@@ -683,33 +904,27 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (res.ok) {
             const json = await res.json();
             if (Array.isArray(json.data) && json.data.length > 0) {
-              setTenants(json.data);
-              void cacheAllTenantsOffline(json.data).catch(() => {});
-              return;
+              const list = json.data as Tenant[];
+              setTenants(list);
+              void cacheAllTenantsOffline(list).catch(() => {});
+              const resolved = resolvePreferredTenantId(list);
+              if (resolved) {
+                setCurrentTenantId((prev) =>
+                  prev && list.some((t) => t.id === prev) ? prev : resolved
+                );
+                try {
+                  const chosen = list.find((t) => t.id === resolved) ? resolved : list[0].id;
+                  localStorage.setItem(CURRENT_TENANT_STORAGE_KEY, chosen);
+                } catch {
+                  // ignore storage errors
+                }
+              }
+              return resolved;
             }
           }
         } else {
-          const pubRes = await fetch('/api/v1/tenants/public');
-          if (pubRes.ok) {
-            const pubJson = await pubRes.json();
-            if (Array.isArray(pubJson.data) && pubJson.data.length > 0) {
-              setTenants((prev) =>
-                prev.map((existing) => {
-                  const found = pubJson.data.find((p: { id: string }) => p.id === existing.id);
-                  return found
-                    ? {
-                        ...existing,
-                        name: found.name || existing.name,
-                        slug: found.slug || existing.slug,
-                        status: found.status || existing.status,
-                        logoSvgColor: found.logoSvgColor || existing.logoSvgColor,
-                      }
-                    : existing;
-                })
-              );
-              return;
-            }
-          }
+          const resolved = await fetchPublicTenantsAndResolve();
+          if (resolved) return resolved;
         }
       } catch {
         // Fallback to IndexedDB below
@@ -719,18 +934,26 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const cachedTenants = await offlineDb.tenants.toArray();
       if (cachedTenants.length > 0) {
         setTenants(cachedTenants);
+        const resolved = resolvePreferredTenantId(cachedTenants);
+        if (resolved) {
+          setCurrentTenantId(resolved);
+        }
+        return resolved;
       }
     } catch {
       // ignore IndexedDB errors
     }
-  }, [currentUserId, simulatedOffline]);
+    return '';
+  }, [currentUserId, fetchPublicTenantsAndResolve, simulatedOffline]);
 
   // Hydrate tenant from server, standalone closed fiscal archive (Super Admin only), or IndexedDB fallback
   const hydrateTenant = useCallback(async (
     tenantId: string,
     archiveOverride?: string | null,
-    authOverride?: { userId: string; sessionId: string }
+    authOverride?: { userId: string; sessionId: string },
+    isTenantRetry = false
   ) => {
+    if (!tenantId) return;
     const requestedArchiveId =
       archiveOverride !== undefined ? archiveOverride : activeFiscalArchiveIdRef.current;
 
@@ -841,12 +1064,37 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const pubRes = await fetch(`/api/v1/bootstrap/public?tenantId=${encodeURIComponent(tenantId)}`, {
             headers: { 'X-Tenant-ID': tenantId },
           });
+          if (pubRes.status === 403 || pubRes.status === 404) {
+            if (!isTenantRetry) {
+              const recoveredId = await fetchPublicTenantsAndResolve();
+              if (recoveredId && recoveredId !== tenantId) {
+                await hydrateTenant(recoveredId, archiveOverride, authOverride, true);
+              }
+            }
+            return;
+          }
           if (pubRes.ok) {
             const pubJson = await pubRes.json();
             const pd = pubJson?.data;
             if (pd?.tenantId) {
-              setTenants((prev) =>
-                prev.map((t) =>
+              setTenants((prev) => {
+                const exists = prev.some((t) => t.id === pd.tenantId);
+                if (!exists) {
+                  const base = prev[0] || CLEAN_PLACEHOLDER_TENANT;
+                  return [
+                    {
+                      ...base,
+                      id: pd.tenantId,
+                      name: pd.tenantName || base.name,
+                      settings: {
+                        ...base.settings,
+                        currency: pd.currency || base.settings.currency,
+                        ...(pd.logoUrl ? { logoDataUrl: pd.logoUrl } : {}),
+                      },
+                    },
+                  ];
+                }
+                return prev.map((t) =>
                   t.id === pd.tenantId
                     ? {
                         ...t,
@@ -858,8 +1106,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                         },
                       }
                     : t
-                )
-              );
+                );
+              });
             }
           }
         } catch {
@@ -905,7 +1153,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setUnits(d.units || []);
           setProducts(prodRec.products);
           setPaymentMethods(d.paymentMethods || []);
-          setSalesReps(d.salesReps || INITIAL_SEED.salesReps);
+          setSalesReps(d.salesReps || []);
           setCustomers(d.customers || []);
           setShifts(d.shifts || []);
           setInvoices(d.invoices || []);
@@ -1079,7 +1327,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             branches: loadedBranches,
             warehouses: loadedWarehouses,
             paymentMethods: d.paymentMethods || [],
-            salesReps: d.salesReps || INITIAL_SEED.salesReps,
+            salesReps: d.salesReps || [],
             customers: d.customers || [],
             suppliers: d.suppliers || [],
             shifts: finalShifts,
@@ -1179,7 +1427,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setBranches(b);
       setCurrentBranchId(b[0].id);
     }
-    const effectiveBranches = b.length ? b : INITIAL_SEED.branches;
+    const effectiveBranches = b.length ? b : IS_PROD_BUILD ? [CLEAN_PLACEHOLDER_BRANCH] : INITIAL_SEED.branches;
     const whNorm = normalizeWarehousesForBranches(wh.length ? wh : undefined, effectiveBranches);
     if (wh.length) setWarehouses(whNorm.warehouses);
     if (p.length) {
@@ -1208,12 +1456,82 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (batList.length) setProductBatches(batList);
     if (serList.length) setSerialRecords(serList);
     if (cnfList.length) setConflicts(cnfList);
-  }, [currentUserId, refreshSyncQueue, simulatedOffline]);
+  }, [currentUserId, fetchPublicTenantsAndResolve, refreshSyncQueue, simulatedOffline]);
 
+  const tenantBootstrapCompletedRef = useRef<boolean>(false);
+  const refreshAllTenantsRef = useRef(refreshAllTenants);
+  refreshAllTenantsRef.current = refreshAllTenants;
+  const hydrateTenantRef = useRef(hydrateTenant);
+  hydrateTenantRef.current = hydrateTenant;
+  const simulatedOfflineRef = useRef(simulatedOffline);
+  simulatedOfflineRef.current = simulatedOffline;
+
+  // Sequential startup: install/status -> tenants/public -> resolve valid tenant -> hydrateTenant
   useEffect(() => {
-    refreshAllTenants();
-    hydrateTenant(currentTenantId);
-  }, [currentTenantId, hydrateTenant, refreshAllTenants]);
+    if (tenantBootstrapCompletedRef.current) return;
+    let cancelled = false;
+
+    const runInitialTenantBootstrap = async () => {
+      if (simulatedOfflineRef.current || !navigator.onLine) {
+        let offlineTenantId = '';
+        try {
+          const cachedTenants = await offlineDb.tenants.toArray();
+          if (cachedTenants.length > 0) {
+            if (!cancelled) setTenants(cachedTenants);
+            offlineTenantId = resolvePreferredTenantId(cachedTenants);
+          }
+        } catch {
+          // ignore IndexedDB errors
+        }
+        if (!offlineTenantId) {
+          try {
+            offlineTenantId = localStorage.getItem(CURRENT_TENANT_STORAGE_KEY) || '';
+          } catch {
+            // ignore
+          }
+        }
+        if (!offlineTenantId && !IS_PROD_BUILD) {
+          offlineTenantId = INITIAL_SEED.tenants[0].id;
+        }
+        if (!cancelled && offlineTenantId) {
+          tenantBootstrapCompletedRef.current = true;
+          setCurrentTenantId(offlineTenantId);
+          await hydrateTenantRef.current(offlineTenantId);
+        }
+        return;
+      }
+
+      // 1) Check installation status first so fresh installs never call tenants/public or bootstrap/public
+      try {
+        const statusRes = await fetch('/api/v1/install/status');
+        if (statusRes.ok) {
+          const statusJson = await statusRes.json().catch(() => null);
+          if (statusJson && statusJson.installed === false) {
+            if (!cancelled) tenantBootstrapCompletedRef.current = true;
+            return;
+          }
+        }
+      } catch {
+        // Offline or unreachable — fall back to cached tenants below
+      }
+
+      if (cancelled) return;
+
+      // 2) Resolve active tenant from public list before calling bootstrap/public
+      const resolvedTenantId = await refreshAllTenantsRef.current();
+      if (cancelled || !resolvedTenantId) return;
+
+      tenantBootstrapCompletedRef.current = true;
+
+      // 3) Hydrate only after a valid tenantId is resolved
+      await hydrateTenantRef.current(resolvedTenantId);
+    };
+
+    void runInitialTenantBootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const currentTenant = useMemo(() => {
     const raw = tenants.find((t) => t.id === currentTenantId) || tenants[0];
@@ -1246,7 +1564,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const currentUser = useMemo(
-    () => users.find((u) => u.id === currentUserId) || users[0] || INITIAL_SEED.users[0],
+    () => users.find((u) => u.id === currentUserId) || users[0] || (IS_PROD_BUILD ? CLEAN_PLACEHOLDER_USER : INITIAL_SEED.users[0]),
     [users, currentUserId]
   );
 
@@ -1255,14 +1573,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const assigned = branches.find((b) => b.id === currentUser.branchId);
       if (assigned) return assigned;
     }
-    return branches.find((b) => b.id === currentBranchId) || branches[0] || INITIAL_SEED.branches[0];
+    return branches.find((b) => b.id === currentBranchId) || branches[0] || (IS_PROD_BUILD ? CLEAN_PLACEHOLDER_BRANCH : INITIAL_SEED.branches[0]);
   }, [branches, currentBranchId, currentUser.branchId]);
 
   const isSuperAdmin = currentUser.role === 'super_admin';
 
   // Ensure non-Super-Admin users can never stay inside a closed fiscal year file
   useEffect(() => {
-    if (isLoggedIn && !isSuperAdmin && activeFiscalArchiveId) {
+    if (isLoggedIn && !isSuperAdmin && activeFiscalArchiveId && currentTenantId) {
       activeFiscalArchiveIdRef.current = null;
       setActiveFiscalArchiveId(null);
       localStorage.removeItem('mizan_active_fiscal_archive_id');
@@ -1401,6 +1719,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshServerSession = useCallback(
     async (userId?: string): Promise<boolean> => {
       if (!isOnline) return true;
+      if (!currentTenant.id) return false;
       try {
         const res = await fetch('/api/v1/auth/refresh-session', {
           method: 'POST',
@@ -1470,6 +1789,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return true;
       }
 
+      if (!currentTenant.id) return false;
       sessionRegisteredRef.current = false;
       try {
         const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
@@ -1540,7 +1860,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Restore/validate active session on mount using refresh cookie (never unauthenticated login-session or blind 401 refresh)
   useEffect(() => {
-    if (!isLoggedIn || !currentUserId) return;
+    if (!isLoggedIn || !currentUserId || !currentTenantId) return;
     if (!sessionIdRef.current) {
       if (!isOnline) return;
       fetch(`/api/v1/auth/session-status?userId=${encodeURIComponent(currentUserId)}`, {
@@ -1733,7 +2053,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // ignore storage quota
     }
-    if (isOnline && isLoggedIn && isSuperAdmin && currentUserId && sessionIdRef.current && sessionRegisteredRef.current) {
+    if (isOnline && isLoggedIn && isSuperAdmin && currentTenant.id && currentUserId && sessionIdRef.current && sessionRegisteredRef.current) {
       fetch('/api/v1/role-templates', {
         method: 'PUT',
         headers: {
@@ -2215,6 +2535,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return;
       }
+      if (!currentTenant.id) return;
       if (syncInFlightRef.current) return;
       syncInFlightRef.current = true;
       setIsSyncing(true);
@@ -2324,9 +2645,16 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [currentBranch.id, currentTenant.id, currentUser.id, currentUser.name, deviceId, notifyToast, persistSnapshotToServer]);
 
   const switchTenant = useCallback((tenantId: string) => {
+    if (!tenantId) return;
     setCurrentTenantId(tenantId);
+    try {
+      localStorage.setItem(CURRENT_TENANT_STORAGE_KEY, tenantId);
+    } catch {
+      // ignore storage errors
+    }
+    void hydrateTenant(tenantId);
     notifyToast('info', 'تم تبديل سياق الشركة بنجاح مع عزل البيانات.');
-  }, [notifyToast]);
+  }, [hydrateTenant, notifyToast]);
 
   const switchBranch = useCallback(
     (branchId: string) => {
@@ -5938,9 +6266,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const upsertProduct = useCallback(
     (product: Product) => {
+      const normalizedImages = normalizeProductImages(product);
       const normalizedInput: Product = {
         ...product,
-        imageUrl: typeof product.imageUrl === 'string' ? product.imageUrl.trim() : '',
+        imageUrls: normalizedImages,
+        imageUrl: normalizedImages[0] || '',
       };
       const reconciled = reconcileProductsWithWarehouses([normalizedInput], warehouses, branches).products[0];
       const exists = products.some((p) => p.id === reconciled.id);
@@ -7113,23 +7443,86 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const upsertLabelTemplate = useCallback(
-    (tpl: LabelTemplate) => {
-      const exists = labelTemplates.some((t) => t.id === tpl.id);
-      const next = exists ? labelTemplates.map((t) => (t.id === tpl.id ? tpl : t)) : [tpl, ...labelTemplates];
+    (tpl: LabelTemplate, options?: { silent?: boolean; persist?: boolean }) => {
+      const stamp = options?.persist !== false ? new Date().toISOString() : tpl.updatedAt;
+      const normalized: LabelTemplate = stamp ? { ...tpl, updatedAt: stamp } : tpl;
+      const exists = labelTemplates.some((t) => t.id === normalized.id);
+      let next = exists
+        ? labelTemplates.map((t) => (t.id === normalized.id ? normalized : t))
+        : [normalized, ...labelTemplates];
+      if (normalized.isDefault) {
+        next = next.map((t) =>
+          t.id === normalized.id ? { ...t, isDefault: true } : t.isDefault ? { ...t, isDefault: false } : t
+        );
+      }
       setLabelTemplates(next);
-      offlineDb.labelTemplates.put(tpl).catch(() => {});
-      persistSnapshotToServer({ labelTemplates: next });
-      notifyToast('success', `تم حفظ قالب الملصق "${tpl.name}".`);
+      if (options?.persist !== false) {
+        if (normalized.isDefault) {
+          offlineDb.labelTemplates.bulkPut(next).catch(() => {});
+        } else {
+          offlineDb.labelTemplates.put(normalized).catch(() => {});
+        }
+        persistSnapshotToServer({ labelTemplates: next });
+      }
+      if (!options?.silent) {
+        notifyToast('success', `تم حفظ قالب الملصق "${normalized.name}".`);
+      }
+    },
+    [labelTemplates, notifyToast, persistSnapshotToServer]
+  );
+
+  const setDefaultLabelTemplate = useCallback(
+    (tplId: string) => {
+      const target = labelTemplates.find((t) => t.id === tplId);
+      if (!target) return;
+      if (target.isDefault && labelTemplates.filter((t) => t.isDefault).length === 1) return;
+      const now = new Date().toISOString();
+      const next = labelTemplates.map((t) => ({
+        ...t,
+        isDefault: t.id === tplId,
+        ...(t.id === tplId ? { updatedAt: now } : {}),
+      }));
+      setLabelTemplates(next);
+      offlineDb.labelTemplates.bulkPut(next).catch(() => {});
+      persistSnapshotToServer({ labelTemplates: next }, { actionLabel: 'تعيين قالب ملصقات افتراضي' });
+      notifyToast('success', `تم تعيين "${target.name}" كقالب افتراضي.`);
     },
     [labelTemplates, notifyToast, persistSnapshotToServer]
   );
 
   const deleteLabelTemplate = useCallback(
     (tplId: string) => {
-      const next = labelTemplates.filter((t) => t.id !== tplId);
+      const target = labelTemplates.find((t) => t.id === tplId);
+      if (!target) return;
+      if (labelTemplates.length <= 1) {
+        notifyToast('warning', 'لا يمكن حذف القالب الوحيد. يجب الإبقاء على قالب واحد على الأقل.');
+        return;
+      }
+      let next = labelTemplates.filter((t) => t.id !== tplId);
+      let reassignedName = '';
+      if (target.isDefault && next.length > 0 && !next.some((t) => t.isDefault)) {
+        const sorted = [...next].sort((a, b) =>
+          (b.updatedAt || '').localeCompare(a.updatedAt || '')
+        );
+        const newDefaultId = sorted[0].id;
+        reassignedName = sorted[0].name;
+        next = next.map((t) => (t.id === newDefaultId ? { ...t, isDefault: true } : t));
+      }
       setLabelTemplates(next);
-      persistSnapshotToServer({ labelTemplates: next });
-      notifyToast('info', 'تم حذف القالب.');
+      offlineDb.labelTemplates.delete(tplId).catch(() => {});
+      if (reassignedName) {
+        offlineDb.labelTemplates.bulkPut(next).catch(() => {});
+      }
+      persistSnapshotToServer(
+        { labelTemplates: next },
+        { deletedIds: { labelTemplates: [tplId] }, actionLabel: 'حذف قالب ملصق' }
+      );
+      notifyToast(
+        'info',
+        reassignedName
+          ? `تم حذف "${target.name}" وتعيين "${reassignedName}" كقالب افتراضي تلقائياً.`
+          : `تم حذف القالب "${target.name}".`
+      );
     },
     [labelTemplates, notifyToast, persistSnapshotToServer]
   );
@@ -9092,6 +9485,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       upsertUser,
       deleteUser,
       upsertLabelTemplate,
+      setDefaultLabelTemplate,
       deleteLabelTemplate,
       logPrintJob,
       markNotificationRead,
@@ -9270,6 +9664,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       upsertUser,
       deleteUser,
       upsertLabelTemplate,
+      setDefaultLabelTemplate,
       deleteLabelTemplate,
       logPrintJob,
       markNotificationRead,

@@ -21,7 +21,21 @@
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet" />
   </head>
   <body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased selection:bg-teal-700 selection:text-white">
-    <div id="root"></div>
+    <div id="root">
+      <div style="font-family: system-ui; direction: rtl; padding: 2rem; text-align: center; max-width: 600px; margin: 4rem auto;">
+        <h1 style="color: #d97706;">⏳ جارٍ تحميل التطبيق...</h1>
+        <p>إذا بقيت هذه الرسالة أكثر من 5 ثوانٍ، قد يكون التطبيق غير مُهيأ بشكل صحيح.</p>
+        <p><strong>السبب المحتمل:</strong> لم يتم تفعيل Node.js Web App في hPanel، أو Apache يخدم ملف التطوير index.html بدل dist/index.html.</p>
+        <p><strong>الحل:</strong></p>
+        <ol style="text-align: right; display: inline-block;">
+          <li>hPanel → Advanced → Node.js → Create Application (Node 22، Startup: server.js)</li>
+          <li>اضغط &quot;Run NPM Install&quot;</li>
+          <li>اضغط &quot;Start / Restart&quot;</li>
+          <li>أعد تحميل الصفحة</li>
+        </ol>
+        <p>تحقق: <a href="/api/v1/health/public">/api/v1/health/public</a> يجب أن يرجع {"ok": true}</p>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

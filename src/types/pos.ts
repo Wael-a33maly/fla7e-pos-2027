@@ -408,7 +408,8 @@ export interface Product {
   categoryId: string;
   name: string;
   nameEn?: string;
-  imageUrl?: string; // Compressed client-side data URL, static asset path, https URL, or empty
+  imageUrl?: string; // Primary image (mirrors imageUrls[0] when present): compressed data URL, static asset, https URL, or empty
+  imageUrls?: string[]; // Up to 5 product images (data URLs / paths); imageUrls[0] is primary
   description?: string;
   branchIds: string[]; // Branches where this product appears
   warehouseIds?: string[]; // Warehouses where this product is stocked/available
@@ -943,6 +944,7 @@ export interface LabelTemplate {
   branchId: string | 'all';
   categoryId: string | 'all';
   elements: LabelElement[];
+  updatedAt?: string;
 }
 
 export interface PrintJob {

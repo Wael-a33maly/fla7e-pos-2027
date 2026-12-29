@@ -199,6 +199,8 @@ export async function testMysqlConnection(cfg: MysqlConnectionConfig): Promise<{
   ok: boolean;
   version?: string;
   resolvedSocketOrHost?: string;
+  resolvedHost?: string;
+  fallbackUsed?: boolean;
   message: string;
 }> {
   const prefix = sanitizePrefix(cfg.prefix);
@@ -215,15 +217,30 @@ export async function testMysqlConnection(cfg: MysqlConnectionConfig): Promise<{
     );
     await conn.query(`DROP TABLE IF EXISTS ${probeTable}`);
 
+    const requestedHost = (cfg.host || 'localhost').trim();
+    const resolvedHost = opened.resolvedOption.socketPath
+      ? undefined
+      : opened.resolvedOption.host || requestedHost;
+    const fallbackUsed =
+      requestedHost.toLowerCase() === 'localhost' &&
+      Boolean(opened.resolvedOption.socketPath || resolvedHost === '127.0.0.1');
+
     const via = opened.resolvedOption.socketPath
       ? `Socket: ${opened.resolvedOption.socketPath}`
       : `${opened.resolvedOption.host}:${opened.resolvedOption.port}`;
+
+    const fallbackNote =
+      requestedHost.toLowerCase() === 'localhost' && resolvedHost === '127.0.0.1'
+        ? ' — تعذّر localhost وتم التحويل تلقائياً إلى 127.0.0.1 بنجاح'
+        : '';
 
     return {
       ok: true,
       version: info.version || 'MySQL/MariaDB',
       resolvedSocketOrHost: via,
-      message: `تم الاتصال بقاعدة بيانات هوستنجر بنجاح (${info.version || 'MySQL'} · ${via}) وتم التحقق من صلاحية إنشاء جميع الجداول.`,
+      resolvedHost,
+      fallbackUsed,
+      message: `تم الاتصال بقاعدة بيانات هوستنجر بنجاح (${info.version || 'MySQL'} · ${via})${fallbackNote} وتم التحقق من صلاحية إنشاء جميع الجداول.`,
     };
   } catch (err) {
     return {

@@ -63,6 +63,9 @@ const ReportsView = lazy(() =>
 const SalesProductVariantReportView = lazy(() =>
   import('./components/SalesProductVariantReportView').then((m) => ({ default: m.SalesProductVariantReportView }))
 );
+const DriverOrdersReportView = lazy(() =>
+  import('./components/DriverOrdersReportView').then((m) => ({ default: m.DriverOrdersReportView }))
+);
 const SalesInvoiceView = lazy(() =>
   import('./components/SalesInvoiceView').then((m) => ({ default: m.SalesInvoiceView }))
 );
@@ -236,8 +239,10 @@ const WorkspaceShell: React.FC = () => {
       manifestLink.rel = 'manifest';
       document.head.appendChild(manifestLink);
     }
-    manifestLink.href = `/api/v1/manifest.webmanifest?tenantId=${encodeURIComponent(currentTenant.id)}&v=${encodeURIComponent(logoVersion)}`;
-  }, [currentTenant.id, currentTenant.name, currentTenant.settings.logoDataUrl]);
+    if (currentTenant.id && serverInstalled !== false) {
+      manifestLink.href = `/api/v1/manifest.webmanifest?tenantId=${encodeURIComponent(currentTenant.id)}&v=${encodeURIComponent(logoVersion)}`;
+    }
+  }, [currentTenant.id, currentTenant.name, currentTenant.settings.logoDataUrl, serverInstalled]);
 
   // Dynamic @page rule syncing user-selected paper size (A4 / Letter) and print margins in mm
   useEffect(() => {
@@ -305,6 +310,8 @@ const WorkspaceShell: React.FC = () => {
         return <ReportsView />;
       case 'sales_report':
         return <SalesProductVariantReportView />;
+      case 'driver_orders_report':
+        return <DriverOrdersReportView />;
       case 'sales_reps':
         return <SalesRepsView />;
       case 'inventory_report':
@@ -354,6 +361,10 @@ const WorkspaceShell: React.FC = () => {
 
   const isDriverOnly = isLoggedIn && currentUser.role === 'driver';
   const isPosScreen = activeTab === 'pos';
+
+  if (import.meta.env?.PROD && serverInstalled === null) {
+    return <ViewLoadingFallback />;
+  }
 
   if (serverInstalled === false) {
     return (

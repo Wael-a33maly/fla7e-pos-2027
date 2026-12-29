@@ -2,7 +2,8 @@
 
 نظام متكامل لنقاط البيع (POS)، إدارة المخزون والمستودعات، المحاسبة والفواتير، المتجر الإلكتروني، وإدارة السائقين والمناديب متعدد الفروع، يعمل بوضع الاتصال وعدم الاتصال (PWA + Dexie) مع خادم Node.js/Express ومزامنة اختيارية مع MySQL.
 
-- **صور المنتجات (Product images):** uploaded via form, compressed client-side, stored as data URL in product record (تُرفع من نموذج المنتج، وتُضغط محلياً بالمتصفح قبل حفظها في سجل المنتج وتُعرض في شاشة البيع والمتجر الإلكتروني).
+- **صور المنتجات المتعددة (Multi-Image Product Gallery):** يدعم كل منتج `1–5` صور (`imageUrls` مع `imageUrl` كصورة رئيسية) مضغوطة محلياً بتدرج متكيف (`800px / 0.75` لأول 25 صورة، ثم `600px / 0.62`، ثم `512px / 0.45` عند الاقتراب من `7.5 MB`).
+  > ⚠️ **تحذير سعة المزامنة (10 MB):** نظراً لمزامنة الكتالوج عبر `/api/v1/tenant-state` بسقف `10 MB`، يفرض النظام حداً أقصى **`100` صورة أو `7.5 MB`** لكل منشأة (مع تحذير مبكر عند `80%`) لترك هامش أمان `2.5 MB` لفواتير البيع والمشتريات. للكتالوجات الكبيرة جداً (`100+` صورة) يُخطَّط لاحقاً للانتقال إلى `delta sync` بعد النشر.
 
 > **مرجع الأمان التفصيلي:** راجع [`SECURITY.md`](./SECURITY.md) لتفاصيل الضوابط الأمنية، قائمة الـ commits، المخاطر المتبقية، وسياسة المراجعة الدورية.
 
@@ -89,12 +90,38 @@ NODE_ENV=production npm run start
 
 ---
 
+## 4.2 النشر الآلي على Hostinger Shared Hosting (دون بناء على الخادم)
+
+لتجنّب قيود الخيوط (`EAGAIN`) في CloudLinux LVE أثناء `vite build`، يتم بناء الحزمة محلياً ورفعها جاهزة:
+
+1. **تحضير الحزمة محلياً:**
+   ```bash
+   npm run build:hostinger
+   ```
+   ينتج ملف `a33maly-hostinger-YYYY-MM-DD.zip` يحتوي على `dist/` المبنية، `server.js` المجمّع، `app.js`، ملف `package.json` إنتاجي خفيف (بدون `vite` أو حزم Rust/Oxide)، مخطط MySQL، و`.env.example` (ومستبعد منه `node_modules/` و`src/` و`index.html` التطويري).
+
+2. **الإعداد في لوحة hPanel:**
+   - أنشئ **Subdomain مستقل** (وليس مجلداً فرعياً) وفعّل **SSL (HTTPS)**.
+   - أنشئ قاعدة بيانات **MySQL** واحفظ الاسم والمستخدم وكلمة المرور.
+   - ارفع ملف الـ ZIP وفكّه في مجلد الـ Subdomain، ثم من **Advanced ← Node.js** أنشئ تطبيق **Node 22** (Startup file: `server.js`، Mode: `Production`) واضغط **Run NPM Install** ثم **Start**.
+
+3. **معالج التنصيب التلقائي (`SetupWizard`):**
+   - افتح رابط الـ Subdomain في المتصفح: يفحص المعالج الجاهزية (`distBuilt`, `server.js`, `HTTPS`, Subdomain)، يجرّب `localhost` ثم يحوّل تلقائياً إلى `127.0.0.1` لـ MySQL عند الحاجة، ويكتب `.env` كاملاً بمتغيرات الأمان الستة تلقائياً مع إشعار Passenger بإعادة التحميل عبر `tmp/restart.txt`.
+
+4. **التحقق من النشر عن بُعد (دون الحاجة إلى `curl localhost` داخل LVE):**
+   ```bash
+   npm run verify:deploy -- https://pos.yourdomain.com
+   ```
+
+---
+
 ## 5. الاختبارات (Automated Security & Smoke Tests)
 
 مع تشغيل الخادم على `http://localhost:3000`:
 
 ```bash
 npm run test:security
+npm run verify:deploy -- http://localhost:3000
 ```
 
 يشغّل هذا السكربت (`tests/security.mjs`) حزمة التحقق من المصادقة، تصفية `/bootstrap` حسب الدور، حدود حجم الطلبات بعد المصادقة، فحص انتهاء الجلسة على `/sales` و`/sync`، تقييد `branch_manager`، ترويسات `helmet`/`CSP`، وعزل حدود المعدل خلف الوكيل.

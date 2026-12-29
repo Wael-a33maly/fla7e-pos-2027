@@ -1874,7 +1874,18 @@
   ],
   "processedIdempotencyKeys": {},
   "conflicts": [],
-  "activeSessions": {},
+  "activeSessions": {
+    "usr_super": {
+      "sessionId": "sess_4fZgnUEU8OdCOOiyF_UnPqzKdRLYDSdc",
+      "deviceId": "POS-WEB-8XEAMG",
+      "deviceLabel": "Chrome · POS-WEB-8XEAMG",
+      "loginAt": "2026-12-29T15:49:11.072Z",
+      "fiscalArchiveId": null,
+      "expiresAt": "2026-12-29T16:49:11.072Z",
+      "refreshTokenHash": "4f24939495fd14b9a83d86c36dd6c8ebe314440a25d100589cef1c9874dcf2ca",
+      "refreshExpiresAt": "2027-01-05T15:49:11.072Z"
+    }
+  },
   "warehouses": [
     {
       "id": "wh_slm_main",
@@ -3690,7 +3701,7 @@
   ],
   "salesRepCommissionSchemes": [],
   "stateRevisions": {
-    "tenant_nakheel": 34
+    "tenant_nakheel": 115
   },
   "driverSettlements": [],
   "purchaseOrders": [],

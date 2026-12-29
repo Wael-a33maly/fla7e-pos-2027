@@ -8,6 +8,13 @@ export interface LabelDataContext {
   variant: ProductVariant;
 }
 
+export function resolveBarcodeValue(el: LabelElement, ctx: LabelDataContext): string {
+  const barcode = (ctx.variant.barcode || '').trim();
+  const sku = (ctx.variant.sku || '').trim();
+  if (el.dynamicField === 'sku') return sku || barcode;
+  return barcode || sku;
+}
+
 export function resolveElementText(el: LabelElement, ctx: LabelDataContext): string {
   if (el.type === 'fixed_text') return el.text || '';
   const priceStr = `${ctx.variant.price.toFixed(ctx.tenant.settings.decimals)} ${ctx.tenant.settings.currency}`;
@@ -19,17 +26,17 @@ export function resolveElementText(el: LabelElement, ctx: LabelDataContext): str
     case 'price':
       return priceStr;
     case 'barcode':
-      return ctx.variant.barcode;
+      return (ctx.variant.barcode || '').trim() || (ctx.variant.sku || '').trim();
     case 'category':
       return ctx.categoryName;
     case 'sku':
-      return ctx.variant.sku;
+      return (ctx.variant.sku || '').trim();
     case 'branch_name':
       return ctx.branchName;
     case 'tenant_name':
       return ctx.tenant.name;
     default:
-      return el.text || ctx.variant.barcode;
+      return el.text || (ctx.variant.barcode || '').trim() || (ctx.variant.sku || '').trim();
   }
 }
 
@@ -55,9 +62,9 @@ export function generateZPL(template: LabelTemplate, items: { ctx: LabelDataCont
         const fontDots = Math.max(18, Math.round(el.fontSizePt * (template.dpi === 300 ? 4.1 : 2.8)));
         lines.push(`^FO${x},${y}^A0${ori},${fontDots},${Math.round(fontDots * 0.85)}^FB${w},2,0,${el.align === 'center' ? 'C' : el.align === 'left' ? 'L' : 'R'},0^FD${val}^FS`);
       } else if (el.type === 'barcode') {
-        lines.push(`^FO${x},${y}^BY2,2,${Math.max(40, h - 18)}^BC${ori},${Math.max(40, h - 18)},Y,N,N^FD${ctx.variant.barcode}^FS`);
+        lines.push(`^FO${x},${y}^BY2,2,${Math.max(40, h - 18)}^BC${ori},${Math.max(40, h - 18)},Y,N,N^FD${resolveBarcodeValue(el, ctx)}^FS`);
       } else if (el.type === 'qr') {
-        lines.push(`^FO${x},${y}^BQ${ori},2,4^FDQA,${ctx.variant.barcode}^FS`);
+        lines.push(`^FO${x},${y}^BQ${ori},2,4^FDQA,${resolveBarcodeValue(el, ctx)}^FS`);
       } else if (el.type === 'line') {
         lines.push(`^FO${x},${y}^GB${w},${Math.max(2, h)},${Math.max(2, h)}^FS`);
       } else if (el.type === 'rect') {
@@ -89,9 +96,9 @@ export function generateTSPL(template: LabelTemplate, items: { ctx: LabelDataCon
         lines.push(`TEXT ${x},${y},"0",${el.rotation},1,1,"${val}"`);
       } else if (el.type === 'barcode') {
         const h = mmToDots(el.hMm, template.dpi);
-        lines.push(`BARCODE ${x},${y},"128",${Math.max(36, h - 14)},1,${el.rotation},2,2,"${ctx.variant.barcode}"`);
+        lines.push(`BARCODE ${x},${y},"128",${Math.max(36, h - 14)},1,${el.rotation},2,2,"${resolveBarcodeValue(el, ctx)}"`);
       } else if (el.type === 'qr') {
-        lines.push(`QRCODE ${x},${y},L,4,A,${el.rotation},"${ctx.variant.barcode}"`);
+        lines.push(`QRCODE ${x},${y},L,4,A,${el.rotation},"${resolveBarcodeValue(el, ctx)}"`);
       } else if (el.type === 'line' || el.type === 'rect') {
         const w = mmToDots(el.wMm, template.dpi);
         const h = mmToDots(el.hMm, template.dpi);
@@ -120,7 +127,7 @@ export function generateEPL(template: LabelTemplate, items: { ctx: LabelDataCont
         lines.push(`A${x},${y},0,3,1,1,N,"${val}"`);
       } else if (el.type === 'barcode') {
         const h = mmToDots(el.hMm, template.dpi);
-        lines.push(`B${x},${y},0,1,2,4,${Math.max(36, h - 14)},B,"${ctx.variant.barcode}"`);
+        lines.push(`B${x},${y},0,1,2,4,${Math.max(36, h - 14)},B,"${resolveBarcodeValue(el, ctx)}"`);
       } else if (el.type === 'line') {
         lines.push(`LO${x},${y},${mmToDots(el.wMm, template.dpi)},3`);
       }
@@ -142,7 +149,7 @@ export function generateEscPos(template: LabelTemplate, items: { ctx: LabelDataC
         `[ESC E 1] ${ctx.tenant.name}`,
         `[ESC E 0] ${ctx.product.name} - ${ctx.variant.name}`,
         `[GS ! 17] PRICE: ${priceStr}`,
-        `[GS k 73] CODE128: ${ctx.variant.barcode}`,
+        `[GS k 73] CODE128: ${(ctx.variant.barcode || '').trim() || (ctx.variant.sku || '').trim()}`,
         `[COPIES: ${copies}] [GS V 66 0] Cut`,
       ].join('\n')
     );

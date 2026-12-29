@@ -17,6 +17,7 @@ import {
 } from '../../types/pos';
 import { getNextSequentialDocNumber } from '../../utils/businessAnalytics';
 import { getVariantWarehouseStock } from '../../utils/warehouseHelpers';
+import { matchesVariantCode } from '../../utils/productSearch';
 import { CameraBarcodeModal } from '../CameraBarcodeModal';
 
 export type InventoryProMode = 'stocktake' | 'batches' | 'serials';
@@ -57,8 +58,7 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
   const [stocktakeLines, setStocktakeLines] = useState<StocktakeLine[]>([]);
 
   const handleScanCode = (code: string) => {
-    const q = code.trim().toLowerCase();
-    if (!q) return;
+    if (!code.trim()) return;
     let foundProduct: (typeof products)[number] | undefined;
     let foundVariant: (typeof products)[number]['variants'][number] | undefined;
 
@@ -73,10 +73,7 @@ export const InventoryProPanel: React.FC<{ mode: InventoryProMode }> = ({ mode }
         continue;
       }
       for (const v of p.variants || []) {
-        if (
-          (v.barcode || '').toLowerCase() === q ||
-          (v.sku || '').toLowerCase() === q
-        ) {
+        if (matchesVariantCode(v, code)) {
           foundProduct = p;
           foundVariant = v;
           break;

@@ -86,6 +86,7 @@ import { printDocument } from '../utils/print';
 import { CameraBarcodeModal } from './CameraBarcodeModal';
 import { evaluateSafeArithmetic, getNextSequentialInvoiceNumber } from '../utils/safeMath';
 import { getEffectiveTaxRate } from '../utils/accountingCore';
+import { parseEan13ScaleBarcode } from '../utils/productSearch';
 import {
   buildInstallmentSchedule,
   getInstallmentSequenceLabel,
@@ -100,6 +101,7 @@ import {
   removeStorageKey,
   writeStorageJson,
 } from '../utils/storage';
+import { normalizeProductImages } from '../utils/productImage';
 
 const PosProductThumb: React.FC<{
   src?: string;
@@ -455,30 +457,34 @@ export const PosTerminalView: React.FC = () => {
     const byScaleSlice5 = new Map<string, { product: Product; variant: ProductVariant }>();
     for (const product of branchProducts) {
       for (const variant of product.variants) {
-        if (variant.barcode) {
-          if (!byBarcode.has(variant.barcode)) {
-            byBarcode.set(variant.barcode, { product, variant });
+        const cleanBarcode = (variant.barcode || '').trim();
+        if (cleanBarcode) {
+          const barcodeLower = cleanBarcode.toLowerCase();
+          if (!byBarcode.has(barcodeLower)) {
+            byBarcode.set(barcodeLower, { product, variant });
           }
-          if (variant.barcode.length >= 7) {
-            const slice5 = variant.barcode.slice(2, 7);
+          if (cleanBarcode.length >= 7) {
+            const slice5 = cleanBarcode.slice(2, 7);
             if (!byScaleSlice5.has(slice5)) {
               byScaleSlice5.set(slice5, { product, variant });
             }
           }
         }
-        if (variant.sku) {
-          const skuLower = variant.sku.toLowerCase();
+        const cleanSku = (variant.sku || '').trim();
+        if (cleanSku) {
+          const skuLower = cleanSku.toLowerCase();
           if (!bySkuLower.has(skuLower)) {
             bySkuLower.set(skuLower, { product, variant });
           }
         }
-        if (variant.pluCode) {
-          if (!byPlu.has(variant.pluCode)) {
-            byPlu.set(variant.pluCode, { product, variant });
+        const cleanPlu = (variant.pluCode || '').trim();
+        if (cleanPlu) {
+          const pluLower = cleanPlu.toLowerCase();
+          if (!byPlu.has(pluLower)) {
+            byPlu.set(pluLower, { product, variant });
           }
-          const trimmedNum = parseInt(variant.pluCode, 10);
-          if (!Number.isNaN(trimmedNum)) {
-            const trimmedKey = String(trimmedNum);
+          if (/^\d+$/.test(cleanPlu)) {
+            const trimmedKey = String(parseInt(cleanPlu, 10));
             if (!byPlu.has(trimmedKey)) {
               byPlu.set(trimmedKey, { product, variant });
             }
@@ -746,7 +752,11 @@ export const PosTerminalView: React.FC = () => {
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
-        p.variants.some((v) => v.barcode.toLowerCase().includes(q) || v.sku.toLowerCase().includes(q))
+        p.variants.some(
+          (v) =>
+            (v.barcode || '').toLowerCase().includes(q) ||
+            (v.sku || '').toLowerCase().includes(q)
+        )
       );
     });
   }, [barcodeQuery, branchProducts, categories, selectedCategoryId]);
@@ -862,7 +872,7 @@ export const PosTerminalView: React.FC = () => {
         qty: l.qty,
         unitPrice: l.variant.price,
         lineTotal: Number((l.variant.price * l.qty).toFixed(currentTenant.settings.decimals)),
-        imageUrl: l.product.imageUrl,
+        imageUrl: normalizeProductImages(l.product)[0] || '',
       })),
       subtotal,
       discount: effectiveDiscount,
@@ -1092,15 +1102,9 @@ export const PosTerminalView: React.FC = () => {
   }, []);
 
   const parseScaleBarcode = (code: string): { product: Product; variant: ProductVariant; weightKg: number } | null => {
-    if (!/^\d{13}$/.test(code)) return null;
-    const prefixes = currentTenant.settings.scaleBarcodePrefixes || ['20', '21', '22', '27', '28', '29'];
-    const prefix = code.slice(0, 2);
-    if (!prefixes.includes(prefix)) return null;
-    const pluRaw = code.slice(2, 7);
-    const pluTrim = String(parseInt(pluRaw, 10));
-    const weightGrams = parseInt(code.slice(7, 12), 10);
-    const weightKg = Number((weightGrams / 1000).toFixed(3));
-    if (weightKg <= 0) return null;
+    const parsed = parseEan13ScaleBarcode(code, currentTenant.settings.scaleBarcodePrefixes);
+    if (!parsed) return null;
+    const { pluRaw, pluTrim, weightKg } = parsed;
 
     const indexed =
       variantLookupIndex.byPlu.get(pluRaw) ||
@@ -1138,17 +1142,20 @@ export const PosTerminalView: React.FC = () => {
       return true;
     }
 
-    // 2. O(1) Standard Barcode / SKU / PLU Lookup
+    // 2. O(1) Standard Variant Barcode / Variant SKU / PLU Lookup (trimmed, case-insensitive)
+    const normalizedCode = code.toLowerCase();
+    const numericPluKey = /^\d+$/.test(code) ? String(parseInt(code, 10)) : '';
     const found =
-      variantLookupIndex.byBarcode.get(code) ||
-      variantLookupIndex.bySkuLower.get(code.toLowerCase()) ||
-      variantLookupIndex.byPlu.get(code);
+      variantLookupIndex.byBarcode.get(normalizedCode) ||
+      variantLookupIndex.bySkuLower.get(normalizedCode) ||
+      variantLookupIndex.byPlu.get(normalizedCode) ||
+      (numericPluKey ? variantLookupIndex.byPlu.get(numericPluKey) : undefined);
     if (found) {
       addToCart(found.product, found.variant);
       notifyToast('success', `تمت إضافة: ${found.product.name}`);
       return true;
     }
-    notifyToast('warning', `لم يتم العثور على باركود "${code}" في هذا الفرع.`);
+    notifyToast('warning', `لم يتم العثور على منتج بهذا الباركود "${code}" في هذا الفرع.`);
     return false;
   };
 
@@ -1166,6 +1173,23 @@ export const PosTerminalView: React.FC = () => {
     effectiveCategory,
     selectedPrintFormat
   );
+  const selectedCheckoutCustomer = customers.find((c) => c.id === selectedCustomerId);
+  const effectiveSalesRepId = selectedSalesRepId || selectedCheckoutCustomer?.salesRepId || '';
+  const requiresCustomerAndRep =
+    effectiveCategory === 'credit' || effectiveCategory === 'cash_under_collection';
+  const missingCustomerForCategory = requiresCustomerAndRep && !selectedCustomerId;
+  const missingSalesRepForCategory = requiresCustomerAndRep && !effectiveSalesRepId;
+  const missingPartyMessage = missingCustomerForCategory && missingSalesRepForCategory
+    ? 'يجب اختيار العميل والمندوب المسؤول قبل اعتماد أو طباعة الفاتورة.'
+    : missingCustomerForCategory
+    ? effectiveCategory === 'credit'
+      ? 'الفاتورة الآجلة تتطلب اختيار عميل معرف أولاً.'
+      : 'فاتورة نقدية تحت التحصيل تتطلب اختيار عميل معرف أولاً.'
+    : missingSalesRepForCategory
+    ? effectiveCategory === 'credit'
+      ? 'الفاتورة الآجلة تتطلب اختيار المندوب المسؤول أولاً.'
+      : 'فاتورة نقدية تحت التحصيل تتطلب اختيار المندوب المسؤول أولاً.'
+    : '';
 
   const totalPaid = Object.values(paymentAmounts).reduce((a, b) => a + (b || 0), 0);
   const cashMethod = nonCreditActiveMethods.find((pm) => pm.type === 'cash');
@@ -1391,8 +1415,8 @@ export const PosTerminalView: React.FC = () => {
       notifyToast('warning', 'السلة فارغة.');
       return;
     }
-    if (effectiveCategory === 'credit' && !selectedCustomerId) {
-      notifyToast('error', 'يرجى اختيار العميل لإصدار فاتورة مبيعات آجلة.');
+    if (requiresCustomerAndRep && (missingCustomerForCategory || missingSalesRepForCategory)) {
+      notifyToast('error', missingPartyMessage || 'يرجى اختيار العميل والمندوب المسؤول أولاً.');
       return;
     }
     if (effectiveCategory === 'cash' && Math.abs(totalPaid - netTotal) > 0.01) {
@@ -3048,7 +3072,7 @@ export const PosTerminalView: React.FC = () => {
                             </span>
                           )}
                           <PosProductThumb
-                            src={product.imageUrl}
+                            src={normalizeProductImages(product)[0]}
                             alt={product.name}
                             imgClassName="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
                             fallback={
@@ -3084,7 +3108,7 @@ export const PosTerminalView: React.FC = () => {
                               {formatMoney(variant.price)}
                             </span>
                             <span className="text-[11px] font-mono-tabular text-slate-400">
-                              {variant.pluCode ? `PLU ${variant.pluCode}` : variant.barcode.slice(-4)}
+                              {variant.pluCode ? `PLU ${variant.pluCode}` : (variant.barcode || variant.sku || '').slice(-4)}
                             </span>
                           </div>
                         </div>
@@ -3246,7 +3270,7 @@ export const PosTerminalView: React.FC = () => {
                   >
                     <div className="w-10 h-10 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 shrink-0 flex items-center justify-center">
                       <PosProductThumb
-                        src={line.product.imageUrl}
+                        src={normalizeProductImages(line.product)[0]}
                         alt={line.product.name}
                         imgClassName="w-full h-full object-cover"
                         fallback={
@@ -3800,21 +3824,39 @@ export const PosTerminalView: React.FC = () => {
               {/* Walk-in cash customer hides customer/rep request; defined customer shows read-only summary (rep chosen via popup on main POS screen) */}
               {(() => {
                 const selectedCust = customers.find((x) => x.id === selectedCustomerId);
-                const selectedRep = salesReps.find((x) => x.id === selectedSalesRepId);
-                const isCreditWithoutCustomer = effectiveCategory === 'credit' && !selectedCustomerId;
-                const isExpanded = showCheckoutPartyMobile || isCreditWithoutCustomer;
+                const selectedRep = salesReps.find((x) => x.id === effectiveSalesRepId);
+                const isExpanded = showCheckoutPartyMobile || missingCustomerForCategory || missingSalesRepForCategory;
                 return (
                   <div className="space-y-2.5">
-                    {isCreditWithoutCustomer && (
-                      <div className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/30 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-rose-800 dark:text-rose-200">
-                        <span className="font-bold">الفاتورة الآجلة تتطلب اختيار عميل معرف من شاشة البيع الرئيسية أولاً.</span>
-                        <button
-                          type="button"
-                          onClick={() => setShowCheckoutModal(false)}
-                          className="px-2.5 py-1 rounded-lg bg-rose-700 text-white font-bold text-[11px] shrink-0 hover:bg-rose-800"
-                        >
-                          العودة لاختيار العميل
-                        </button>
+                    {(missingCustomerForCategory || missingSalesRepForCategory) && (
+                      <div
+                        role="alert"
+                        className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-800 dark:text-rose-200"
+                      >
+                        <span className="font-bold">{missingPartyMessage}</span>
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {missingCustomerForCategory && (
+                            <button
+                              type="button"
+                              onClick={() => setShowCheckoutModal(false)}
+                              className="px-2.5 py-1 rounded-lg bg-rose-700 text-white font-bold text-[11px] hover:bg-rose-800"
+                            >
+                              العودة لاختيار العميل
+                            </button>
+                          )}
+                          {salesReps.some((r) => r.active) && missingSalesRepForCategory && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSalesRepSearch('');
+                                setShowSalesRepModal(true);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-teal-700 text-white font-bold text-[11px] hover:bg-teal-800"
+                            >
+                              اختيار المندوب
+                            </button>
+                          )}
+                        </div>
                       </div>
                     )}
 
@@ -3850,7 +3892,7 @@ export const PosTerminalView: React.FC = () => {
                       </div>
                     )}
 
-                    {(effectiveCategory === 'credit' || selectedCust) && (
+                    {(requiresCustomerAndRep || selectedCust) && (
                       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 overflow-hidden">
                         <button
                           type="button"
@@ -4037,9 +4079,11 @@ export const PosTerminalView: React.FC = () => {
                 disabled={
                   isSubmittingSale ||
                   (effectiveCategory === 'cash' && Math.abs(totalPaid - netTotal) > 0.01) ||
-                  (effectiveCategory === 'credit' && !selectedCustomerId)
+                  missingCustomerForCategory ||
+                  missingSalesRepForCategory
                 }
-                className="flex-1 py-2.5 px-4 rounded-xl bg-teal-700 text-white text-sm font-bold hover:bg-teal-800 disabled:opacity-45 flex items-center justify-center gap-2 transition-colors"
+                title={missingPartyMessage || undefined}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-teal-700 text-white text-sm font-bold hover:bg-teal-800 disabled:opacity-45 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition-colors"
               >
                 <Check className="w-4 h-4" />
                 <span>

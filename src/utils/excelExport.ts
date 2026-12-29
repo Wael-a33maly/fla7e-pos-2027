@@ -133,6 +133,7 @@ const TITLE_MAP: Array<{ prefix: string; title: string }> = [
   { prefix: 'sales-reps-customer-report-', title: 'تقرير عملاء المناديب' },
   { prefix: 'delivery-zones-template-', title: 'نموذج استيراد مناطق ورسوم التوصيل' },
   { prefix: 'delivery-zones-', title: 'تقرير مناطق ورسوم التوصيل' },
+  { prefix: 'driver-orders-report-', title: 'تقرير طلبات السائقين والعمولات' },
 ];
 
 export function inferReportTitle(filename: string): string {

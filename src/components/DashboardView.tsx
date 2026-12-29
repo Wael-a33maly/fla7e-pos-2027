@@ -304,6 +304,7 @@ export const DashboardView: React.FC = () => {
     );
     for (const inv of shiftInvoices) {
       for (const p of inv.payments) {
+        if (!p || Math.abs(Number(p.amount || 0)) <= 0.0001) continue;
         const entry = pmMap.get(p.paymentMethodId) || {
           id: p.paymentMethodId,
           name: p.methodName,

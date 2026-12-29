@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
+import { offlineDb } from '../../db/dexieDb';
 import { buildScopedStorageKey, readStorageJson } from '../../utils/storage';
 import {
   SELECTIVE_RESET_GROUPS,
@@ -19,6 +20,7 @@ import {
 } from '../../utils/selectiveResetConfig';
 
 const CONFIRM_PHRASE = 'حذف محدد';
+const normalizePhrase = (val: string) => val.trim().replace(/\s+/g, ' ');
 
 export const SelectiveResetPanel: React.FC = () => {
   const {
@@ -58,6 +60,7 @@ export const SelectiveResetPanel: React.FC = () => {
   const [confirmText, setConfirmText] = useState('');
   const [adminSecret, setAdminSecret] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lastResult, setLastResult] = useState<{
     backupFileName: string;
     clearedModules: string[];
@@ -129,6 +132,7 @@ export const SelectiveResetPanel: React.FC = () => {
 
   const toggleModule = (key: SelectiveResetModuleKey) => {
     setLastResult(null);
+    setErrorMsg(null);
     setSelectedDirect((prev) =>
       prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
     );
@@ -146,54 +150,145 @@ export const SelectiveResetPanel: React.FC = () => {
   const isBothPartiesRemoved =
     closure.all.includes('customers') && closure.all.includes('suppliers');
 
-  const canExecute =
+  const isPhraseValid = normalizePhrase(confirmText) === CONFIRM_PHRASE;
+  const isSecretValid = adminSecret.trim().length > 0;
+  const isReadyToExecute =
     isSuperAdmin &&
     !activeFiscalArchiveId &&
     hasAnyAction &&
-    confirmText.trim() === CONFIRM_PHRASE &&
-    adminSecret.length > 0 &&
+    isPhraseValid &&
+    isSecretValid &&
     !submitting;
+
+  const clearClientCachesForReset = async (cleared: string[]) => {
+    const tenantId = currentTenant.id;
+    try {
+      if (cleared.includes('quotations')) {
+        localStorage.removeItem(buildScopedStorageKey('quotations_v1', tenantId));
+      }
+      if (cleared.includes('loyalty_txs')) {
+        localStorage.removeItem(buildScopedStorageKey('loyalty_txs_v1', tenantId));
+      }
+      if (cleared.includes('installments')) {
+        localStorage.removeItem(buildScopedStorageKey('installment_plans_v1', tenantId));
+      }
+      if (cleared.includes('purchase_orders')) {
+        localStorage.removeItem(buildScopedStorageKey('purchase_orders_v1', tenantId));
+      }
+      if (cleared.includes('batches_serials')) {
+        localStorage.removeItem(buildScopedStorageKey('product_batches_v1', tenantId));
+        localStorage.removeItem(buildScopedStorageKey('serial_records_v1', tenantId));
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    try {
+      const clearTasks: Promise<unknown>[] = [];
+      const clearTable = (table: { where: (idx: string) => { equals: (val: string) => { delete: () => Promise<unknown> } } }) => {
+        clearTasks.push(table.where('tenantId').equals(tenantId).delete());
+      };
+
+      if (cleared.includes('invoices_shifts')) {
+        clearTable(offlineDb.invoices);
+        clearTable(offlineDb.shifts);
+      }
+      if (cleared.includes('installments')) clearTable(offlineDb.installmentPlans);
+      if (cleared.includes('purchases')) clearTable(offlineDb.purchases);
+      if (cleared.includes('purchase_orders')) clearTable(offlineDb.purchaseOrders);
+      if (cleared.includes('warehouse_movements')) clearTable(offlineDb.warehouseInvoices);
+      if (cleared.includes('batches_serials')) {
+        clearTable(offlineDb.productBatches);
+        clearTable(offlineDb.serialRecords);
+      }
+      if (cleared.includes('expenses')) clearTable(offlineDb.expenses);
+      if (cleared.includes('accounting_vouchers')) clearTable(offlineDb.accountingVouchers);
+      if (cleared.includes('storefront_orders')) {
+        clearTable(offlineDb.storeOrders);
+        clearTable(offlineDb.driverSettlements);
+      }
+      if (cleared.includes('products_catalog')) {
+        clearTable(offlineDb.products);
+        clearTable(offlineDb.categories);
+        clearTable(offlineDb.units);
+      }
+      if (cleared.includes('customers')) clearTable(offlineDb.customers);
+      if (cleared.includes('suppliers')) clearTable(offlineDb.suppliers);
+      if (cleared.includes('notifications_audit')) clearTable(offlineDb.notifications);
+
+      // Clear any queued offline sync mutations so deleted records are not re-applied after reload
+      clearTasks.push(offlineDb.syncQueue.where('tenantId').equals(tenantId).delete());
+      await Promise.all(clearTasks);
+    } catch {
+      // ignore IndexedDB cache clear errors
+    }
+  };
 
   const handleExecuteReset = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canExecute) return;
+    if (submitting) return;
+    setErrorMsg(null);
+
+    if (activeFiscalArchiveId) {
+      const msg = 'لا يمكن تشغيل الحذف المحدد من داخل ملف سنة مالية مغلقة.';
+      setErrorMsg(msg);
+      notifyToast('error', msg);
+      return;
+    }
+    if (!hasAnyAction) {
+      const msg = 'يرجى تحديد قسم واحد على الأقل من الأقسام أعلاه (أو أحد خيارات تصفير الأرصدة) قبل تنفيذ الحذف.';
+      setErrorMsg(msg);
+      notifyToast('warning', msg);
+      return;
+    }
+    if (!isPhraseValid) {
+      const msg = `يرجى كتابة عبارة التأكيد (${CONFIRM_PHRASE}) بشكل صحيح قبل المتابعة.`;
+      setErrorMsg(msg);
+      notifyToast('error', msg);
+      return;
+    }
+    if (!isSecretValid) {
+      const msg = 'يرجى إدخال كلمة المرور أو رمز PIN للسوبر أدمن للتأكيد.';
+      setErrorMsg(msg);
+      notifyToast('error', msg);
+      return;
+    }
 
     setSubmitting(true);
     try {
       const res = await fetch('/api/v1/admin/selective-reset', {
         method: 'POST',
-        headers: getAuthHeaders(),
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           modules: selectedDirect,
           zeroProductStock: !isProductsRemoved && zeroProductStock,
           zeroPartyOpeningBalances: !isBothPartiesRemoved && zeroPartyOpeningBalances,
-          confirmPhrase: confirmText.trim(),
+          confirmPhrase: normalizePhrase(confirmText),
           credential: adminSecret,
         }),
       });
       const json = (await res.json().catch(() => null)) as {
         success?: boolean;
+        code?: string;
         message?: string;
         backupFileName?: string;
         clearedModules?: string[];
       } | null;
 
       if (!res.ok || !json?.success) {
-        notifyToast('error', json?.message || 'تعذر تنفيذ التعيين المحدد.');
+        const sessionCodes = new Set(['AUTH_REQUIRED', 'SESSION_REPLACED', 'SESSION_EXPIRED']);
+        const baseMsg = json?.message || 'تعذر تنفيذ التعيين المحدد.';
+        const fullMsg =
+          res.status === 401 && json?.code && sessionCodes.has(json.code)
+            ? `${baseMsg} يرجى تسجيل الخروج وإعادة الدخول بحساب السوبر أدمن ثم المحاولة مجدداً.`
+            : baseMsg;
+        setErrorMsg(fullMsg);
+        notifyToast('error', fullMsg);
         return;
       }
 
       const cleared = json.clearedModules || closure.all;
-      try {
-        if (cleared.includes('quotations')) {
-          localStorage.removeItem(buildScopedStorageKey('quotations_v1', currentTenant.id));
-        }
-        if (cleared.includes('loyalty_txs')) {
-          localStorage.removeItem(buildScopedStorageKey('loyalty_txs_v1', currentTenant.id));
-        }
-      } catch {
-        // ignore storage errors
-      }
+      await clearClientCachesForReset(cleared);
       setLastResult({
         backupFileName: json.backupFileName || '',
         clearedModules: cleared,
@@ -206,9 +301,11 @@ export const SelectiveResetPanel: React.FC = () => {
       notifyToast('success', 'تم تنفيذ الحذف المحدد بنجاح مع حفظ نسخة احتياطية آمنة. سيتم تحديث التطبيق الآن.');
       window.setTimeout(() => {
         window.location.reload();
-      }, 1500);
+      }, 1200);
     } catch {
-      notifyToast('error', 'فشل الاتصال بالخادم أثناء تنفيذ الحذف المحدد.');
+      const msg = 'فشل الاتصال بالخادم أثناء تنفيذ الحذف المحدد.';
+      setErrorMsg(msg);
+      notifyToast('error', msg);
     } finally {
       setSubmitting(false);
     }
@@ -361,7 +458,10 @@ export const SelectiveResetPanel: React.FC = () => {
             type="checkbox"
             disabled={isProductsRemoved || Boolean(activeFiscalArchiveId)}
             checked={!isProductsRemoved && zeroProductStock}
-            onChange={(e) => setZeroProductStock(e.target.checked)}
+            onChange={(e) => {
+              setErrorMsg(null);
+              setZeroProductStock(e.target.checked);
+            }}
             className="mt-0.5 w-4 h-4 accent-teal-600"
           />
           <div>
@@ -376,7 +476,10 @@ export const SelectiveResetPanel: React.FC = () => {
             type="checkbox"
             disabled={isBothPartiesRemoved || Boolean(activeFiscalArchiveId)}
             checked={!isBothPartiesRemoved && zeroPartyOpeningBalances}
-            onChange={(e) => setZeroPartyOpeningBalances(e.target.checked)}
+            onChange={(e) => {
+              setErrorMsg(null);
+              setZeroPartyOpeningBalances(e.target.checked);
+            }}
             className="mt-0.5 w-4 h-4 accent-teal-600"
           />
           <div>
@@ -399,6 +502,7 @@ export const SelectiveResetPanel: React.FC = () => {
             <button
               type="button"
               onClick={() => {
+                setErrorMsg(null);
                 setSelectedDirect([]);
                 setZeroProductStock(false);
                 setZeroPartyOpeningBalances(false);
@@ -433,7 +537,10 @@ export const SelectiveResetPanel: React.FC = () => {
             <input
               type="text"
               value={confirmText}
-              onChange={(e) => setConfirmText(e.target.value)}
+              onChange={(e) => {
+                setErrorMsg(null);
+                setConfirmText(e.target.value);
+              }}
               disabled={Boolean(activeFiscalArchiveId)}
               placeholder={CONFIRM_PHRASE}
               className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-bold"
@@ -446,13 +553,38 @@ export const SelectiveResetPanel: React.FC = () => {
             <input
               type="password"
               value={adminSecret}
-              onChange={(e) => setAdminSecret(e.target.value)}
+              onChange={(e) => {
+                setErrorMsg(null);
+                setAdminSecret(e.target.value);
+              }}
               disabled={Boolean(activeFiscalArchiveId)}
-              placeholder="أدخل كلمة المرور للتأكيد"
+              placeholder="أدخل رمز PIN أو كلمة المرور للتأكيد"
               className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-bold"
             />
           </div>
         </div>
+
+        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2">
+          <span className={hasAnyAction ? 'text-emerald-700 dark:text-emerald-400 font-bold' : ''}>
+            {hasAnyAction ? '✓' : '○'} اختيار قسم أو تصفير
+          </span>
+          <span className={isPhraseValid ? 'text-emerald-700 dark:text-emerald-400 font-bold' : ''}>
+            {isPhraseValid ? '✓' : '○'} عبارة «{CONFIRM_PHRASE}»
+          </span>
+          <span className={isSecretValid ? 'text-emerald-700 dark:text-emerald-400 font-bold' : ''}>
+            {isSecretValid ? '✓' : '○'} رمز PIN / كلمة المرور
+          </span>
+        </div>
+
+        {errorMsg && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-300 bg-rose-50 dark:bg-rose-950/40 dark:border-rose-800 px-4 py-3 text-rose-900 dark:text-rose-200 flex items-center gap-2 font-bold"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
 
         {lastResult && (
           <div className="rounded-xl border border-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 px-4 py-3 text-emerald-900 dark:text-emerald-200 flex items-center gap-2 font-semibold">
@@ -466,8 +598,12 @@ export const SelectiveResetPanel: React.FC = () => {
         <div className="flex items-center justify-end">
           <button
             type="submit"
-            disabled={!canExecute}
-            className="px-5 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 text-white font-black inline-flex items-center gap-2 shadow-sm"
+            disabled={submitting || Boolean(activeFiscalArchiveId)}
+            className={`px-5 py-2.5 rounded-xl font-black inline-flex items-center gap-2 shadow-sm transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+              isReadyToExecute
+                ? 'bg-rose-700 hover:bg-rose-800 text-white'
+                : 'bg-rose-600/80 hover:bg-rose-700 text-white'
+            }`}
           >
             {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
             <span>{submitting ? 'جارٍ الحفظ الاحتياطي والتنفيذ...' : 'تنفيذ الحذف المحدد الآن'}</span>

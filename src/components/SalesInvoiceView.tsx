@@ -255,6 +255,23 @@ export const SalesInvoiceView: React.FC = () => {
     [customerId, customers]
   );
 
+  const effectiveSalesRepId = salesRepId || selectedCustomer?.salesRepId || '';
+  const requiresCustomerAndRep =
+    effectiveCategory === 'credit' || effectiveCategory === 'cash_under_collection';
+  const missingCustomer = requiresCustomerAndRep && !customerId;
+  const missingSalesRep = requiresCustomerAndRep && !effectiveSalesRepId;
+  const partyValidationMessage = missingCustomer && missingSalesRep
+    ? 'يرجى اختيار العميل والمندوب المسؤول قبل اعتماد أو طباعة الفاتورة.'
+    : missingCustomer
+    ? effectiveCategory === 'credit'
+      ? 'يرجى اختيار العميل لإصدار فاتورة آجلة وإدراجها في كشف حسابه.'
+      : 'يرجى اختيار العميل لإصدار فاتورة نقدية تحت التحصيل وإدراجها في كشف حسابه.'
+    : missingSalesRep
+    ? effectiveCategory === 'credit'
+      ? 'يرجى اختيار المندوب المسؤول لإصدار الفاتورة الآجلة.'
+      : 'يرجى اختيار المندوب المسؤول لإصدار فاتورة نقدية تحت التحصيل.'
+    : '';
+
   const handleCustomerChange = (nextCustId: string) => {
     setCustomerId(nextCustId);
     if (nextCustId) {
@@ -484,16 +501,11 @@ export const SalesInvoiceView: React.FC = () => {
       return;
     }
 
-    // Credit / Cash under collection strictly require a customer so it links to their account statement
-    if (
-      (effectiveCategory === 'credit' || effectiveCategory === 'cash_under_collection') &&
-      !customerId
-    ) {
+    // Credit / Cash under collection strictly require both a customer and a sales rep
+    if (requiresCustomerAndRep && (!customerId || !effectiveSalesRepId)) {
       notifyToast(
         'error',
-        effectiveCategory === 'credit'
-          ? 'يرجى اختيار العميل لإصدار فاتورة آجلة وإدراجها في كشف حسابه.'
-          : 'يرجى اختيار العميل لإصدار فاتورة نقدية تحت التحصيل وإدراجها في كشف حسابه.'
+        partyValidationMessage || 'يرجى اختيار العميل والمندوب المسؤول قبل اعتماد الفاتورة.'
       );
       return;
     }
@@ -954,13 +966,16 @@ export const SalesInvoiceView: React.FC = () => {
 
               <div>
                 <label className="block font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                  المندوب المسؤول
+                  المندوب المسؤول{' '}
+                  {requiresCustomerAndRep && (
+                    <span className="text-rose-600 font-bold">(مطلوب)</span>
+                  )}
                 </label>
                 <SearchablePicker
                   options={salesRepOptions}
                   value={salesRepId}
                   onChange={setSalesRepId}
-                  placeholder="بدون مندوب..."
+                  placeholder={requiresCustomerAndRep ? 'اختر المندوب المسؤول...' : 'بدون مندوب...'}
                   clearable
                 />
               </div>
@@ -990,6 +1005,7 @@ export const SalesInvoiceView: React.FC = () => {
               <div className="w-full md:w-[480px]">
                 <ProductScanInput
                   options={scanOptions}
+                  scalePrefixes={currentTenant.settings.scaleBarcodePrefixes}
                   onSelect={(opt) => addProductToLines(opt.productId, opt.variantId)}
                   onNotFound={(q) => handleBarcodeMatch(q)}
                   onOpenCamera={() => setShowCameraModal(true)}
@@ -1378,6 +1394,15 @@ export const SalesInvoiceView: React.FC = () => {
                 )}
               </div>
 
+              {partyValidationMessage && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-[11px] font-bold text-rose-800 dark:text-rose-200"
+                >
+                  {partyValidationMessage}
+                </div>
+              )}
+
               <div className="flex items-center gap-2 pt-2">
                 <button
                   type="button"
@@ -1388,9 +1413,16 @@ export const SalesInvoiceView: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  disabled={isSubmitting || lines.length === 0 || !myOpenShift}
+                  disabled={
+                    isSubmitting ||
+                    lines.length === 0 ||
+                    !myOpenShift ||
+                    missingCustomer ||
+                    missingSalesRep
+                  }
+                  title={partyValidationMessage || undefined}
                   onClick={handleSubmitInvoice}
-                  className="flex-1 px-4 py-3 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white font-black text-sm inline-flex items-center justify-center gap-2 shadow-sm transition"
+                  className="flex-1 px-4 py-3 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:cursor-not-allowed text-white font-black text-sm inline-flex items-center justify-center gap-2 shadow-sm transition"
                 >
                   <Check className="w-4 h-4" />
                   <span>

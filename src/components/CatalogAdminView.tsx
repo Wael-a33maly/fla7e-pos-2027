@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   ChevronDown,
   ChevronUp,
@@ -18,6 +19,7 @@ import {
   RefreshCw,
   Scale,
   Search,
+  Star,
   Store,
   Trash2,
   Upload,
@@ -50,7 +52,16 @@ import {
   normalizeGeoLabel,
   resolveEntityGeo,
 } from '../utils/deliveryHelpers';
-import { compressProductImageFile } from '../utils/productImage';
+import {
+  CATALOG_IMAGE_WARNING_BYTES,
+  MAX_CATALOG_IMAGE_BYTES,
+  MAX_CATALOG_IMAGE_COUNT,
+  MAX_PRODUCT_IMAGES_PER_PRODUCT,
+  compressProductImageFile,
+  formatCatalogImageMb,
+  getCatalogImageQuotaStats,
+  normalizeProductImages,
+} from '../utils/productImage';
 
 type CatalogSubTab =
   | 'products'
@@ -205,10 +216,13 @@ export const CatalogAdminView: React.FC = () => {
   const [previewShowBarcodes, setPreviewShowBarcodes] = useState(false);
   const [imageUploading, setImageUploading] = useState(false);
   const [imageUploadError, setImageUploadError] = useState('');
+  const [imageUploadNotice, setImageUploadNotice] = useState('');
+  const [previewGalleryIdx, setPreviewGalleryIdx] = useState(0);
   const productImageInputRef = useRef<HTMLInputElement | null>(null);
 
   const openProductPreview = (product: Product) => {
     setPreviewProductId(product.id);
+    setPreviewGalleryIdx(0);
     setPreviewVarSearch('');
     setPreviewShowBarcodes(product.variants.length <= 8);
   };
@@ -244,6 +258,16 @@ export const CatalogAdminView: React.FC = () => {
     () => (previewProductId ? products.find((p) => p.id === previewProductId) || null : null),
     [previewProductId, products]
   );
+
+  const catalogImageQuota = useMemo(() => getCatalogImageQuotaStats(products), [products]);
+
+  const modalCatalogImageQuota = useMemo(() => {
+    if (!editingProduct) return catalogImageQuota;
+    return getCatalogImageQuotaStats(products, {
+      overrideProductId: editingProduct.id,
+      overrideImages: normalizeProductImages(editingProduct),
+    });
+  }, [catalogImageQuota, editingProduct, products]);
 
   const getWarehouseStockInProduct = (product: Product, warehouseId: string): number => {
     const wh = warehouses.find((w) => w.id === warehouseId);
@@ -701,6 +725,7 @@ export const CatalogAdminView: React.FC = () => {
       name: '',
       nameEn: '',
       imageUrl: '',
+      imageUrls: [],
       branchIds: defaultBranchIds,
       warehouseIds: defaultWhIds,
       active: true,
@@ -725,27 +750,147 @@ export const CatalogAdminView: React.FC = () => {
     setProductModalTab('basic');
     setExpandedVariantId(initialVarId);
     setImageUploadError('');
+    setImageUploadNotice('');
     setShowProductModal(true);
   };
 
-  const handleProductImageFileChange = async (file: File | null) => {
-    if (!file || !canCatalog || !editingProduct) return;
+  const handleProductImageFilesChange = async (fileList: FileList | null) => {
+    const files = fileList ? Array.from(fileList) : [];
+    if (files.length === 0 || !canCatalog || !editingProduct) return;
+
     setImageUploadError('');
+    setImageUploadNotice('');
     setImageUploading(true);
+
     try {
-      const compressed = await compressProductImageFile(file);
-      setEditingProduct((prev) => (prev ? { ...prev, imageUrl: compressed.dataUrl } : prev));
-      notifyToast('success', `تم تجهيز وضغط صورة المنتج (${Math.round(compressed.byteSize / 1024)} KB).`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'يرجى استخدام JPG أو PNG';
-      setImageUploadError(msg);
-      notifyToast('warning', `${msg} — يمكنك حفظ المنتج بدون صورة.`);
+      let workingImages = normalizeProductImages(editingProduct);
+      let adaptiveNoticeShown = '';
+
+      for (const file of files) {
+        if (workingImages.length >= MAX_PRODUCT_IMAGES_PER_PRODUCT) {
+          const capMsg = `الحد الأقصى ${MAX_PRODUCT_IMAGES_PER_PRODUCT} صور لكل منتج — يمكنك إزالة صورة أو تعيين صورة أخرى كرئيسية.`;
+          setImageUploadError(capMsg);
+          notifyToast('warning', capMsg);
+          break;
+        }
+
+        const currentStats = getCatalogImageQuotaStats(products, {
+          overrideProductId: editingProduct.id,
+          overrideImages: workingImages,
+        });
+
+        if (currentStats.isLimitReached) {
+          const quotaMsg =
+            currentStats.limitReason === 'bytes'
+              ? `تم بلوغ سقف مساحة صور الكتالوج (7.5 MB). أزل صوراً غير مستخدمة لتحرير مساحة — يمكنك حفظ المنتج بدون صورة جديدة.`
+              : `تم بلوغ الحد الأقصى لصور الكتالوج (${MAX_CATALOG_IMAGE_COUNT} صورة). أزل صوراً غير مستخدمة لإضافة صور جديدة — يمكنك حفظ المنتج بدون صورة.`;
+          setImageUploadError(quotaMsg);
+          notifyToast('warning', quotaMsg);
+          break;
+        }
+
+        try {
+          let compressed = await compressProductImageFile(file, {
+            existingImageCount: currentStats.totalCount,
+            existingTotalBytes: currentStats.totalBytes,
+          });
+
+          // If this image would push tenant over 7.5 MB in non-emergency profile, retry in emergency profile first
+          if (
+            currentStats.totalBytes + compressed.dataUrlBytes > MAX_CATALOG_IMAGE_BYTES &&
+            compressed.profile !== 'emergency'
+          ) {
+            compressed = await compressProductImageFile(file, {
+              existingImageCount: currentStats.totalCount,
+              existingTotalBytes: CATALOG_IMAGE_WARNING_BYTES,
+            });
+          }
+
+          if (currentStats.totalBytes + compressed.dataUrlBytes > MAX_CATALOG_IMAGE_BYTES) {
+            const overflowMsg =
+              'حجم هذه الصورة يتجاوز المساحة المتبقية من سقف الكتالوج (7.5 MB). أزل صوراً حالية أولاً أو احفظ المنتج بدونها.';
+            setImageUploadError(overflowMsg);
+            notifyToast('warning', overflowMsg);
+            break;
+          }
+
+          if (workingImages.includes(compressed.dataUrl)) {
+            continue;
+          }
+
+          workingImages = [...workingImages, compressed.dataUrl].slice(0, MAX_PRODUCT_IMAGES_PER_PRODUCT);
+          setEditingProduct((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  imageUrls: workingImages,
+                  imageUrl: workingImages[0] || '',
+                }
+              : prev
+          );
+
+          if (compressed.notice) {
+            adaptiveNoticeShown = compressed.notice;
+            setImageUploadNotice(compressed.notice);
+          }
+
+          notifyToast(
+            'success',
+            `تم تجهيز الصورة (${Math.round(compressed.byteSize / 1024)} KB)${
+              compressed.notice ? ` — ${compressed.notice}` : ''
+            }.`
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'يرجى استخدام JPG أو PNG';
+          setImageUploadError(msg);
+          notifyToast('warning', `${msg} — يمكنك حفظ المنتج بدون صورة.`);
+        }
+      }
+
+      if (adaptiveNoticeShown) {
+        setImageUploadNotice(adaptiveNoticeShown);
+      }
     } finally {
       setImageUploading(false);
       if (productImageInputRef.current) {
         productImageInputRef.current.value = '';
       }
     }
+  };
+
+  const setPrimaryProductImage = (index: number) => {
+    if (!editingProduct) return;
+    const imgs = normalizeProductImages(editingProduct);
+    if (index <= 0 || index >= imgs.length) return;
+    const next = [imgs[index], ...imgs.filter((_, i) => i !== index)];
+    setEditingProduct({
+      ...editingProduct,
+      imageUrls: next,
+      imageUrl: next[0] || '',
+    });
+  };
+
+  const removeProductImageAt = (index: number) => {
+    if (!editingProduct) return;
+    const imgs = normalizeProductImages(editingProduct);
+    const next = imgs.filter((_, i) => i !== index);
+    setImageUploadError('');
+    setEditingProduct({
+      ...editingProduct,
+      imageUrls: next,
+      imageUrl: next[0] || '',
+    });
+  };
+
+  const clearAllProductImages = () => {
+    if (!editingProduct) return;
+    setImageUploadError('');
+    setImageUploadNotice('');
+    setEditingProduct({
+      ...editingProduct,
+      imageUrls: [],
+      imageUrl: '',
+    });
   };
 
   const addVariantToEditing = () => {
@@ -1889,6 +2034,22 @@ export const CatalogAdminView: React.FC = () => {
                 <Download className="w-3.5 h-3.5" />
                 <span>تصدير CSV</span>
               </button>
+              <span
+                data-testid="catalog-image-quota-badge"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold tabular-nums whitespace-nowrap ${
+                  catalogImageQuota.isLimitReached
+                    ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                    : catalogImageQuota.isWarning
+                    ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300'
+                    : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  صور الكتالوج: {catalogImageQuota.totalCount} / {catalogImageQuota.maxCount} ·{' '}
+                  {formatCatalogImageMb(catalogImageQuota.totalBytes)} / 7.5 MB
+                </span>
+              </span>
               <button
                 type="button"
                 onClick={openNewProductModal}
@@ -1899,6 +2060,25 @@ export const CatalogAdminView: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {catalogImageQuota.isWarning && (
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-center justify-between gap-3 ${
+                catalogImageQuota.isLimitReached
+                  ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                  : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  {catalogImageQuota.isLimitReached
+                    ? 'تم بلوغ الحد الأقصى لصور الكتالوج (100 صورة أو 7.5 MB). يُمنع رفع صور جديدة حفاظاً على استقرار المزامنة، ويمكنك إزالة صور غير مستخدمة لتحرير مساحة.'
+                    : `تنبيه مبكر: استُهلك أكثر من 80% من مساحة صور الكتالوج (${catalogImageQuota.totalCount} / ${catalogImageQuota.maxCount} صورة · ${formatCatalogImageMb(catalogImageQuota.totalBytes)} / 7.5 MB).`}
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Compact Products Table (Product & Actions Only — Details in Preview Modal) */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
@@ -1928,19 +2108,30 @@ export const CatalogAdminView: React.FC = () => {
                         <tr key={product.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors">
                           <td className="py-3 px-4 font-bold text-slate-900 dark:text-slate-100">
                             <div className="flex items-center gap-2.5">
-                              <div className="w-9 h-9 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0 flex items-center justify-center">
-                                {product.imageUrl ? (
-                                  <img
-                                    src={product.imageUrl}
-                                    alt={product.name}
-                                    loading="lazy"
-                                    decoding="async"
-                                    className="w-full h-full object-cover"
-                                  />
-                                ) : (
-                                  <Package className="w-4 h-4 text-slate-400" />
-                                )}
-                              </div>
+                              {(() => {
+                                const rowImgs = normalizeProductImages(product);
+                                const primaryRowImg = rowImgs[0] || '';
+                                return (
+                                  <div className="relative w-9 h-9 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0 flex items-center justify-center">
+                                    {primaryRowImg ? (
+                                      <img
+                                        src={primaryRowImg}
+                                        alt={product.name}
+                                        loading="lazy"
+                                        decoding="async"
+                                        className="w-full h-full object-cover"
+                                      />
+                                    ) : (
+                                      <Package className="w-4 h-4 text-slate-400" />
+                                    )}
+                                    {rowImgs.length > 1 && (
+                                      <span className="absolute bottom-0 left-0 px-1 bg-slate-900/80 text-white text-[9px] font-bold leading-tight rounded-tr">
+                                        +{rowImgs.length - 1}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                               <div className="min-w-0">
                                 <button
                                   type="button"
@@ -1995,10 +2186,14 @@ export const CatalogAdminView: React.FC = () => {
                                 type="button"
                                 onClick={() => {
                                   const clone = structuredClone(product);
+                                  const imgs = normalizeProductImages(clone);
+                                  clone.imageUrls = imgs;
+                                  clone.imageUrl = imgs[0] || '';
                                   setEditingProduct(clone);
                                   setProductModalTab('basic');
                                   setExpandedVariantId(clone.variants[0]?.id || null);
                                   setImageUploadError('');
+                                  setImageUploadNotice('');
                                   setShowProductModal(true);
                                 }}
                                 title="تعديل المنتج والتباينات"
@@ -3979,6 +4174,46 @@ export const CatalogAdminView: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Product Image Gallery Strip (Preview Modal) */}
+                {(() => {
+                  const previewImgs = normalizeProductImages(activePreviewProduct);
+                  if (previewImgs.length === 0) return null;
+                  const activeImg = previewImgs[Math.min(previewGalleryIdx, previewImgs.length - 1)] || previewImgs[0];
+                  return (
+                    <div className="flex flex-wrap items-center gap-3 p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/30 no-print">
+                      <div className="w-16 h-16 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shrink-0">
+                        <img src={activeImg} alt={activePreviewProduct.name} className="w-full h-full object-cover" />
+                      </div>
+                      <div className="flex-1 min-w-0 space-y-1.5">
+                        <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                          معرض صور المنتج ({previewImgs.length} / {MAX_PRODUCT_IMAGES_PER_PRODUCT})
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {previewImgs.map((imgSrc, idx) => (
+                            <button
+                              key={`${imgSrc.slice(0, 24)}-${idx}`}
+                              type="button"
+                              onClick={() => setPreviewGalleryIdx(idx)}
+                              className={`relative w-10 h-10 rounded-md overflow-hidden border-2 transition-all ${
+                                idx === Math.min(previewGalleryIdx, previewImgs.length - 1)
+                                  ? 'border-teal-600 ring-1 ring-teal-600/30'
+                                  : 'border-slate-200 dark:border-slate-700 opacity-75 hover:opacity-100'
+                              }`}
+                            >
+                              <img src={imgSrc} alt={`${activePreviewProduct.name} ${idx + 1}`} className="w-full h-full object-cover" />
+                              {idx === 0 && (
+                                <span className="absolute bottom-0 inset-x-0 bg-teal-700/90 text-white text-[8px] font-bold text-center">
+                                  رئيسية
+                                </span>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Inline Compact Warehouses & Description Line */}
                 {(previewAuthorizedWhs.length > 0 || activePreviewProduct.description) && (
                   <div className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 print:border-slate-300 text-[11px] leading-snug text-slate-700 dark:text-slate-300 print:text-slate-900 flex flex-wrap gap-x-4 gap-y-0.5">
@@ -4223,10 +4458,15 @@ export const CatalogAdminView: React.FC = () => {
                     type="button"
                     onClick={() => {
                       const clone = structuredClone(activePreviewProduct);
+                      const imgs = normalizeProductImages(clone);
+                      clone.imageUrls = imgs;
+                      clone.imageUrl = imgs[0] || '';
                       setPreviewProductId(null);
                       setEditingProduct(clone);
                       setProductModalTab('basic');
                       setExpandedVariantId(clone.variants[0]?.id || null);
+                      setImageUploadError('');
+                      setImageUploadNotice('');
                       setShowProductModal(true);
                     }}
                     className="px-3.5 py-1.5 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center gap-1.5 hover:bg-teal-800"
@@ -4384,78 +4624,195 @@ export const CatalogAdminView: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Product Image Upload & Square Preview */}
-                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 flex flex-col sm:flex-row sm:items-center gap-3.5">
-                    <div className="w-24 h-24 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden shrink-0 flex items-center justify-center">
-                      {editingProduct.imageUrl ? (
-                        <img
-                          src={editingProduct.imageUrl}
-                          alt={editingProduct.name || 'صورة المنتج'}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex flex-col items-center justify-center text-slate-400 gap-1 p-2 text-center">
-                          <ImageIcon className="w-6 h-6" />
-                          <span className="text-[10px] font-semibold">بدون صورة</span>
+                  {/* Multi-Image Product Upload (1-5 images, primary + gallery) & Quota Meter */}
+                  {(() => {
+                    const editingImages = normalizeProductImages(editingProduct);
+                    const primaryImage = editingImages[0] || '';
+                    const atProductMax = editingImages.length >= MAX_PRODUCT_IMAGES_PER_PRODUCT;
+                    const uploadDisabled = imageUploading || modalCatalogImageQuota.isLimitReached || atProductMax;
+
+                    return (
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-3.5">
+                          <div className="w-24 h-24 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden shrink-0 flex items-center justify-center relative">
+                            {primaryImage ? (
+                              <>
+                                <img
+                                  src={primaryImage}
+                                  alt={editingProduct.name || 'صورة المنتج'}
+                                  className="w-full h-full object-cover"
+                                />
+                                <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-teal-700/90 text-white text-[9px] font-bold">
+                                  رئيسية
+                                </span>
+                              </>
+                            ) : (
+                              <div className="flex flex-col items-center justify-center text-slate-400 gap-1 p-2 text-center">
+                                <ImageIcon className="w-6 h-6" />
+                                <span className="text-[10px] font-semibold">بدون صورة</span>
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex-1 space-y-2 min-w-0">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="font-bold text-slate-800 dark:text-slate-200">
+                                صور المنتج (اختيارية · {editingImages.length} / {MAX_PRODUCT_IMAGES_PER_PRODUCT})
+                              </div>
+                              <span
+                                data-testid="modal-image-quota-badge"
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold tabular-nums ${
+                                  modalCatalogImageQuota.isLimitReached
+                                    ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                                    : modalCatalogImageQuota.isWarning
+                                    ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300'
+                                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                صور الكتالوج: {modalCatalogImageQuota.totalCount} / {modalCatalogImageQuota.maxCount} ·{' '}
+                                {formatCatalogImageMb(modalCatalogImageQuota.totalBytes)} / 7.5 MB
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                              يمكنك رفع حتى {MAX_PRODUCT_IMAGES_PER_PRODUCT} صور للمنتج (بحد أقصى 5 ميجابايت قبل الضغط). الصورة الأولى هي الرئيسية في POS والمتجر الإلكتروني، والباقي في معرض المنتج.
+                            </p>
+                            {canCatalog && (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <input
+                                  ref={productImageInputRef}
+                                  type="file"
+                                  accept="image/*"
+                                  multiple
+                                  aria-label="رفع صورة المنتج"
+                                  onChange={(e) => {
+                                    void handleProductImageFilesChange(e.target.files);
+                                  }}
+                                  className="hidden"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={uploadDisabled}
+                                  onClick={() => productImageInputRef.current?.click()}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                                >
+                                  <Upload className="w-3.5 h-3.5" />
+                                  <span>
+                                    {imageUploading
+                                      ? 'جارٍ ضغط الصور...'
+                                      : modalCatalogImageQuota.isLimitReached
+                                      ? 'تم بلوغ سقف صور الكتالوج'
+                                      : atProductMax
+                                      ? 'الحد الأقصى 5 صور للمنتج'
+                                      : editingImages.length > 0
+                                      ? 'إضافة صور أخرى'
+                                      : 'اختيار صور من الجهاز'}
+                                  </span>
+                                </button>
+                                {editingImages.length === 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={clearAllProductImages}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-900/40 font-semibold transition-colors"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>إزالة الصورة</span>
+                                  </button>
+                                )}
+                                {editingImages.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={clearAllProductImages}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-900/40 font-semibold transition-colors"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>إزالة جميع الصور</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      )}
-                    </div>
-                    <div className="flex-1 space-y-2 min-w-0">
-                      <div className="font-bold text-slate-800 dark:text-slate-200">
-                        صورة المنتج (اختيارية)
-                      </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                        تظهر في بطاقات شاشة البيع (POS) والمتجر الإلكتروني (/store). يُسمح بحد أقصى 5 ميجابايت قبل الضغط، ويتم تصغيرها تلقائياً إلى 800px بصيغة JPEG.
-                      </p>
-                      {canCatalog && (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            ref={productImageInputRef}
-                            type="file"
-                            accept="image/*"
-                            aria-label="رفع صورة المنتج"
-                            onChange={(e) => {
-                              void handleProductImageFileChange(e.target.files?.[0] || null);
-                            }}
-                            className="hidden"
-                          />
-                          <button
-                            type="button"
-                            disabled={imageUploading}
-                            onClick={() => productImageInputRef.current?.click()}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold disabled:opacity-60 transition-colors"
-                          >
-                            <Upload className="w-3.5 h-3.5" />
+
+                        {modalCatalogImageQuota.isLimitReached && (
+                          <div className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                             <span>
-                              {imageUploading
-                                ? 'جارٍ ضغط الصورة...'
-                                : editingProduct.imageUrl
-                                ? 'تغيير الصورة'
-                                : 'اختيار صورة من الجهاز'}
+                              تم بلوغ الحد الأقصى لصور الكتالوج ({modalCatalogImageQuota.maxCount} صورة أو 7.5 MB). يمكنك حفظ المنتج بدون صور جديدة أو إزالة صور حالية لتحرير مساحة.
                             </span>
-                          </button>
-                          {editingProduct.imageUrl && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setImageUploadError('');
-                                setEditingProduct({ ...editingProduct, imageUrl: '' });
-                              }}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-900/40 font-semibold transition-colors"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>إزالة الصورة</span>
-                            </button>
-                          )}
-                        </div>
-                      )}
-                      {imageUploadError && (
-                        <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1.5">
-                          {imageUploadError}
-                        </div>
-                      )}
-                    </div>
-                  </div>
+                          </div>
+                        )}
+
+                        {!modalCatalogImageQuota.isLimitReached && modalCatalogImageQuota.isWarning && (
+                          <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              تنبيه مبكر: اقتربت من الحد الأقصى لصور الكتالوج ({modalCatalogImageQuota.totalCount} / {modalCatalogImageQuota.maxCount} صورة · {formatCatalogImageMb(modalCatalogImageQuota.totalBytes)} / 7.5 MB).
+                            </span>
+                          </div>
+                        )}
+
+                        {imageUploadNotice && (
+                          <div className="text-[11px] font-semibold text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 rounded-lg px-2.5 py-1.5">
+                            {imageUploadNotice}
+                          </div>
+                        )}
+
+                        {imageUploadError && (
+                          <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1.5">
+                            {imageUploadError}
+                          </div>
+                        )}
+
+                        {editingImages.length > 0 && (
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
+                            {editingImages.map((imgSrc, idx) => (
+                              <div
+                                key={`${imgSrc.slice(0, 24)}-${idx}`}
+                                className={`rounded-lg border p-1.5 bg-white dark:bg-slate-900 space-y-1.5 ${
+                                  idx === 0
+                                    ? 'border-teal-500 ring-1 ring-teal-500/20'
+                                    : 'border-slate-200 dark:border-slate-700'
+                                }`}
+                              >
+                                <div className="relative aspect-square rounded-md overflow-hidden bg-slate-100 dark:bg-slate-800">
+                                  <img
+                                    src={imgSrc}
+                                    alt={`${editingProduct.name || 'صورة المنتج'} ${idx + 1}`}
+                                    className="w-full h-full object-cover"
+                                  />
+                                  {idx === 0 && (
+                                    <span className="absolute top-1 right-1 px-1.5 py-0.5 rounded bg-teal-700/90 text-white text-[9px] font-bold">
+                                      الرئيسية
+                                    </span>
+                                  )}
+                                  {canCatalog && (
+                                    <button
+                                      type="button"
+                                      onClick={() => removeProductImageAt(idx)}
+                                      aria-label={`حذف الصورة ${idx + 1}`}
+                                      title="حذف الصورة"
+                                      className="absolute top-1 left-1 w-5 h-5 rounded-full bg-rose-600/90 hover:bg-rose-700 text-white flex items-center justify-center shadow-sm"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+                                {canCatalog && idx > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPrimaryProductImage(idx)}
+                                    className="w-full inline-flex items-center justify-center gap-1 py-1 px-1.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-teal-50 dark:hover:bg-teal-950/40 text-slate-700 dark:text-slate-200 hover:text-teal-700 text-[10px] font-semibold transition-colors"
+                                  >
+                                    <Star className="w-3 h-3" />
+                                    <span>تعيين كرئيسية</span>
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   <div className="space-y-3 bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5">
                     <div>

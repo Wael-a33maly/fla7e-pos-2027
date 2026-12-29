@@ -59,6 +59,7 @@ import {
   STORE_ORDER_STATUS_LABELS,
   STORE_PAYMENT_METHOD_LABELS,
 } from '../utils/storeHelpers';
+import { normalizeProductImages } from '../utils/productImage';
 import { readStorageJson, removeStorageKey, writeStorageJson } from '../utils/storage';
 import { StoreCustomerDashboardModal, type DashboardCustomer } from './store/StoreCustomerDashboardModal';
 import { CascadingGeoPicker } from './ui/CascadingGeoPicker';
@@ -89,6 +90,7 @@ interface PublicProduct {
   nameEn: string;
   description: string;
   imageUrl: string;
+  imageUrls?: string[];
   branchIds: string[];
   isFeatured: boolean;
   createdAt: string;
@@ -313,6 +315,7 @@ export const StorefrontView: React.FC = () => {
 
   // Modals & drawers
   const [activeProduct, setActiveProduct] = useState<PublicProduct | null>(null);
+  const [activeGalleryIdx, setActiveGalleryIdx] = useState<number>(0);
   const [selectedVariantId, setSelectedVariantId] = useState<string>('');
   const [modalQty, setModalQty] = useState<number>(1);
   const [cartOpen, setCartOpen] = useState(false);
@@ -1232,6 +1235,7 @@ export const StorefrontView: React.FC = () => {
 
   const openProductModal = (prod: PublicProduct) => {
     setActiveProduct(prod);
+    setActiveGalleryIdx(0);
     setSelectedVariantId(prod.variants[0]?.id || '');
     setModalQty(1);
   };
@@ -1258,15 +1262,28 @@ export const StorefrontView: React.FC = () => {
           onClick={() => openProductModal(prod)}
           className="relative w-full h-32 sm:h-36 bg-slate-100 dark:bg-slate-800 overflow-hidden text-right block"
         >
-          <ProductImageOrLogo
-            src={prod.imageUrl}
-            alt={prod.name}
-            logoUrl={company?.logoDataUrl}
-            companyName={company?.name}
-            imgClassName="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-            logoPaddingClassName="p-4"
-            iconClassName="w-8 h-8"
-          />
+          {(() => {
+            const cardImgs = normalizeProductImages(prod);
+            const primaryCardImg = cardImgs[0] || '';
+            return (
+              <>
+                <ProductImageOrLogo
+                  src={primaryCardImg}
+                  alt={prod.name}
+                  logoUrl={company?.logoDataUrl}
+                  companyName={company?.name}
+                  imgClassName="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                  logoPaddingClassName="p-4"
+                  iconClassName="w-8 h-8"
+                />
+                {cardImgs.length > 1 && (
+                  <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[10px] font-bold tabular-nums shadow-sm">
+                    {cardImgs.length} صور
+                  </span>
+                )}
+              </>
+            );
+          })()}
 
           {/* Discount & Combo badges — compact corner markers */}
           {disc && (
@@ -3066,22 +3083,84 @@ export const StorefrontView: React.FC = () => {
                 <X className="w-4 h-4" />
               </button>
               <div className="grid grid-cols-1 sm:grid-cols-2">
-                <div className="h-56 sm:h-full min-h-[240px] bg-slate-100 dark:bg-slate-800 relative">
-                  <ProductImageOrLogo
-                    src={activeProduct.imageUrl}
-                    alt={activeProduct.name}
-                    logoUrl={company.logoDataUrl}
-                    companyName={company.name}
-                    imgClassName="w-full h-full object-cover"
-                    logoPaddingClassName="p-8"
-                    iconClassName="w-12 h-12"
-                  />
-                  {activeProductDisc && (
-                    <span className="absolute top-3 right-3 px-2 py-1 rounded-lg bg-rose-600 text-white text-xs font-bold">
-                      خصم {activeProductDisc.discountPercent}%
-                    </span>
-                  )}
-                </div>
+                {(() => {
+                  const galleryImgs = normalizeProductImages(activeProduct);
+                  const safeIdx = galleryImgs.length > 0 ? Math.min(activeGalleryIdx, galleryImgs.length - 1) : 0;
+                  const displayedSrc = galleryImgs[safeIdx] || '';
+                  return (
+                    <div className="flex flex-col bg-slate-100 dark:bg-slate-800">
+                      <div className="h-56 sm:h-64 min-h-[220px] flex-1 bg-slate-100 dark:bg-slate-800 relative">
+                        <ProductImageOrLogo
+                          src={displayedSrc}
+                          alt={activeProduct.name}
+                          logoUrl={company.logoDataUrl}
+                          companyName={company.name}
+                          imgClassName="w-full h-full object-cover"
+                          logoPaddingClassName="p-8"
+                          iconClassName="w-12 h-12"
+                        />
+                        {activeProductDisc && (
+                          <span className="absolute top-3 right-3 px-2 py-1 rounded-lg bg-rose-600 text-white text-xs font-bold">
+                            خصم {activeProductDisc.discountPercent}%
+                          </span>
+                        )}
+                        {galleryImgs.length > 1 && (
+                          <>
+                            <span className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-md bg-slate-900/75 text-white text-[11px] font-bold tabular-nums">
+                              {safeIdx + 1} / {galleryImgs.length}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="الصورة السابقة"
+                              onClick={() =>
+                                setActiveGalleryIdx((prev) => (prev - 1 + galleryImgs.length) % galleryImgs.length)
+                              }
+                              className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-white/85 dark:bg-slate-900/85 text-slate-800 dark:text-white shadow flex items-center justify-center hover:bg-white"
+                            >
+                              <ChevronRight className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="الصورة التالية"
+                              onClick={() => setActiveGalleryIdx((prev) => (prev + 1) % galleryImgs.length)}
+                              className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-white/85 dark:bg-slate-900/85 text-slate-800 dark:text-white shadow flex items-center justify-center hover:bg-white"
+                            >
+                              <ChevronLeft className="w-4 h-4" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                      {galleryImgs.length > 1 && (
+                        <div
+                          data-testid="store-product-gallery-thumbs"
+                          className="p-2.5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 overflow-x-auto"
+                        >
+                          {galleryImgs.map((thumbSrc, idx) => (
+                            <button
+                              key={`${thumbSrc.slice(0, 24)}-${idx}`}
+                              type="button"
+                              aria-label={`عرض الصورة ${idx + 1}`}
+                              onClick={() => setActiveGalleryIdx(idx)}
+                              className={`w-12 h-12 rounded-lg overflow-hidden border-2 shrink-0 transition-all ${
+                                idx === safeIdx
+                                  ? 'border-teal-600 ring-2 ring-teal-600/30'
+                                  : 'border-slate-200 dark:border-slate-700 opacity-70 hover:opacity-100'
+                              }`}
+                            >
+                              <img
+                                src={thumbSrc}
+                                alt={`${activeProduct.name} - ${idx + 1}`}
+                                loading="lazy"
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                              />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className="p-5 flex flex-col gap-3">
                   <div>

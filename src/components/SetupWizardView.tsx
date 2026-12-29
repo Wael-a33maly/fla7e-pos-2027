@@ -26,7 +26,22 @@ export interface InstallStatusPayload {
   dataWritable: boolean;
   envWritable: boolean;
   distBuilt: boolean;
+  serverJsExists?: boolean;
   port: number;
+  httpsActive?: boolean;
+  trustProxy?: number | boolean;
+  hasForwardedFor?: boolean;
+  cspEnforced?: boolean;
+  runtimeBuildDisabled?: boolean;
+  securityFlags?: {
+    hardening: boolean;
+    legacy: boolean;
+    strictAuth: boolean;
+    ttl: boolean;
+    csp: boolean;
+    runtimeBuild: boolean;
+  };
+  isSubfolder?: boolean;
   hostingEnvironment?: 'hostinger_shared' | 'standard';
   recommendedDriver?: 'mysql' | 'file';
   dbConfig: {
@@ -168,21 +183,50 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
         headers['X-User-ID'] = uid;
         headers['X-Session-ID'] = sid;
       }
-      const res = await fetch('/api/v1/install/test-db', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          driver: dbDriver,
-          host: dbHost,
-          port: dbPort,
-          database: dbName,
-          username: dbUser,
-          password: dbPassword,
-          prefix: dbPrefix,
-          socketPath: dbSocketPath,
-        }),
-      });
-      const json = await res.json();
+      const runProbe = async (hostToTest: string) => {
+        const res = await fetch('/api/v1/install/test-db', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            driver: dbDriver,
+            host: hostToTest,
+            port: dbPort,
+            database: dbName,
+            username: dbUser,
+            password: dbPassword,
+            prefix: dbPrefix,
+            socketPath: dbSocketPath,
+          }),
+        });
+        const json = await res.json();
+        return { res, json };
+      };
+
+      const initialHost = dbHost.trim() || 'localhost';
+      let { res, json } = await runProbe(initialHost);
+
+      if (
+        (!res.ok || !json.reachable) &&
+        dbDriver === 'mysql' &&
+        initialHost.toLowerCase() === 'localhost'
+      ) {
+        const fallback = await runProbe('127.0.0.1');
+        if (fallback.res.ok && fallback.json.reachable) {
+          setDbHost('127.0.0.1');
+          setDbTestResult({
+            ok: true,
+            message: 'تعذّر الاتصال عبر localhost وتم التحويل تلقائياً إلى 127.0.0.1 بنجاح ✓',
+          });
+          return;
+        }
+        res = fallback.res;
+        json = fallback.json;
+      }
+
+      if (json.reachable && json.fallbackUsed && json.resolvedHost === '127.0.0.1') {
+        setDbHost('127.0.0.1');
+      }
+
       setDbTestResult({
         ok: Boolean(json.reachable),
         message: json.message || (res.ok ? 'الاتصال ناجح.' : 'فشل الاتصال.'),
@@ -391,38 +435,183 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
                       <span>جاري فحص السيرفر...</span>
                     </div>
                   ) : statusInfo ? (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                        <span>بيئة Node.js</span>
-                        <span className="font-mono-tabular font-bold text-emerald-700 dark:text-emerald-400">
-                          {statusInfo.nodeVersion} ✓
-                        </span>
-                      </div>
-                      <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                        <span>منفذ التشغيل (Port)</span>
-                        <span className="font-mono-tabular font-bold">{statusInfo.port} ✓</span>
-                      </div>
-                      <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                        <span>صلاحية الكتابة في مجلد data/</span>
-                        <span className={statusInfo.dataWritable ? 'text-emerald-700 font-bold' : 'text-rose-600 font-bold'}>
-                          {statusInfo.dataWritable ? 'متاحة ✓' : 'غير متاحة ✗'}
-                        </span>
-                      </div>
-                      <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                        <span>صلاحية إنشاء ملف .env</span>
-                        <span className={statusInfo.envWritable ? 'text-emerald-700 font-bold' : 'text-rose-600 font-bold'}>
-                          {statusInfo.envWritable ? 'متاحة ✓' : 'غير متاحة ✗'}
-                        </span>
-                      </div>
-                      <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between sm:col-span-2">
-                        <span>حالة التنصيب الحالية</span>
-                        <span className="font-semibold">
-                          {statusInfo.installed
-                            ? `منصّب ${statusInfo.installedAt ? `(${formatDateTimeEn(statusInfo.installedAt)})` : ''}`
-                            : 'بانتظار إكمال معالج التنصيب'}
-                        </span>
-                      </div>
-                    </div>
+                    (() => {
+                      const sec = statusInfo.securityFlags;
+                      const secPassedCount = sec
+                        ? [
+                            sec.hardening,
+                            !sec.legacy,
+                            sec.strictAuth,
+                            sec.ttl,
+                            sec.csp,
+                            sec.runtimeBuild,
+                          ].filter(Boolean).length
+                        : 0;
+                      const browserPath =
+                        typeof window !== 'undefined' ? window.location.pathname : '/';
+                      const browserSubfolder =
+                        browserPath !== '/' &&
+                        !browserPath.startsWith('/store') &&
+                        !browserPath.startsWith('/customer-display');
+                      const isSubfolder = Boolean(statusInfo.isSubfolder || browserSubfolder);
+                      const isLocalHttp =
+                        typeof window !== 'undefined' &&
+                        ['localhost', '127.0.0.1'].includes(window.location.hostname);
+                      const httpsOk = Boolean(statusInfo.httpsActive);
+                      const nodeMajor = Number(
+                        String(statusInfo.nodeVersion || '').replace(/^v/, '').split('.')[0] || 0
+                      );
+                      const nodeOk = nodeMajor >= 20;
+                      const dbHostVal = (statusInfo.dbConfig?.host || dbHost || 'localhost').trim();
+                      const dbHostOk = dbHostVal === 'localhost' || dbHostVal === '127.0.0.1';
+
+                      const hPanelLink = (
+                        <a
+                          href="https://hpanel.hostinger.com"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold shrink-0"
+                        >
+                          فتح hPanel
+                        </a>
+                      );
+
+                      const rows: Array<{
+                        label: string;
+                        ok: boolean;
+                        statusText: string;
+                        warning?: string;
+                        showHpanel?: boolean;
+                      }> = [
+                        {
+                          label: 'إصدار Node.js',
+                          ok: nodeOk,
+                          statusText: `${statusInfo.nodeVersion} ${nodeOk ? '✓' : '✗'}`,
+                          warning: nodeOk ? undefined : 'يُفضّل Node.js 22+ من hPanel ← Node.js',
+                          showHpanel: !nodeOk,
+                        },
+                        {
+                          label: 'واجهة الإنتاج المبنية (dist/)',
+                          ok: statusInfo.distBuilt,
+                          statusText: statusInfo.distBuilt ? 'موجود وجاهز ✓' : 'مفقود ✗',
+                          warning: statusInfo.distBuilt
+                            ? undefined
+                            : 'شغّل npm run build:hostinger محلياً وارفع dist/',
+                          showHpanel: !statusInfo.distBuilt,
+                        },
+                        {
+                          label: 'ملف الخادم المجمّع (server.js)',
+                          ok: statusInfo.serverJsExists !== false,
+                          statusText: statusInfo.serverJsExists !== false ? 'موجود ✓' : 'غير موجود ✗',
+                          warning:
+                            statusInfo.serverJsExists !== false
+                              ? undefined
+                              : 'شغّل npm run build:server محلياً أو ارفع حزمة build:hostinger',
+                          showHpanel: statusInfo.serverJsExists === false,
+                        },
+                        {
+                          label: 'شهادة HTTPS (SSL)',
+                          ok: httpsOk,
+                          statusText: httpsOk ? 'مفعّل ✓' : isLocalHttp ? 'HTTP محلي' : 'غير مفعّل ✗',
+                          warning: httpsOk
+                            ? undefined
+                            : isLocalHttp
+                              ? 'في الإنتاج يجب تفعيل SSL لضمان حفظ كوكي الجلسة (Secure Cookie)'
+                              : 'فعّل SSL من hPanel → SSL قبل تسجيل الدخول الإنتاجي',
+                          showHpanel: !httpsOk,
+                        },
+                        {
+                          label: 'مضيف قاعدة البيانات (DB_HOST)',
+                          ok: dbHostOk,
+                          statusText: `${dbHostVal} ${dbHostOk ? '✓' : ''}`,
+                        },
+                        {
+                          label: 'تشديد الأمان (Security Flags)',
+                          ok: secPassedCount === 6,
+                          statusText: `${secPassedCount}/6 ${secPassedCount === 6 ? '✓' : '⚠'}`,
+                          warning:
+                            secPassedCount === 6
+                              ? undefined
+                              : 'سيتم حفظ وضبط متغيرات الأمان الستة تلقائياً في .env عند إكمال المعالج',
+                        },
+                        {
+                          label: 'صلاحيات الكتابة (data/ و .env)',
+                          ok: statusInfo.dataWritable && statusInfo.envWritable,
+                          statusText:
+                            statusInfo.dataWritable && statusInfo.envWritable ? 'متاحة ✓' : 'مقيدة ✗',
+                          warning:
+                            statusInfo.dataWritable && statusInfo.envWritable
+                              ? undefined
+                              : 'تحقق من صلاحيات مجلد التطبيق في File Manager (755 / 644)',
+                          showHpanel: !(statusInfo.dataWritable && statusInfo.envWritable),
+                        },
+                      ];
+
+                      return (
+                        <div className="space-y-3">
+                          {isSubfolder && (
+                            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 flex items-center justify-between gap-3">
+                              <div>
+                                <div className="font-bold">تنبيه مسار النشر (Subfolder)</div>
+                                <div className="text-[11px] mt-0.5">
+                                  التطبيق يجب أن يكون على جذر Subdomain مستقل وليس داخل مجلد فرعي.
+                                </div>
+                              </div>
+                              {hPanelLink}
+                            </div>
+                          )}
+
+                          <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden divide-y divide-slate-200 dark:divide-slate-800">
+                            {rows.map((row) => (
+                              <div
+                                key={row.label}
+                                className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-800 dark:text-slate-200">
+                                    {row.label}
+                                  </div>
+                                  {row.warning && (
+                                    <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                                      {row.warning}
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span
+                                    className={`font-mono-tabular font-bold ${
+                                      row.ok
+                                        ? 'text-emerald-700 dark:text-emerald-400'
+                                        : 'text-amber-700 dark:text-amber-400'
+                                    }`}
+                                  >
+                                    {row.statusText}
+                                  </span>
+                                  {row.showHpanel && hPanelLink}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+                            <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                              <span>منفذ التشغيل والوكيل (Port / Trust Proxy)</span>
+                              <span className="font-mono-tabular font-bold">
+                                {statusInfo.port} · proxy={String(statusInfo.trustProxy ?? 1)} ✓
+                              </span>
+                            </div>
+                            <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                              <span>حالة التنصيب الحالية</span>
+                              <span className="font-semibold">
+                                {statusInfo.installed
+                                  ? `منصّب ${statusInfo.installedAt ? `(${formatDateTimeEn(statusInfo.installedAt)})` : ''}`
+                                  : 'بانتظار إكمال معالج التنصيب'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()
                   ) : null}
                 </div>
               )}
@@ -474,14 +663,14 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
 
                   {dbDriver === 'mysql' && (
                     <div className="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
-                      <strong>إعداد هوستنجر السريع:</strong> من لوحة <strong>hPanel ← Databases ← MySQL Databases</strong> أنشئ القاعدة ثم أدخل اسم القاعدة واسم المستخدم (مثال: <span className="font-mono-tabular" dir="ltr">u123456789_a33maly</span>) واترك المضيف <strong className="font-mono-tabular">localhost</strong>. عند الإكمال سيقوم المعالج بإنشاء جميع الجداول وحفظ البيانات تلقائياً في قاعدة بيانات هوستنجر.
+                      <strong>إعداد هوستنجر السريع:</strong> من لوحة <strong>hPanel ← Databases ← MySQL Databases</strong> أنشئ القاعدة ثم أدخل اسم القاعدة واسم المستخدم (مثال: <span className="font-mono-tabular" dir="ltr">u123456789_a33maly</span>). على Hostinger: جرّب <strong className="font-mono-tabular">localhost</strong> أولاً، ثم <strong className="font-mono-tabular">127.0.0.1</strong> إن فشل (ويتم التحويل تلقائياً عند الاختبار).
                     </div>
                   )}
 
                   {(dbDriver === 'mysql' || dbDriver === 'postgres') && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                       <div>
-                        <label className="block mb-1 text-slate-500">عنوان الخادم (DB Host)</label>
+                        <label className="block mb-1 text-slate-500">عنوان الخادم (DB Host — localhost أو 127.0.0.1)</label>
                         <input
                           type="text"
                           dir="ltr"

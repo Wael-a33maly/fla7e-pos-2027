@@ -955,6 +955,14 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
         permission: 'reports.view',
       },
       {
+        id: 'rep_driver_orders',
+        tab: 'driver_orders_report',
+        label: 'طلبات السائقين والعمولات',
+        keywords: 'driver orders commissions تقرير طلبات سائقين عمولات توصيل',
+        icon: Truck,
+        permission: 'reports.view',
+      },
+      {
         id: 'rep_warehouse',
         tab: 'warehouse_report',
         subTab: 'summary',

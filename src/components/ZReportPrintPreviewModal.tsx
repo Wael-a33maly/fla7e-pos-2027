@@ -235,10 +235,12 @@ export const ZReportPrintPreviewModal: React.FC<ZReportPrintPreviewModalProps> =
                   <span>الرصيد الافتتاحي</span>
                   <span className="tabular-nums font-semibold">{formatMoney(shift.openingCash)}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span>صافي المبيعات النقدية</span>
-                  <span className="tabular-nums">+{formatMoney(zStats.cashSales)}</span>
-                </div>
+                {(Math.abs(zStats.cashSales) > 0.0001 || zStats.paymentBreakdown.some((p) => p.methodType === 'cash')) && (
+                  <div className="flex justify-between">
+                    <span>صافي المبيعات النقدية</span>
+                    <span className="tabular-nums">+{formatMoney(zStats.cashSales)}</span>
+                  </div>
+                )}
                 {zStats.bankSales !== 0 && (
                   <div className="flex justify-between">
                     <span>شبكة / بنك (خارج الدرج)</span>
@@ -311,23 +313,31 @@ export const ZReportPrintPreviewModal: React.FC<ZReportPrintPreviewModalProps> =
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {zStats.invoiceTypeBreakdown.map((row) => (
-                  <tr key={row.key}>
-                    <td className={paperFormat === 'thermal' ? 'py-1' : 'py-1.5 px-3'}>
-                      <div className="font-bold">{row.label}</div>
-                      <div className="text-[0.85em] text-slate-500">{row.subtitle}</div>
+                {zStats.invoiceTypeBreakdown.length === 0 ? (
+                  <tr>
+                    <td colSpan={paperFormat === 'a4' ? 6 : 3} className="py-2.5 text-center text-slate-400">
+                      لا توجد فواتير مسجلة.
                     </td>
-                    <td className={paperFormat === 'thermal' ? 'py-1 text-center tabular-nums' : 'py-1.5 px-3 text-center tabular-nums'}>
-                      {row.saleCount}{row.returnCount > 0 ? `/${row.returnCount}` : ''}
-                    </td>
-                    {paperFormat === 'a4' && <td className="py-1.5 px-3 tabular-nums">{formatMoney(row.salesTotal)}</td>}
-                    {paperFormat === 'a4' && <td className="py-1.5 px-3 tabular-nums">{formatMoney(row.returnsTotal)}</td>}
-                    <td className={paperFormat === 'thermal' ? 'py-1 text-left tabular-nums font-bold' : 'py-1.5 px-3 text-left tabular-nums font-bold'}>
-                      {formatMoney(row.netTotal)}
-                    </td>
-                    {paperFormat === 'a4' && <td className="py-1.5 px-3 text-[11px] text-slate-600">{row.drawerLabel}</td>}
                   </tr>
-                ))}
+                ) : (
+                  zStats.invoiceTypeBreakdown.map((row) => (
+                    <tr key={row.key}>
+                      <td className={paperFormat === 'thermal' ? 'py-1' : 'py-1.5 px-3'}>
+                        <div className="font-bold">{row.label}</div>
+                        <div className="text-[0.85em] text-slate-500">{row.subtitle}</div>
+                      </td>
+                      <td className={paperFormat === 'thermal' ? 'py-1 text-center tabular-nums' : 'py-1.5 px-3 text-center tabular-nums'}>
+                        {row.saleCount}{row.returnCount > 0 ? `/${row.returnCount}` : ''}
+                      </td>
+                      {paperFormat === 'a4' && <td className="py-1.5 px-3 tabular-nums">{formatMoney(row.salesTotal)}</td>}
+                      {paperFormat === 'a4' && <td className="py-1.5 px-3 tabular-nums">{formatMoney(row.returnsTotal)}</td>}
+                      <td className={paperFormat === 'thermal' ? 'py-1 text-left tabular-nums font-bold' : 'py-1.5 px-3 text-left tabular-nums font-bold'}>
+                        {formatMoney(row.netTotal)}
+                      </td>
+                      {paperFormat === 'a4' && <td className="py-1.5 px-3 text-[11px] text-slate-600">{row.drawerLabel}</td>}
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>

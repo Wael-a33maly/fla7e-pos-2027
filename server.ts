@@ -41,6 +41,7 @@ import {
   isProductVisibleInStoreBranch,
   validateCouponCode,
 } from './src/utils/storeHelpers';
+import { normalizeProductImages } from './src/utils/productImage';
 import {
   applyWarehouseStockChange,
   buildDefaultWarehouseForBranch,
@@ -324,8 +325,131 @@ function isPrivateLanPrinterIp(rawIp: string): boolean {
 
 const ALLOWED_PRINTER_PORTS = new Set([515, 631, 9100, 9101, 9102, 9103, 9104, 9105, 9106, 9107, 9108, 9109]);
 
+function createCleanProductionStore(companyName = 'A33maly'): PersistedStore {
+  const nowIso = new Date().toISOString();
+  const tenantId = 'tenant_main';
+  const branchId = 'br_main';
+  const mainBranch = {
+    id: branchId,
+    tenantId,
+    name: 'الفرع الرئيسي',
+    code: 'MAIN-01',
+    phone: '',
+    address: '',
+    printerIp: '',
+    active: true,
+  };
+  return {
+    tenants: [
+      {
+        id: tenantId,
+        name: companyName,
+        slug: 'main',
+        domain: '',
+        plan: 'enterprise',
+        status: 'active',
+        isolationMode: 'shared_db',
+        subscriptionEndsAt: '2099-12-31',
+        vapidPublicKey: '',
+        vapidPrivateKeyMasked: '',
+        logoSvgColor: '#0F766E',
+        settings: {
+          currency: 'د.ك',
+          decimals: 3,
+          taxRate: 0,
+          receiptWidth: '80mm',
+          defaultPrintFormat: 'thermal',
+          invoiceSystemMode: 'thermal_only',
+          receiptHeader: companyName,
+          receiptFooter: 'شكراً لتسوقكم معنا',
+          printerConnection: 'qz_tray',
+          printerIp: '',
+          printerPort: 9100,
+          lowStockDefaultThreshold: 10,
+          expenseAlertThreshold: 100,
+          pendingSyncAlertMinutes: 15,
+          offlineShiftAllowed: true,
+          allowNegativeStock: true,
+          installmentsEnabled: true,
+          defaultFeaturesAutoEnabledV1: true,
+          offlineSingleInvoiceNumber: false,
+          scaleBarcodePrefixes: ['20', '21', '22', '27', '28', '29'],
+          logoDataUrl: '',
+          companyPhone: '',
+          companyEmail: '',
+          companyAddress: '',
+          companyNameEn: '',
+          companyAddressEn: '',
+          companyTaxNumber: '',
+          companyCommercialReg: '',
+          salesRepCommissionSchemes: [],
+        },
+        createdAt: nowIso,
+      },
+    ],
+    branches: [mainBranch],
+    warehouses: [buildDefaultWarehouseForBranch(mainBranch)],
+    users: [],
+    categories: [],
+    units: [],
+    products: [],
+    paymentMethods: [
+      { id: 'pm_cash', tenantId, name: 'نقدي', type: 'cash', active: true, sortOrder: 1 },
+      { id: 'pm_knet', tenantId, name: 'كي نت', type: 'knet', active: true, sortOrder: 2 },
+      { id: 'pm_visa', tenantId, name: 'فيزا / ماستركارد', type: 'card', active: true, sortOrder: 3 },
+      { id: 'pm_credit', tenantId, name: 'آجل عملاء', type: 'credit', active: true, sortOrder: 4 },
+    ],
+    salesReps: [],
+    customers: [],
+    shifts: [],
+    invoices: [],
+    suppliers: [],
+    purchases: [],
+    purchaseOrders: [],
+    warehouseInvoices: [],
+    productBatches: [],
+    serialRecords: [],
+    expenses: [],
+    accountingVouchers: [],
+    installmentPlans: [],
+    quotations: [],
+    loyaltyTxs: [],
+    roleTemplates: [],
+    salesRepCommissionSchemes: [],
+    labelTemplates: [],
+    printJobs: [],
+    pushRules: structuredClone(INITIAL_SEED.pushRules),
+    pushSubscriptions: [],
+    notifications: [],
+    apiKeys: [],
+    webhooks: [],
+    auditLogs: [],
+    conflicts: [],
+    storeSettings: {
+      [tenantId]: {
+        ...DEFAULT_STORE_SETTINGS,
+        storeTitle: companyName,
+        contactPhone: '',
+        whatsappNumber: '',
+        contactEmail: '',
+      },
+    },
+    storeSlides: [],
+    storeOffers: [],
+    storeCoupons: [],
+    storeDeliveryZones: [],
+    storeDrivers: [],
+    driverSettlements: [],
+    storeCustomers: [],
+    storeOrders: [],
+    processedIdempotencyKeys: {},
+    activeSessions: {},
+  };
+}
+
 function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStore; dirty: boolean } {
-  const primaryTenantId = INITIAL_SEED.tenants[0].id;
+  const isProd = process.env.NODE_ENV === 'production';
+  const primaryTenantId = parsed.tenants?.[0]?.id || (isProd ? 'tenant_main' : INITIAL_SEED.tenants[0].id);
   let storeDirty = false;
 
   if (parsed.tenants && parsed.tenants.length > 1) {
@@ -378,7 +502,7 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
     return next;
   });
   if (!Array.isArray(parsed.warehouses)) {
-    parsed.warehouses = structuredClone(INITIAL_SEED.warehouses);
+    parsed.warehouses = isProd ? [] : structuredClone(INITIAL_SEED.warehouses);
     storeDirty = true;
   }
   if (Array.isArray(parsed.branches)) {
@@ -392,15 +516,15 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
     if (prodRec.changed) storeDirty = true;
   }
   if (!Array.isArray(parsed.warehouseInvoices)) {
-    parsed.warehouseInvoices = structuredClone(INITIAL_SEED.warehouseInvoices);
+    parsed.warehouseInvoices = isProd ? [] : structuredClone(INITIAL_SEED.warehouseInvoices);
     storeDirty = true;
   }
   if (!Array.isArray(parsed.accountingVouchers)) {
-    parsed.accountingVouchers = structuredClone(INITIAL_SEED.accountingVouchers);
+    parsed.accountingVouchers = isProd ? [] : structuredClone(INITIAL_SEED.accountingVouchers);
     storeDirty = true;
   }
   if (!Array.isArray(parsed.salesReps)) {
-    parsed.salesReps = structuredClone(INITIAL_SEED.salesReps);
+    parsed.salesReps = isProd ? [] : structuredClone(INITIAL_SEED.salesReps);
     storeDirty = true;
   }
   if (!Array.isArray(parsed.pushRules)) {
@@ -461,24 +585,26 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
       storeDirty = true;
     }
     if (!Array.isArray(parsed.storeSlides)) {
-      parsed.storeSlides = createDefaultStoreSlides(primaryTenant.id);
+      parsed.storeSlides = isProd ? [] : createDefaultStoreSlides(primaryTenant.id);
       storeDirty = true;
     }
     if (!Array.isArray(parsed.storeOffers)) {
-      parsed.storeOffers = structuredClone(INITIAL_SEED.storeOffers || []);
+      parsed.storeOffers = isProd ? [] : structuredClone(INITIAL_SEED.storeOffers || []);
       storeDirty = true;
     }
     if (!Array.isArray(parsed.storeCoupons)) {
-      parsed.storeCoupons = structuredClone(INITIAL_SEED.storeCoupons || []);
+      parsed.storeCoupons = isProd ? [] : structuredClone(INITIAL_SEED.storeCoupons || []);
       storeDirty = true;
     }
     if (!Array.isArray(parsed.storeDeliveryZones)) {
-      parsed.storeDeliveryZones = createDefaultStoreDeliveryZones(
-        primaryTenant.id,
-        (parsed.branches || []).map((b) => b.id)
-      );
+      parsed.storeDeliveryZones = isProd
+        ? []
+        : createDefaultStoreDeliveryZones(
+            primaryTenant.id,
+            (parsed.branches || []).map((b) => b.id)
+          );
       storeDirty = true;
-    } else {
+    } else if (!isProd) {
       const seedDefaults = createDefaultStoreDeliveryZones(
         primaryTenant.id,
         (parsed.branches || []).map((b) => b.id)
@@ -505,7 +631,7 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
       });
     }
     if (!Array.isArray(parsed.storeDrivers)) {
-      parsed.storeDrivers = structuredClone(INITIAL_SEED.storeDrivers || []);
+      parsed.storeDrivers = isProd ? [] : structuredClone(INITIAL_SEED.storeDrivers || []);
       storeDirty = true;
     }
     if (!Array.isArray(parsed.storeCustomers)) {
@@ -565,6 +691,7 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
         storeDirty = true;
       }
       if (
+        !isProd &&
         idx === 0 &&
         !tenant.settings.deliveryHierarchy &&
         INITIAL_SEED.tenants?.[0]?.settings?.deliveryHierarchy
@@ -576,7 +703,11 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
       }
     });
   }
-  if (Array.isArray(parsed.products) && !parsed.products.some((p) => p.variants?.some((v) => v.isWeighable))) {
+  if (
+    !isProd &&
+    Array.isArray(parsed.products) &&
+    !parsed.products.some((p) => p.variants?.some((v) => v.isWeighable))
+  ) {
     const weighables = INITIAL_SEED.products.filter((p) => p.variants.some((v) => v.isWeighable));
     for (const wp of weighables) {
       if (!parsed.products.some((p) => p.id === wp.id)) {
@@ -593,6 +724,9 @@ function loadStore(): PersistedStore {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
   if (!fs.existsSync(STORE_PATH)) {
+    if (process.env.NODE_ENV === 'production') {
+      return createCleanProductionStore();
+    }
     const initial: PersistedStore = {
       ...structuredClone(INITIAL_SEED),
       processedIdempotencyKeys: {},
@@ -610,6 +744,9 @@ function loadStore(): PersistedStore {
     }
     return store;
   } catch {
+    if (process.env.NODE_ENV === 'production') {
+      return createCleanProductionStore();
+    }
     const fallback: PersistedStore = {
       ...structuredClone(INITIAL_SEED),
       processedIdempotencyKeys: {},
@@ -1139,9 +1276,9 @@ function requireVerifiedSession(
 
 async function startServer() {
   await hydrateStoreFromConfiguredDb();
-  if (process.env.NODE_ENV === 'production' && db.users.length === 0) {
+  if (process.env.NODE_ENV === 'production' && isServerInstalled() && db.users.length === 0) {
     const initialPass = crypto.randomBytes(16).toString('base64url');
-    const tenantId = db.tenants[0]?.id || 'tenant_nakheel';
+    const tenantId = db.tenants[0]?.id || 'tenant_main';
     db.users.push({
       id: 'usr_super',
       tenantId,
@@ -2979,7 +3116,10 @@ async function startServer() {
       credential?: string;
     };
 
-    if (String(body.confirmPhrase || '').trim() !== 'حذف محدد') {
+    const normalizedPhrase = String(body.confirmPhrase || '')
+      .trim()
+      .replace(/\s+/g, ' ');
+    if (normalizedPhrase !== 'حذف محدد') {
       res.status(422).json({
         success: false,
         code: 'CONFIRM_REQUIRED',
@@ -4805,13 +4945,15 @@ async function startServer() {
       .map((p) => {
         const visibleVariants = p.variants.filter((v) => v.showInStore !== false);
         if (visibleVariants.length === 0) return null;
+        const normalizedImgs = normalizeProductImages(p);
         return {
           id: p.id,
           categoryId: p.categoryId,
           name: p.name,
           nameEn: p.nameEn || '',
           description: p.description || '',
-          imageUrl: p.imageUrl || '',
+          imageUrl: normalizedImgs[0] || '',
+          imageUrls: normalizedImgs,
           branchIds:
             Array.isArray(p.storeBranchIds) && p.storeBranchIds.length > 0
               ? p.storeBranchIds
@@ -5607,6 +5749,27 @@ async function startServer() {
         message: 'تم استرجاع الفاتورة المسجلة مسبقاً (منع التكرار).',
       });
       return;
+    }
+
+    // Server-side enforcement: new credit / cash_under_collection sale invoices require both customer and sales rep
+    const invCategory = invoice.invoiceCategory;
+    if (
+      invoice.type !== 'return' &&
+      (invCategory === 'credit' || invCategory === 'cash_under_collection')
+    ) {
+      const hasCustomerId = Boolean(invoice.customerId && String(invoice.customerId).trim());
+      const hasSalesRepId = Boolean(invoice.salesRepId && String(invoice.salesRepId).trim());
+      if (!hasCustomerId || !hasSalesRepId) {
+        res.status(400).json({
+          success: false,
+          error: 'CUSTOMER_AND_REP_REQUIRED',
+          message:
+            invCategory === 'credit'
+              ? 'مرفوض: الفاتورة الآجلة تتطلب تحديد العميل والمندوب المسؤول.'
+              : 'مرفوض: فاتورة نقدية تحت التحصيل تتطلب تحديد العميل والمندوب المسؤول.',
+        });
+        return;
+      }
     }
 
     const shift = db.shifts.find((s) => s.id === invoice.shiftId && s.tenantId === tenantId);
@@ -6470,7 +6633,7 @@ async function startServer() {
   // =========================================================================
   // Server Installation Wizard Endpoints (A33maly + Hostinger Shared Hosting)
   // =========================================================================
-  app.get('/api/v1/install/status', (_req, res) => {
+  app.get('/api/v1/install/status', (req, res) => {
     const lock = readInstallLock();
     const installed = isServerInstalled();
     const hostingerEnv = isHostingerSharedEnv();
@@ -6496,6 +6659,20 @@ async function startServer() {
       envWritable = false;
     }
 
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const httpsActive = Boolean(req.secure || forwardedProto === 'https');
+    const cspEnforced = process.env.CSP_REPORT_ONLY !== 'true';
+    const runtimeBuildDisabled = process.env.ALLOW_RUNTIME_BUILD !== 'true';
+    const passengerBaseUri = String(process.env.PASSENGER_BASE_URI || '').trim();
+    const forwardedPrefix = String(req.headers['x-forwarded-prefix'] || '').trim();
+    const isSubfolder = Boolean(
+      (passengerBaseUri && passengerBaseUri !== '/') ||
+        (forwardedPrefix && forwardedPrefix !== '/')
+    );
+
     res.json({
       success: true,
       installed,
@@ -6505,7 +6682,22 @@ async function startServer() {
       dataWritable,
       envWritable,
       distBuilt: fs.existsSync(path.resolve(__dirname, 'dist', 'index.html')),
+      serverJsExists: fs.existsSync(path.resolve(__dirname, 'server.js')),
       port: Number(process.env.PORT || 3000),
+      httpsActive,
+      trustProxy: app.get('trust proxy'),
+      hasForwardedFor: Boolean(req.headers['x-forwarded-for']),
+      cspEnforced,
+      runtimeBuildDisabled,
+      securityFlags: {
+        hardening: isSecurityHardeningEnabled(),
+        legacy: isSecurityLegacyMode(),
+        strictAuth: isStrictAuthEnabled(),
+        ttl: getSessionTtlMs() > 0,
+        csp: cspEnforced,
+        runtimeBuild: runtimeBuildDisabled,
+      },
+      isSubfolder,
       hostingEnvironment: hostingerEnv ? 'hostinger_shared' : 'standard',
       recommendedDriver: hostingerEnv ? 'mysql' : 'file',
       dbConfig: readSafeDbConfig(),
@@ -6576,6 +6768,8 @@ async function startServer() {
         reachable: mysqlTest.ok,
         version: mysqlTest.version,
         resolvedSocketOrHost: mysqlTest.resolvedSocketOrHost,
+        resolvedHost: mysqlTest.resolvedHost,
+        fallbackUsed: Boolean(mysqlTest.fallbackUsed),
         message: mysqlTest.message,
       });
       return;
@@ -6625,7 +6819,8 @@ async function startServer() {
   });
 
   app.post('/api/v1/install/complete', async (req, res) => {
-    if (isServerInstalled()) {
+    const wasInstalled = isServerInstalled();
+    if (wasInstalled) {
       const caller = requireVerifiedSession(req, res, undefined, ['super_admin']);
       if (!caller) return;
     }
@@ -6702,10 +6897,18 @@ async function startServer() {
         });
         return;
       }
+      if (dbConfig.host.toLowerCase() === 'localhost' && mysqlCheck.resolvedHost === '127.0.0.1') {
+        dbConfig.host = '127.0.0.1';
+      }
+    }
+
+    // On fresh installation, guarantee a completely clean store with zero demo/seed data
+    if (!wasInstalled) {
+      db = createCleanProductionStore(companyName);
     }
 
     // Update primary Tenant with company profile & logo
-    const primaryTenant = db.tenants[0] || structuredClone(INITIAL_SEED.tenants[0]);
+    const primaryTenant = db.tenants[0] || createCleanProductionStore(companyName).tenants[0];
     const updatedTenant = {
       ...primaryTenant,
       name: companyName,
@@ -6734,7 +6937,7 @@ async function startServer() {
         code: 'MAIN-01',
         address: '',
         phone: '',
-        printerIp: '192.168.1.210',
+        printerIp: '',
         active: true,
       };
       const updatedBranch = {
@@ -6746,15 +6949,18 @@ async function startServer() {
         address: String(body.branch.address || body.company?.address || firstBranch.address || '').trim(),
       };
       db.branches = [updatedBranch, ...db.branches.slice(1)];
+      if (!wasInstalled) {
+        db.warehouses = [buildDefaultWarehouseForBranch(updatedBranch)];
+      }
     }
 
-    // Create or update Super Admin user
+    // Create or update Super Admin user (never store plaintext PIN on disk/DB)
     const existingSuperIdx = db.users.findIndex((u) => u.role === 'super_admin' && u.tenantId === updatedTenant.id);
     const superAdminId = existingSuperIdx >= 0 ? db.users[existingSuperIdx].id : `usr_super_${Date.now().toString(36)}`;
     const baseCustomPerms =
       existingSuperIdx >= 0
         ? db.users[existingSuperIdx].customPermissions
-        : INITIAL_SEED.users.find((u) => u.role === 'super_admin')?.customPermissions;
+        : undefined;
     const superAdminUser = {
       ...(existingSuperIdx >= 0 ? db.users[existingSuperIdx] : {}),
       id: superAdminId,
@@ -6762,7 +6968,9 @@ async function startServer() {
       branchId: 'all',
       name: adminName,
       email: adminEmail,
-      pinCode: adminPin,
+      pinCode: '',
+      pinHash: hashUserPin(adminPin),
+      ...(adminPassword ? { passwordHash: hashUserPin(adminPassword), authMode: 'both' as const } : { authMode: 'pin' as const }),
       role: 'super_admin' as const,
       ...(baseCustomPerms ? { customPermissions: baseCustomPerms } : {}),
       active: true,
@@ -6795,27 +7003,88 @@ async function startServer() {
       console.warn('Warning writing local config files:', err);
     }
 
-    const envLines = [
-      `NODE_ENV=production`,
-      `APP_NAME="A33maly"`,
-      `APP_PORT=${Number(process.env.PORT || 3000)}`,
-      `INSTALLED=true`,
-      `DB_CONNECTION=${dbConfig.driver}`,
-      `DB_HOST=${dbConfig.host}`,
-      `DB_PORT=${dbConfig.port}`,
-      `DB_DATABASE=${dbConfig.database}`,
-      `DB_USERNAME=${dbConfig.username}`,
-      `DB_PASSWORD="${(dbConfig.password || '').replace(/"/g, '\\"')}"`,
-      `DB_PREFIX=${dbConfig.prefix || 'a33_'}`,
-      dbConfig.socketPath ? `DB_SOCKET=${dbConfig.socketPath}` : '',
-      adminPassHash ? `ADMIN_PASS_SHA256=${adminPassHash}` : '',
-    ]
-      .filter(Boolean)
+    const formatEnvLine = (key: string, val: string): string => {
+      const str = String(val ?? '');
+      if (str === '' || /[\s#"']/.test(str)) {
+        return `${key}="${str.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+      }
+      return `${key}=${str}`;
+    };
+
+    let existingEnv: Record<string, string> = {};
+    try {
+      if (fs.existsSync(ENV_PATH)) {
+        existingEnv = dotenv.parse(fs.readFileSync(ENV_PATH, 'utf-8'));
+      }
+    } catch {
+      existingEnv = {};
+    }
+
+    const reqProto =
+      String(req.headers['x-forwarded-proto'] || '')
+        .split(',')[0]
+        .trim() ||
+      req.protocol ||
+      'https';
+    const reqHost =
+      String(req.headers['x-forwarded-host'] || '')
+        .split(',')[0]
+        .trim() ||
+      String(req.get('host') || '').trim();
+    const inferredAppUrl = reqHost ? `${reqProto}://${reqHost}` : '';
+    const existingAppUrl =
+      existingEnv.APP_URL && existingEnv.APP_URL !== 'MY_APP_URL'
+        ? existingEnv.APP_URL
+        : process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL'
+          ? process.env.APP_URL
+          : '';
+
+    const mergedEnv: Record<string, string> = {
+      ...existingEnv,
+      NODE_ENV: 'production',
+      APP_NAME: 'A33maly',
+      APP_PORT: String(Number(process.env.PORT || 3000)),
+      INSTALLED: 'true',
+      DB_CONNECTION: dbConfig.driver,
+      DB_HOST: dbConfig.host,
+      DB_PORT: String(dbConfig.port),
+      DB_DATABASE: dbConfig.database,
+      DB_USERNAME: dbConfig.username,
+      DB_PASSWORD: dbConfig.password || '',
+      DB_PREFIX: dbConfig.prefix || 'a33_',
+      SECURITY_HARDENING: 'true',
+      SECURITY_LEGACY_MODE: 'false',
+      SECURITY_STRICT_AUTH: 'true',
+      SESSION_TTL_MINUTES: existingEnv.SESSION_TTL_MINUTES || process.env.SESSION_TTL_MINUTES || '60',
+      CSP_REPORT_ONLY: 'false',
+      ALLOW_RUNTIME_BUILD: 'false',
+    };
+
+    if (existingAppUrl || inferredAppUrl) {
+      mergedEnv.APP_URL = existingAppUrl || inferredAppUrl;
+    }
+    if (dbConfig.socketPath) {
+      mergedEnv.DB_SOCKET = dbConfig.socketPath;
+    } else {
+      delete mergedEnv.DB_SOCKET;
+    }
+    if (adminPassHash) {
+      mergedEnv.ADMIN_PASS_SHA256 = adminPassHash;
+    }
+
+    const envContent = Object.entries(mergedEnv)
+      .map(([k, v]) => formatEnvLine(k, v))
       .join('\n');
     try {
-      fs.writeFileSync(ENV_PATH, `${envLines}\n`, 'utf-8');
+      fs.writeFileSync(ENV_PATH, `${envContent}\n`, 'utf-8');
     } catch (err) {
       console.warn('Warning writing .env:', err);
+    }
+
+    // Update process.env in memory immediately so no restart is required to apply installed config
+    for (const [k, v] of Object.entries(mergedEnv)) {
+      if (k === 'NODE_ENV') continue; // keep running middleware mode consistent until process reload
+      process.env[k] = v;
     }
 
     // Persist synchronously to MySQL first when Hostinger MySQL is selected
@@ -6841,6 +7110,22 @@ async function startServer() {
 
     saveStore({ installLockJson: lockJson, adminPasswordSha256: adminPassHash || undefined });
 
+    if (isHostingerSharedEnv()) {
+      res.on('finish', () => {
+        try {
+          const tmpDir = path.resolve(__dirname, 'tmp');
+          if (!fs.existsSync(tmpDir)) {
+            fs.mkdirSync(tmpDir, { recursive: true });
+          }
+          const restartFile = path.join(tmpDir, 'restart.txt');
+          fs.writeFileSync(restartFile, `${new Date().toISOString()}\n`, 'utf-8');
+        } catch (restartErr) {
+          console.warn('Warning touching tmp/restart.txt for Passenger:', restartErr);
+        }
+      });
+    }
+
+    const { pinHash: _omitPinHash, passwordHash: _omitPasswordHash, ...safeAdminUser } = superAdminUser;
     res.json({
       success: true,
       message: 'تم إكمال تنصيب نظام A33maly وتجهيز قاعدة البيانات بنجاح.',
@@ -6848,7 +7133,7 @@ async function startServer() {
         installed: true,
         installedAt: lock.installedAt,
         tenant: updatedTenant,
-        adminUser: superAdminUser,
+        adminUser: safeAdminUser,
         branch: db.branches[0],
         dbConfig: readSafeDbConfig(),
       },
@@ -6974,111 +7259,124 @@ async function startServer() {
         if (fs.existsSync(tmpServerJs)) fs.unlinkSync(tmpServerJs);
 
         const zip = new JSZip();
-      const addFolderToZip = (folderName: string) => {
-        const base = path.resolve(__dirname, folderName);
-        if (!fs.existsSync(base)) return;
-        for (const filePath of collectFilesRecursive(base)) {
-          const rel = path.relative(__dirname, filePath).replace(/\\/g, '/');
-          zip.file(rel, fs.readFileSync(filePath));
+        const addFolderToZip = (folderName: string) => {
+          const base = path.resolve(__dirname, folderName);
+          if (!fs.existsSync(base)) return;
+          for (const filePath of collectFilesRecursive(base)) {
+            const rel = path.relative(__dirname, filePath).replace(/\\/g, '/');
+            zip.file(rel, fs.readFileSync(filePath));
+          }
+        };
+
+        // Include ONLY compiled production frontend dist/ (exclude src/, root dev index.html, vite.config.ts, tsconfig.json)
+        addFolderToZip('dist');
+
+        // Add Hostinger Shared Hosting pure Node.js entry points (`server.js` + `app.js` for Phusion Passenger / hPanel)
+        zip.file('server.js', bundledServerCode);
+        zip.file('app.js', "if (!process.env.NODE_ENV) process.env.NODE_ENV = 'production';\nimport './server.js';\n");
+
+        // Include complete MySQL DDL SQL file for Hostinger phpMyAdmin reference or manual import
+        const mysqlTableCount = getMysqlTableCount('a33_');
+        zip.file('database/a33maly_mysql_schema.sql', generateMysqlSchemaSql('a33_'));
+
+        // Hostinger-friendly .env.example including the 6 security flags
+        zip.file(
+          '.env.example',
+          [
+            'NODE_ENV=production',
+            'APP_NAME="A33maly"',
+            'PORT=3000',
+            'APP_URL="https://subdomain.example.com"',
+            '',
+            '# Hostinger Shared Hosting MySQL Settings (hPanel -> Databases -> MySQL Databases)',
+            'DB_CONNECTION=mysql',
+            'DB_HOST=localhost',
+            'DB_PORT=3306',
+            'DB_DATABASE=u123456789_a33maly',
+            'DB_USERNAME=u123456789_admin',
+            'DB_PASSWORD=',
+            'DB_PREFIX=a33_',
+            '',
+            '# Security hardening flags (enabled by default in production)',
+            'SECURITY_HARDENING="true"',
+            'SECURITY_LEGACY_MODE="false"',
+            'SECURITY_STRICT_AUTH="true"',
+            'SESSION_TTL_MINUTES="60"',
+            'CSP_REPORT_ONLY="false"',
+            'ALLOW_RUNTIME_BUILD="false"',
+            '',
+          ].join('\n')
+        );
+
+        // Prepare Hostinger-optimized package.json (lightweight runtime dependencies only — no Vite/Rust/TypeScript)
+        const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8')) as {
+          name?: string;
+          version?: string;
+          dependencies?: Record<string, string>;
+        };
+        const serverRuntimeNames = ['dotenv', 'express', 'helmet', 'jszip', 'mysql2'];
+        const runtimeDeps: Record<string, string> = {};
+        for (const depName of serverRuntimeNames) {
+          if (pkg.dependencies?.[depName]) {
+            runtimeDeps[depName] = pkg.dependencies[depName];
+          }
         }
-      };
+        const hostingPkg = {
+          name: 'a33maly-pos',
+          version: pkg.version || '1.0.0',
+          private: true,
+          type: 'module',
+          main: 'server.js',
+          engines: { node: '>=22.0.0' },
+          scripts: {
+            start: 'NODE_ENV=production node server.js',
+          },
+          dependencies: runtimeDeps,
+        };
+        zip.file('package.json', JSON.stringify(hostingPkg, null, 2) + '\n');
 
-      // Include latest compiled production frontend & full source files
-      addFolderToZip('dist');
-      addFolderToZip('src');
-      addFolderToZip('public');
+        // Add Arabic Hostinger Shared Hosting Deployment Guide
+        const deployGuide = `# دليل رفع وتشغيل تطبيق A33maly على استضافة هوستنجر المشتركة (Hostinger Shared Hosting)
 
-      const rootFiles = ['server.ts', 'serverMysql.ts', 'tsconfig.json', 'vite.config.ts', 'index.html'];
-      for (const rf of rootFiles) {
-        const full = path.resolve(__dirname, rf);
-        if (fs.existsSync(full)) {
-          zip.file(rf, fs.readFileSync(full));
-        }
-      }
+## 1. تحضير النطاق وقاعدة البيانات من hPanel
+1. أنشئ **Subdomain مستقل** (أو دومين جذر) وفعّل **SSL (HTTPS)**.
+2. من **hPanel ← Databases ← MySQL Databases** أنشئ قاعدة بيانات ومستخدم وكلمة مرور.
 
-      // Add Hostinger Shared Hosting pure Node.js entry points (`server.js` + `app.js` for Phusion Passenger / hPanel)
-      zip.file('server.js', bundledServerCode);
-      zip.file('app.js', "if (!process.env.NODE_ENV) process.env.NODE_ENV = 'production';\nimport './server.js';\n");
-
-      // Include complete MySQL DDL SQL file for Hostinger phpMyAdmin reference or manual import
-      const mysqlTableCount = getMysqlTableCount('a33_');
-      zip.file('database/a33maly_mysql_schema.sql', generateMysqlSchemaSql('a33_'));
-
-      // Hostinger-friendly .env.example
-      zip.file(
-        '.env.example',
-        [
-          'NODE_ENV=production',
-          'APP_NAME="A33maly"',
-          'PORT=3000',
-          '# Hostinger Shared Hosting MySQL Settings (hPanel -> Databases -> MySQL Databases)',
-          'DB_CONNECTION=mysql',
-          'DB_HOST=localhost',
-          'DB_PORT=3306',
-          'DB_DATABASE=u123456789_a33maly',
-          'DB_USERNAME=u123456789_admin',
-          'DB_PASSWORD=',
-          'DB_PREFIX=a33_',
-          '',
-        ].join('\n')
-      );
-
-      // Prepare Hostinger-optimized package.json (`node server.js`, light runtime dependencies)
-      const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8')) as {
-        name?: string;
-        version?: string;
-        private?: boolean;
-        type?: string;
-        scripts?: Record<string, string>;
-        dependencies?: Record<string, string>;
-        devDependencies?: Record<string, string>;
-      };
-      const hostingPkg = {
-        name: 'a33maly-pos',
-        version: pkg.version || '1.0.0',
-        private: true,
-        type: 'module',
-        main: 'server.js',
-        engines: { node: '>=18.0.0' },
-        scripts: {
-          start: 'NODE_ENV=production node server.js',
-          dev: 'tsx server.ts',
-          build: 'vite build',
-        },
-        dependencies: pkg.dependencies || {},
-      };
-      zip.file('package.json', JSON.stringify(hostingPkg, null, 2));
-
-      // Add Arabic Hostinger Shared Hosting Deployment Guide
-      const deployGuide = `# دليل رفع وتشغيل تطبيق A33maly تلقائياً على استضافة هوستنجر المشتركة (Hostinger Shared Hosting)
-
-## 1. إنشاء قاعدة بيانات MySQL من لوحة هوستنجر (hPanel)
-1. افتح لوحة تحكم **hPanel** ← **Databases** ← **MySQL Databases**.
-2. أنشئ قاعدة بيانات جديدة ومستخدم وكلمة مرور (مثال: \`u123456789_a33maly\`).
-3. احتفظ بالبيانات التالية لاستخدامها في معالج التنصيب التلقائي:
-   - **Host:** \`localhost\` (أو \`127.0.0.1\`)
-   - **Port:** \`3306\`
-   - **Database / Username / Password**
-   - ملاحظة: مرفق أيضاً ملف \`database/a33maly_mysql_schema.sql\` في الحزمة للاستعراض أو الاستيراد اليدوي عبر phpMyAdmin إذا رغبت، علماً بأن معالج التنصيب ينشئ جميع الجداول (${mysqlTableCount} جدولاً) تلقائياً.
-
-## 2. رفع الحزمة وتشغيل Node.js في هوستنجر
-1. من **hPanel** ← **Websites** ← **Node.js Web App** (أو **File Manager**):
-   - ارفع ملف \`a33maly-hostinger-YYYY-MM-DD.zip\` وفك الضغط في مجلد التطبيق.
-   - حدد **Application Startup File** ليكون \`server.js\` (أو \`app.js\`) وبيئة التشغيل **Production**.
-   - شغّل التثبيت التلقائي للحزم (\`npm install --omit=dev\`) ثم أعد تشغيل التطبيق (**Restart / Start**).
-2. أو عبر SSH:
-   \`\`\`bash
-   npm install --omit=dev
-   npm start
-   \`\`\`
+## 2. رفع الحزمة وتشغيل Node.js Web App
+1. ارفع ملف \`a33maly-hostinger-YYYY-MM-DD.zip\` وفك الضغط في مجلد الموقع.
+2. من **hPanel ← Advanced ← Node.js**: اختر **Node 22**، **Startup File:** \`server.js\`، واضغط **Run NPM Install** ثم **Start**.
 
 ## 3. معالج التنصيب التلقائي
-عند فتح رابط موقعك لأول مرة، سيظهر **معالج تنصيب A33maly** تلقائياً:
-1. يفحص صلاحيات السيرفر وبيئة التشغيل على هوستنجر.
-2. يختبر الاتصال بقاعدة بيانات MySQL على هوستنجر وينشئ جميع الجداول الـ ${mysqlTableCount} الكاملة تلقائياً لكل أقسام النظام (الفروع، المخازن، المستخدمين، الأصناف والمنتجات، الورديات، الفواتير، الأقساط، المشتريات، فواتير المخزون، المصروفات، شجرة الحسابات، السندات المحاسبية، العملاء، الموردين، المناديب والعمولات، المتجر الإلكتروني، الطلبات والتجهيز، مناطق التوصيل، السائقين وتصفية العهد اليومية، الملصقات، الإشعارات، مفاتيح API وسجل التدقيق).
-3. يحفظ بيانات الشركة والشعار وحساب السوبر أدمن وملف \`.env\` مباشرة.
+افتح رابط الموقع في المتصفح: يفحص المعالج الجاهزية (\`dist/\`, \`server.js\`, \`HTTPS\`)، يجرّب \`localhost\` مع تحوّل تلقائي إلى \`127.0.0.1\` لـ MySQL عند الحاجة، وينشئ الجداول (${mysqlTableCount} جدولاً) وملف \`.env\` كاملاً بمتغيرات الأمان الستة تلقائياً.
 `;
-      zip.file('HOSTINGER_SHARED_GUIDE_AR.md', deployGuide);
+        zip.file('HOSTINGER_SHARED_GUIDE_AR.md', deployGuide);
+
+        // Strict manifest check: guarantee zero runtime data, backups, secrets, or dev files enter the ZIP
+        const entries = Object.keys(zip.files).filter((k) => !zip.files[k].dir);
+        if (!entries.includes('dist/index.html')) {
+          throw new Error('dist/index.html is missing from the generated package.');
+        }
+        const forbiddenPrefixes = [
+          'node_modules/',
+          'data/',
+          'backups/',
+          '.git/',
+          'tests/',
+          '.env',
+          'vite.config.',
+          'tsconfig.',
+        ];
+        for (const entry of entries) {
+          if (entry === '.env.example') continue;
+          if (
+            entry === 'index.html' ||
+            entry.endsWith('.zip') ||
+            (entry.startsWith('src/') && !entry.startsWith('dist/')) ||
+            forbiddenPrefixes.some((p) => entry === p || entry.startsWith(p))
+          ) {
+            throw new Error(`Forbidden entry blocked from package: ${entry}`);
+          }
+        }
 
         return zip.generateAsync({
           type: 'nodebuffer',

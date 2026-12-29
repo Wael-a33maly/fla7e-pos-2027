@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Printer, Tag, X } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
-import { LabelDataContext, resolveElementText } from '../../services/printEngine';
+import { LabelDataContext, resolveBarcodeValue, resolveElementText } from '../../services/printEngine';
 import { LabelTemplate, PurchaseInvoice } from '../../types/pos';
 import { BarcodeSvg } from '../BarcodeSvg';
 import { printDocument } from '../../utils/print';
@@ -31,12 +31,16 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
     notifyToast,
   } = usePos();
 
-  const [selectedTemplateId, setSelectedTemplateId] = useState(labelTemplates[0]?.id || '');
+  const defaultTemplate = useMemo(
+    () => labelTemplates.find((t) => t.isDefault) || labelTemplates[0],
+    [labelTemplates]
+  );
+  const [selectedTemplateId, setSelectedTemplateId] = useState(defaultTemplate?.id || '');
   const autoPrintedRef = useRef(false);
 
   const activeTemplate: LabelTemplate | undefined = useMemo(
-    () => labelTemplates.find((t) => t.id === selectedTemplateId) || labelTemplates[0],
-    [labelTemplates, selectedTemplateId]
+    () => labelTemplates.find((t) => t.id === selectedTemplateId) || defaultTemplate,
+    [defaultTemplate, labelTemplates, selectedTemplateId]
   );
 
   const branchName = useMemo(
@@ -224,7 +228,7 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
                         {(el.type === 'barcode' || el.type === 'qr') && (
                           <div className="w-full h-full flex items-center justify-center">
                             <BarcodeSvg
-                              value={ctx.variant.barcode}
+                              value={resolveBarcodeValue(el, ctx)}
                               format={el.type === 'qr' ? 'QR' : el.barcodeFormat || 'CODE128'}
                               height={Math.max(14, el.hMm * PRINT_SHEET_SCALE - 10)}
                               width={Math.max(0.8, 1.2 * ratio)}

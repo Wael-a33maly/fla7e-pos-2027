@@ -75,6 +75,7 @@ function addPaymentToMap(
   paymentMethods: PaymentMethod[]
 ): void {
   for (const p of inv.payments) {
+    if (!p || Math.abs(Number(p.amount || 0)) <= 0.0001) continue;
     const methodType = classifyPaymentMethodType(p.paymentMethodId, p.methodName, paymentMethods);
     const existing = map.get(p.paymentMethodId) || {
       paymentMethodId: p.paymentMethodId,
@@ -254,8 +255,12 @@ export function computeShiftZReportStats(
     bucket.netTotal = bucket.salesTotal - bucket.returnsTotal;
   }
 
-  const allPaymentBreakdown = Array.from(pmMap.values()).filter((v) => v.count > 0 || v.sales > 0 || v.returns > 0);
-  const posPaymentBreakdown = Array.from(posPmMap.values()).filter((v) => v.count > 0 || v.sales > 0 || v.returns > 0);
+  const allPaymentBreakdown = Array.from(pmMap.values()).filter(
+    (v) => v.count > 0 && (Math.abs(v.sales) > 0.0001 || Math.abs(v.returns) > 0.0001)
+  );
+  const posPaymentBreakdown = Array.from(posPmMap.values()).filter(
+    (v) => v.count > 0 && (Math.abs(v.sales) > 0.0001 || Math.abs(v.returns) > 0.0001)
+  );
 
   const cashSales = allPaymentBreakdown
     .filter((v) => v.methodType === 'cash')
@@ -299,14 +304,20 @@ export function computeShiftZReportStats(
     onlineByMethod.set(mKey, entry);
   }
 
-  // Always show the 3 core multi-invoice categories, plus installment/online when present
+  // Show only invoice types actually used in this shift (multi-invoice settings remain intact)
   const invoiceTypeBreakdown: InvoiceTypeBreakdownRow[] = [
     buckets.cash,
     buckets.credit,
     buckets.cash_under_collection,
-    ...(buckets.installment.saleCount > 0 || buckets.installment.returnCount > 0 ? [buckets.installment] : []),
-    ...(buckets.online.saleCount > 0 || buckets.online.returnCount > 0 ? [buckets.online] : []),
-  ];
+    buckets.installment,
+    buckets.online,
+  ].filter(
+    (row) =>
+      row.saleCount > 0 ||
+      row.returnCount > 0 ||
+      Math.abs(row.salesTotal) > 0.0001 ||
+      Math.abs(row.returnsTotal) > 0.0001
+  );
 
   return {
     taxEnabled,

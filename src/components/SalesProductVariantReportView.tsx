@@ -4,7 +4,8 @@ import { exportCsv, usePos } from '../context/PosContext';
 import { formatDateTimeEn } from '../utils/formatters';
 import { printDocument } from '../utils/print';
 import { resolveInvoiceCategory, getInvoiceCategoryLabel } from '../services/printTemplates';
-import type { InvoiceCategory } from '../types/pos';
+import { SearchablePicker, type SearchableOption } from './ui/SearchablePicker';
+import type { Category, InvoiceCategory } from '../types/pos';
 
 export const SalesProductVariantReportView: React.FC = () => {
   const {
@@ -27,7 +28,8 @@ export const SalesProductVariantReportView: React.FC = () => {
   const [branchFilter, setBranchFilter] = useState(!isSuperAdmin ? currentBranch.id : 'all');
   const effectiveBranchFilter = isSuperAdmin ? branchFilter : currentBranch.id;
   const [warehouseFilter, setWarehouseFilter] = useState('all');
-  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [mainCategoryFilter, setMainCategoryFilter] = useState('all');
+  const [subCategoryFilter, setSubCategoryFilter] = useState('all');
   const [userFilter, setUserFilter] = useState('all');
   const [customerFilter, setCustomerFilter] = useState('all');
   const [salesRepFilter, setSalesRepFilter] = useState('all');
@@ -59,10 +61,91 @@ export const SalesProductVariantReportView: React.FC = () => {
     [effectiveBranchFilter, warehouses]
   );
 
+  const categoryById = useMemo(() => {
+    const map = new Map<string, Category>();
+    for (const c of categories) map.set(c.id, c);
+    return map;
+  }, [categories]);
+
+  const getRootCategoryId = (categoryId: string): string => {
+    let curr = categoryById.get(categoryId);
+    const visited = new Set<string>();
+    while (curr?.parentId && !visited.has(curr.id)) {
+      visited.add(curr.id);
+      const parent = categoryById.get(curr.parentId);
+      if (!parent) break;
+      curr = parent;
+    }
+    return curr?.id || '';
+  };
+
+  const getDescendantCategoryIds = (rootId: string): Set<string> => {
+    const result = new Set<string>([rootId]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const c of categories) {
+        if (c.parentId && result.has(c.parentId) && !result.has(c.id)) {
+          result.add(c.id);
+          changed = true;
+        }
+      }
+    }
+    return result;
+  };
+
+  const mainCategoryOptions = useMemo<SearchableOption[]>(() => {
+    const mains = categories.filter((c) => !c.parentId);
+    return [
+      { value: 'all', label: 'كل الفئات الرئيسية' },
+      ...mains.map((c) => ({
+        value: c.id,
+        label: c.name,
+      })),
+    ];
+  }, [categories]);
+
+  const subCategoryOptions = useMemo<SearchableOption[]>(() => {
+    const allowedIds =
+      mainCategoryFilter === 'all' ? null : getDescendantCategoryIds(mainCategoryFilter);
+    const subs = categories.filter((c) => {
+      if (!c.parentId) return false;
+      if (allowedIds) return allowedIds.has(c.id) && c.id !== mainCategoryFilter;
+      return true;
+    });
+    return [
+      { value: 'all', label: 'كل الفئات الفرعية' },
+      ...subs.map((c) => ({
+        value: c.id,
+        label: c.name,
+        sublabel:
+          mainCategoryFilter === 'all' && c.parentId
+            ? categoryById.get(c.parentId)?.name
+            : undefined,
+      })),
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [categories, categoryById, mainCategoryFilter]);
+
+  const handleMainCategoryChange = (nextVal: string) => {
+    const normalized = nextVal || 'all';
+    setMainCategoryFilter(normalized);
+    if (normalized === 'all') {
+      return;
+    }
+    if (subCategoryFilter !== 'all') {
+      const descendants = getDescendantCategoryIds(normalized);
+      if (!descendants.has(subCategoryFilter) || subCategoryFilter === normalized) {
+        setSubCategoryFilter('all');
+      }
+    }
+  };
+
   const hasActiveFilters =
     Boolean(search.trim()) ||
     warehouseFilter !== 'all' ||
-    categoryFilter !== 'all' ||
+    mainCategoryFilter !== 'all' ||
+    subCategoryFilter !== 'all' ||
     userFilter !== 'all' ||
     customerFilter !== 'all' ||
     salesRepFilter !== 'all' ||
@@ -78,7 +161,8 @@ export const SalesProductVariantReportView: React.FC = () => {
     setSearch('');
     if (isSuperAdmin) setBranchFilter('all');
     setWarehouseFilter('all');
-    setCategoryFilter('all');
+    setMainCategoryFilter('all');
+    setSubCategoryFilter('all');
     setUserFilter('all');
     setCustomerFilter('all');
     setSalesRepFilter('all');
@@ -197,20 +281,24 @@ export const SalesProductVariantReportView: React.FC = () => {
     }
 
     const q = search.trim().toLowerCase();
-    const childCatIds =
-      categoryFilter === 'all'
-        ? []
-        : categories.filter((c) => c.parentId === categoryFilter).map((c) => c.id);
+    const allowedByMain =
+      mainCategoryFilter === 'all' ? null : getDescendantCategoryIds(mainCategoryFilter);
+    const allowedBySub =
+      subCategoryFilter === 'all' ? null : getDescendantCategoryIds(subCategoryFilter);
 
     const list = Array.from(map.values())
       .map((r) => {
         const profit = r.revenue - r.cost;
         const margin = r.revenue !== 0 ? (profit / r.revenue) * 100 : 0;
         const avgPrice = r.netQty !== 0 ? r.revenue / r.netQty : 0;
-        return { ...r, profit, margin, avgPrice };
+        const mainCategoryId = r.categoryId ? getRootCategoryId(r.categoryId) : '';
+        return { ...r, mainCategoryId, profit, margin, avgPrice };
       })
       .filter((r) => {
-        if (categoryFilter !== 'all' && r.categoryId !== categoryFilter && !childCatIds.includes(r.categoryId)) {
+        if (allowedByMain && !allowedByMain.has(r.categoryId)) {
+          return false;
+        }
+        if (allowedBySub && !allowedBySub.has(r.categoryId)) {
           return false;
         }
         if (profitFilter === 'profitable' && r.profit <= 0) return false;
@@ -244,7 +332,7 @@ export const SalesProductVariantReportView: React.FC = () => {
   }, [
     canAccessRecord,
     categories,
-    categoryFilter,
+    categoryById,
     customerFilter,
     dateFrom,
     dateRange,
@@ -252,12 +340,14 @@ export const SalesProductVariantReportView: React.FC = () => {
     effectiveBranchFilter,
     invoiceTypeFilter,
     invoices,
+    mainCategoryFilter,
     paymentCategoryFilter,
     products,
     profitFilter,
     salesRepFilter,
     search,
     sortBy,
+    subCategoryFilter,
     userFilter,
     warehouseFilter,
   ]);
@@ -288,6 +378,12 @@ export const SalesProductVariantReportView: React.FC = () => {
           <span>· التباينات: {rows.length}</span>
           {dateFrom && <span>· من: {dateFrom}</span>}
           {dateTo && <span>· إلى: {dateTo}</span>}
+          {mainCategoryFilter !== 'all' && (
+            <span>· الفئة الرئيسية: {categoryById.get(mainCategoryFilter)?.name || mainCategoryFilter}</span>
+          )}
+          {subCategoryFilter !== 'all' && (
+            <span>· الفئة الفرعية: {categoryById.get(subCategoryFilter)?.name || subCategoryFilter}</span>
+          )}
           {paymentCategoryFilter !== 'all' && <span>· السداد: {getInvoiceCategoryLabel(paymentCategoryFilter)}</span>}
         </div>
       </div>
@@ -400,16 +496,36 @@ export const SalesProductVariantReportView: React.FC = () => {
             ))}
           </select>
 
-          <select
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-            className="lg:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2"
-          >
-            <option value="all">كل الفئات</option>
-            {categories.map((c) => (
-              <option key={c.id} value={c.id}>{c.name}</option>
-            ))}
-          </select>
+          <SearchablePicker
+            options={mainCategoryOptions}
+            value={mainCategoryFilter}
+            onChange={handleMainCategoryChange}
+            placeholder="كل الفئات الرئيسية"
+            searchPlaceholder="ابحث في الفئات الرئيسية..."
+            clearable={mainCategoryFilter !== 'all'}
+            className="lg:col-span-2"
+          />
+        </div>
+
+        {/* Row 1.5: Cascading Sub Category filter */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+          <SearchablePicker
+            label="الفئة الفرعية"
+            options={subCategoryOptions}
+            value={subCategoryFilter}
+            onChange={(val) => setSubCategoryFilter(val || 'all')}
+            placeholder="كل الفئات الفرعية"
+            searchPlaceholder="ابحث في الفئات الفرعية..."
+            clearable={subCategoryFilter !== 'all'}
+            className="lg:col-span-2"
+          />
+          <div className="lg:col-span-4 flex items-end">
+            {mainCategoryFilter !== 'all' && subCategoryOptions.length <= 1 && (
+              <span className="text-[11px] text-slate-400 pb-2">
+                لا توجد فئات فرعية تحت الفئة الرئيسية المختارة.
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Row 2: Invoice Type, Payment Category, Customer, Sales Rep, Profit Status, Sort */}

@@ -1227,12 +1227,14 @@ export const InvoicesShiftsView: React.FC = () => {
                     <span className="text-slate-500">الرصيد الافتتاحي</span>
                     <span className="tabular-nums font-semibold">{formatMoney(selectedZShift.openingCash)}</span>
                   </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">صافي المبيعات النقدية (بالدرج)</span>
-                    <span className="tabular-nums text-emerald-700 dark:text-emerald-400">
-                      +{formatMoney(zReportData.cashSales)}
-                    </span>
-                  </div>
+                  {(Math.abs(zReportData.cashSales) > 0.0001 || zReportData.paymentBreakdown.some((p) => p.methodType === 'cash')) && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">صافي المبيعات النقدية (بالدرج)</span>
+                      <span className="tabular-nums text-emerald-700 dark:text-emerald-400">
+                        +{formatMoney(zReportData.cashSales)}
+                      </span>
+                    </div>
+                  )}
                   {zReportData.bankSales !== 0 && (
                     <div className="flex justify-between">
                       <span className="text-slate-500">مبيعات شبكة / بنك (خارج الدرج)</span>
@@ -1346,31 +1348,39 @@ export const InvoicesShiftsView: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {zReportData.invoiceTypeBreakdown.map((row) => (
-                        <tr key={row.key}>
-                          <td className="py-2 px-4">
-                            <div className="font-bold text-slate-900 dark:text-slate-100">{row.label}</div>
-                            <div className="text-[10px] text-slate-500">{row.subtitle}</div>
-                          </td>
-                          <td className="py-2 px-4 text-center tabular-nums">
-                            {row.saleCount} / {row.returnCount}
-                          </td>
-                          <td className="py-2 px-4 tabular-nums">{formatMoney(row.salesTotal)}</td>
-                          <td className="py-2 px-4 tabular-nums text-rose-600">{formatMoney(row.returnsTotal)}</td>
-                          <td className="py-2 px-4 tabular-nums font-bold">{formatMoney(row.netTotal)}</td>
-                          <td className="py-2 px-4">
-                            <span
-                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
-                                row.affectsDrawer === 'outside'
-                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                                  : 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
-                              }`}
-                            >
-                              {row.drawerLabel}
-                            </span>
+                      {zReportData.invoiceTypeBreakdown.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="py-6 text-center text-slate-400">
+                            لا توجد فواتير مسجلة في هذه الوردية بعد.
                           </td>
                         </tr>
-                      ))}
+                      ) : (
+                        zReportData.invoiceTypeBreakdown.map((row) => (
+                          <tr key={row.key}>
+                            <td className="py-2 px-4">
+                              <div className="font-bold text-slate-900 dark:text-slate-100">{row.label}</div>
+                              <div className="text-[10px] text-slate-500">{row.subtitle}</div>
+                            </td>
+                            <td className="py-2 px-4 text-center tabular-nums">
+                              {row.saleCount} / {row.returnCount}
+                            </td>
+                            <td className="py-2 px-4 tabular-nums">{formatMoney(row.salesTotal)}</td>
+                            <td className="py-2 px-4 tabular-nums text-rose-600">{formatMoney(row.returnsTotal)}</td>
+                            <td className="py-2 px-4 tabular-nums font-bold">{formatMoney(row.netTotal)}</td>
+                            <td className="py-2 px-4">
+                              <span
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                  row.affectsDrawer === 'outside'
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                    : 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
+                                }`}
+                              >
+                                {row.drawerLabel}
+                              </span>
+                            </td>
+                          </tr>
+                        ))
+                      )}
                     </tbody>
                     <tfoot className="bg-slate-50/80 dark:bg-slate-950/40 border-t border-slate-200 dark:border-slate-800 font-extrabold">
                       <tr>

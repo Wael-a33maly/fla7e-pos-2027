@@ -75,6 +75,7 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
     const ok = await closeShift(shift.id, parsedClosingCash);
     setClosingBusy(false);
     if (ok) {
+      onShiftClosed?.();
       setClosedSnapshot({
         ...shift,
         status: 'closed',
@@ -82,7 +83,6 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
         closedAt: new Date().toISOString(),
       });
       setShowPrintPreview(true);
-      onShiftClosed?.();
     }
   };
 

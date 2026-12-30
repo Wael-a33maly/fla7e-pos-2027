@@ -1778,7 +1778,11 @@ export const InvoicesShiftsView: React.FC = () => {
             <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 no-print">
               <button
                 type="button"
-                onClick={() => printDocument()}
+                onClick={() =>
+                  printDocument(`فاتورة-${previewInvoice.invoiceNumber}`, {
+                    target: invoicePrintRef.current,
+                  })
+                }
                 className="flex-1 min-w-[140px] py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-teal-800"
               >
                 <Printer className="w-3.5 h-3.5" />
@@ -1949,6 +1953,7 @@ export const InvoicesShiftsView: React.FC = () => {
           shift={inspectShift.shift}
           mode={inspectShift.mode}
           onClose={() => setInspectShift(null)}
+          onShiftClosed={() => setInspectShift(null)}
         />
       )}
 

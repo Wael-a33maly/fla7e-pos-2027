@@ -782,6 +782,11 @@
   }
 }
 
+/* Hidden on screen; visible exclusively during isolated native print */
+#a33maly-print-root {
+  display: none;
+}
+
 @media print {
   @page {
     size: A4 portrait;
@@ -789,12 +794,137 @@
   }
 
   html,
-  body,
-  .ui-app-canvas {
+  body {
+    width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
     background: #ffffff !important;
     background-image: none !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
+  }
+
+  /* Hide scrollbars across all print containers */
+  * {
+    scrollbar-width: none !important;
+  }
+  *::-webkit-scrollbar {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
+  }
+
+  .ui-app-canvas {
+    width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* Isolated Print Mode: hide the entire app shell so zero background bleeds through */
+  body.a33maly-print-isolated > :not(#a33maly-print-root) {
+    display: none !important;
+  }
+
+  body.a33maly-print-isolated > #a33maly-print-root {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  #a33maly-print-root .a33maly-isolated-thermal {
+    page: auto !important;
+    margin: 0 auto !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    min-height: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  #a33maly-print-root .a33maly-isolated-sheet {
+    page: auto !important;
+    width: 100% !important;
+    max-width: none !important;
+    min-width: 0 !important;
+    min-height: 0 !important;
+    height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  #a33maly-print-root .zreport-paper-sheet {
+    border: none !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    margin: 0 auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  #a33maly-print-root .label-roll-print-container {
+    display: block !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    gap: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  #a33maly-print-root .label-roll-print-item {
+    display: block !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    break-after: page !important;
+    page-break-after: always !important;
+  }
+
+  #a33maly-print-root .label-roll-print-item:last-child {
+    break-after: auto !important;
+    page-break-after: auto !important;
+  }
+
+  #a33maly-print-root .label-grid-print-container {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    justify-content: flex-start !important;
+    align-content: flex-start !important;
+    gap: 2mm !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  #a33maly-print-root .label-grid-print-item {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    box-shadow: none !important;
+    margin: 0 !important;
   }
 
   .ui-glass-topbar,
@@ -821,6 +951,7 @@
     background: transparent !important;
     padding: 0 !important;
     display: block !important;
+    overflow: visible !important;
   }
 
   .print-modal-card {
@@ -838,9 +969,16 @@
 
   .print-scroll-area {
     display: block !important;
+    height: auto !important;
     max-height: none !important;
     overflow: visible !important;
     padding: 0 !important;
+  }
+
+  .invoice-print-a4 {
+    min-height: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
   }
 
   .installment-receipt-print-wrap {

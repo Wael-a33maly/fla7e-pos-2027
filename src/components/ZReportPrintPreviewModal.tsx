@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Eye, FileText, Printer, Receipt, X } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { Shift } from '../types/pos';
@@ -26,6 +26,7 @@ export const ZReportPrintPreviewModal: React.FC<ZReportPrintPreviewModalProps> =
 }) => {
   const { currentTenant, branches, invoices, storeOrders, paymentMethods, expenses, formatMoney } = usePos();
   const [paperFormat, setPaperFormat] = useState<ZReportPaperFormat>(initialFormat);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
 
   const branch = branches.find((b) => b.id === shift.branchId);
 
@@ -106,7 +107,18 @@ export const ZReportPrintPreviewModal: React.FC<ZReportPrintPreviewModalProps> =
 
           <button
             type="button"
-            onClick={() => printDocument()}
+            onClick={() =>
+              printDocument(`Z-Report-${shift.id}`, {
+                target: sheetRef.current,
+                pageSize: paperFormat === 'thermal' ? '80mm auto' : 'A4 portrait',
+                pageMargin: paperFormat === 'thermal' ? '0mm' : '10mm',
+                onAfterPrint: () => {
+                  if (mode === 'close' || shift.status === 'closed') {
+                    onClose();
+                  }
+                },
+              })
+            }
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold shadow-sm transition-colors"
           >
             <Printer className="w-3.5 h-3.5" />
@@ -127,10 +139,11 @@ export const ZReportPrintPreviewModal: React.FC<ZReportPrintPreviewModalProps> =
       {/* Paper Canvas Area (always pure white background regardless of active theme) */}
       <div className="flex-1 overflow-y-auto bg-white p-4 sm:p-8 flex justify-center items-start print-scroll-area zreport-preview-surface">
         <div
+          ref={sheetRef}
           dir="rtl"
-          className={`print-modal-card zreport-paper-sheet bg-white text-slate-900 shadow-md border border-slate-300 print:border-0 print:shadow-none ${
+          className={`zreport-paper-sheet bg-white text-slate-900 shadow-md border border-slate-300 print:border-0 print:shadow-none ${
             paperFormat === 'thermal'
-              ? 'w-full max-w-[330px] rounded-md p-4 text-[11px] leading-relaxed font-medium'
+              ? 'w-full max-w-[80mm] rounded-md p-3.5 text-[11px] leading-relaxed font-medium'
               : 'w-full max-w-[820px] rounded-xl p-8 text-xs leading-relaxed'
           }`}
         >

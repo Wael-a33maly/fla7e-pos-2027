@@ -42,6 +42,8 @@ import { CascadingGeoPicker } from './ui/CascadingGeoPicker';
 import type { OpeningBalanceInstallmentRow, OpeningBalanceMode } from '../types/pos';
 import { getTodayIsoDate } from '../utils/installmentsEngine';
 import { exportStyledExcelWorkbook, readExcelFileRows } from '../utils/excelExport';
+import { exportCategoriesExcel, exportCategoriesTemplateExcel } from '../utils/categoryImportExport';
+import { CategoryImportModal } from './catalog/CategoryImportExportModal';
 import { mergeChartOfAccounts } from '../utils/accountingEngine';
 import {
   buildDeliveryLocationTree,
@@ -226,6 +228,8 @@ export const CatalogAdminView: React.FC = () => {
     setPreviewVarSearch('');
     setPreviewShowBarcodes(product.variants.length <= 8);
   };
+
+  const [showCategoryImportModal, setShowCategoryImportModal] = useState(false);
 
   // Excel import modal state
   interface ParsedExcelRow {
@@ -2334,27 +2338,64 @@ export const CatalogAdminView: React.FC = () => {
                       className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pr-8 pl-3 py-1.5"
                     />
                   </div>
+                  {canCatalog && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCategoryImportModal(true)}
+                      className="px-3 py-1.5 rounded-lg bg-teal-700 text-white font-semibold inline-flex items-center gap-1 hover:bg-teal-800"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>استيراد Excel/CSV</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const countMap = new Map<string, number>();
+                      products.forEach((p) => countMap.set(p.categoryId, (countMap.get(p.categoryId) || 0) + 1));
+                      void exportCategoriesExcel(categories, countMap, currentTenant.slug);
+                    }}
+                    className="px-3 py-1.5 rounded-lg border border-teal-700 text-teal-800 dark:text-teal-300 font-semibold inline-flex items-center gap-1 hover:bg-teal-50 dark:hover:bg-teal-950/30"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>تصدير Excel</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void exportCategoriesTemplateExcel(currentTenant.slug)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold inline-flex items-center gap-1 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    title="تحميل نموذج استيراد الفئات"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>نموذج</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
                       exportCsv(
                         `categories-${currentTenant.slug}.csv`,
-                        ['المعرف', 'الاسم', 'الفئة الأب', 'عدد المنتجات'],
+                        ['المعرف', 'اسم الفئة', 'معرف الفئة الأب', 'الفئة الأب', 'الترتيب', 'عدد المنتجات'],
                         categories.map((c) => [
                           c.id,
                           c.name,
+                          c.parentId || '',
                           categories.find((p) => p.id === c.parentId)?.name || 'رئيسية',
+                          c.sortOrder,
                           products.filter((p) => p.categoryId === c.id).length,
                         ])
                       )
                     }
-                    className="px-3 py-1.5 rounded-lg bg-teal-700 text-white font-semibold inline-flex items-center gap-1 hover:bg-teal-800"
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold inline-flex items-center gap-1 hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>CSV</span>
                   </button>
                 </div>
               </div>
+              <CategoryImportModal
+                open={showCategoryImportModal}
+                onClose={() => setShowCategoryImportModal(false)}
+              />
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-right">
                   <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500">

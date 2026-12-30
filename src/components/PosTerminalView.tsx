@@ -431,6 +431,12 @@ export const PosTerminalView: React.FC = () => {
     [activeShift, expenses]
   );
 
+  // Never let a close-shift screen from a previous shift linger over a newly opened shift
+  useEffect(() => {
+    setZReportMode(null);
+    setInspectingShift(null);
+  }, [activeShift?.id]);
+
   useEffect(() => {
     if (expenseCategories.length > 0 && !expenseCategories.includes(posExpCat)) {
       setPosExpCat(expenseCategories[0]);
@@ -4402,6 +4408,7 @@ export const PosTerminalView: React.FC = () => {
           shift={activeShift}
           mode={zReportMode}
           onClose={() => setZReportMode(null)}
+          onShiftClosed={() => setZReportMode(null)}
         />
       )}
 
@@ -4476,7 +4483,11 @@ export const PosTerminalView: React.FC = () => {
             </div>
             <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 no-print">
               <button
-                onClick={() => printDocument()}
+                onClick={() =>
+                  printDocument(`فاتورة-${receiptInvoice.invoiceNumber}`, {
+                    target: posReceiptPrintRef.current,
+                  })
+                }
                 className="flex-1 min-w-[140px] py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 flex items-center justify-center gap-1.5"
               >
                 <Printer className="w-3.5 h-3.5" />

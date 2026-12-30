@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Edit3,
+  Eye,
   LayoutGrid,
   Plus,
   Search,
@@ -9,6 +10,8 @@ import {
   X,
 } from 'lucide-react';
 import { LabelTemplate } from '../../types/pos';
+import { LabelDataContext, resolveBarcodeValue, resolveElementText } from '../../services/printEngine';
+import { BarcodeSvg } from '../BarcodeSvg';
 
 type TemplateSortKey = 'default_first' | 'name_asc' | 'updated_desc';
 
@@ -17,6 +20,7 @@ interface SavedLabelTemplatesPanelProps {
   tenantId: string;
   activeTemplateId: string;
   canDesign: boolean;
+  previewContext?: LabelDataContext;
   onEditTemplate: (templateId: string) => void;
   onSetDefault: (templateId: string) => void;
   onDeleteTemplate: (templateId: string) => void;
@@ -58,6 +62,7 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
   tenantId,
   activeTemplateId,
   canDesign,
+  previewContext,
   onEditTemplate,
   onSetDefault,
   onDeleteTemplate,
@@ -66,6 +71,7 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<TemplateSortKey>('default_first');
   const [pendingDelete, setPendingDelete] = useState<LabelTemplate | null>(null);
+  const [previewTemplate, setPreviewTemplate] = useState<LabelTemplate | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
 
   // Create modal form state
@@ -320,6 +326,14 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
+                            onClick={() => setPreviewTemplate(tpl)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-slate-800 dark:text-slate-200"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>معاينة</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => onEditTemplate(tpl.id)}
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold text-slate-800 dark:text-slate-200"
                           >
@@ -410,6 +424,151 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
         </div>
       )}
 
+      {/* Template Preview Modal */}
+      {previewTemplate && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-2xl overflow-hidden shadow-2xl">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100 truncate">
+                    معاينة القالب: {previewTemplate.name}
+                  </h3>
+                  {previewTemplate.isDefault && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-100 dark:bg-teal-900/50 text-teal-800 dark:text-teal-300 text-[10px] font-bold">
+                      <Star className="w-3 h-3 fill-current" />
+                      الافتراضي
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-tabular">
+                  المقاس: {previewTemplate.widthMm} × {previewTemplate.heightMm} مم · {previewTemplate.dpi} DPI
+                  {previewTemplate.columns > 1 || previewTemplate.rows > 1
+                    ? ` · شبكة ${previewTemplate.columns}×${previewTemplate.rows}`
+                    : ''}{' '}
+                  · {previewTemplate.elements.length} عنصر
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewTemplate(null)}
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="إغلاق المعاينة"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 bg-slate-100 dark:bg-slate-950 flex flex-col items-center justify-center gap-3 min-h-[260px] overflow-auto">
+              {previewContext ? (() => {
+                const baseScale = 7;
+                const scale = Math.min(7.5, Math.max(4.5, 380 / Math.max(previewTemplate.widthMm, previewTemplate.heightMm * 1.4)));
+                const ratio = scale / baseScale;
+                return (
+                  <>
+                    <div
+                      dir="rtl"
+                      className="relative bg-white text-slate-900 border border-slate-300 shadow-lg overflow-hidden shrink-0"
+                      style={{
+                        width: `${previewTemplate.widthMm * scale}px`,
+                        height: `${previewTemplate.heightMm * scale}px`,
+                      }}
+                    >
+                      {previewTemplate.elements.map((el) => {
+                        const textVal = resolveElementText(el, previewContext);
+                        return (
+                          <div
+                            key={el.id}
+                            style={{
+                              position: 'absolute',
+                              left: `${el.xMm * scale}px`,
+                              top: `${el.yMm * scale}px`,
+                              width: `${el.wMm * scale}px`,
+                              height: `${el.hMm * scale}px`,
+                              fontFamily: el.fontFamily,
+                              fontSize: `${Math.max(7, el.fontSizePt * 1.45 * ratio)}px`,
+                              fontWeight: el.fontWeight,
+                              color: el.color,
+                              textAlign: el.align,
+                              transform: `rotate(${el.rotation}deg)`,
+                            }}
+                            className="flex items-center overflow-hidden"
+                          >
+                            {(el.type === 'fixed_text' || el.type === 'dynamic_field') && (
+                              <span className="w-full truncate leading-tight">{textVal}</span>
+                            )}
+                            {(el.type === 'barcode' || el.type === 'qr') && (
+                              <div className="w-full h-full flex items-center justify-center">
+                                <BarcodeSvg
+                                  value={resolveBarcodeValue(el, previewContext)}
+                                  format={el.type === 'qr' ? 'QR' : el.barcodeFormat || 'CODE128'}
+                                  height={Math.max(16, el.hMm * scale - 14 * ratio)}
+                                  width={Math.max(0.8, 1.2 * ratio)}
+                                  fontSize={Math.max(6, Math.round(el.fontSizePt * ratio))}
+                                  fontFamily={el.fontFamily}
+                                  fontWeight={el.fontWeight}
+                                />
+                              </div>
+                            )}
+                            {el.type === 'line' && <div className="w-full h-[2px]" style={{ backgroundColor: el.color }} />}
+                            {el.type === 'rect' && <div className="w-full h-full border-2" style={{ borderColor: el.color }} />}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      معاينة تقريبية باستخدام بيانات: <strong>{previewContext.product.name}</strong> · الشركة: <strong>{previewContext.tenant.name}</strong>
+                    </p>
+                  </>
+                );
+              })() : (
+                <div className="text-xs text-slate-500">لا توجد بيانات منتج لعرض المعاينة حالياً.</div>
+              )}
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="text-slate-500">
+                آخر تعديل: <strong className="text-slate-700 dark:text-slate-300">{formatUpdatedAt(previewTemplate.updatedAt)}</strong>
+              </div>
+              <div className="flex items-center gap-2">
+                {canDesign && !previewTemplate.isDefault && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetDefault(previewTemplate.id);
+                      setPreviewTemplate({ ...previewTemplate, isDefault: true });
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-300 font-semibold hover:bg-teal-50 dark:hover:bg-teal-950/40"
+                  >
+                    <Star className="w-3.5 h-3.5" />
+                    <span>تعيين كافتراضي</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = previewTemplate.id;
+                    setPreviewTemplate(null);
+                    onEditTemplate(id);
+                  }}
+                  className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-bold"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>فتح للتعديل</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewTemplate(null)}
+                  className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold"
+                >
+                  إغلاق
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Create New Template Modal */}
       {showCreateModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
@@ -429,6 +588,31 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
               >
                 <X className="w-4 h-4" />
               </button>
+            </div>
+
+            {/* Live Identity & Dimensions Summary Banner */}
+            <div className="rounded-xl border border-teal-200 dark:border-teal-800/80 bg-teal-50/70 dark:bg-teal-950/35 p-3 flex items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-[10px] font-semibold text-teal-700 dark:text-teal-400">
+                  بطاقة القالب الجديد
+                </div>
+                <div className="font-bold text-sm text-slate-900 dark:text-slate-100 truncate">
+                  {newName.trim() || 'اسم القالب غير محدد بعد'}
+                </div>
+                <div className="text-[11px] font-mono-tabular font-bold text-teal-800 dark:text-teal-300">
+                  المقاس: {Math.max(20, Math.min(210, Number(newWidth) || 50))} × {Math.max(15, Math.min(297, Number(newHeight) || 30))} مم · {newDpi} DPI
+                  {newCols > 1 || newRows > 1 ? ` · (${newCols}×${newRows})` : ''}
+                </div>
+              </div>
+              <div
+                className="shrink-0 bg-white dark:bg-slate-900 border-2 border-dashed border-teal-600/70 rounded flex items-center justify-center text-[9px] font-mono-tabular font-bold text-teal-800 dark:text-teal-300"
+                style={{
+                  width: `${Math.max(36, Math.min(72, (Number(newWidth) || 50) * 0.95))}px`,
+                  height: `${Math.max(24, Math.min(54, (Number(newHeight) || 30) * 0.95))}px`,
+                }}
+              >
+                {Number(newWidth) || 50}×{Number(newHeight) || 30}
+              </div>
             </div>
 
             <div>

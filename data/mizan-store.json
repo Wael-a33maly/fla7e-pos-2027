@@ -1593,15 +1593,15 @@
           "type": "dynamic_field",
           "label": "اسم المنتج",
           "dynamicField": "product_name",
-          "xMm": 2,
-          "yMm": 2,
-          "wMm": 34,
+          "xMm": 8,
+          "yMm": 7,
+          "wMm": 29,
           "hMm": 5,
           "fontFamily": "Cairo",
-          "fontSizePt": 8,
+          "fontSizePt": 11,
           "fontWeight": "bold",
           "color": "#0F172A",
-          "align": "right",
+          "align": "center",
           "rotation": 0
         },
         {
@@ -1609,35 +1609,52 @@
           "type": "dynamic_field",
           "label": "السعر",
           "dynamicField": "price",
-          "xMm": 2,
-          "yMm": 7,
-          "wMm": 34,
+          "xMm": 0,
+          "yMm": 15,
+          "wMm": 13,
           "hMm": 5,
           "fontFamily": "IBM Plex Mono",
           "fontSizePt": 10,
           "fontWeight": "bold",
           "color": "#0F172A",
           "align": "center",
+          "rotation": 270
+        },
+        {
+          "id": "el_mya4cc3r",
+          "type": "dynamic_field",
+          "label": "اسم الشركة",
+          "dynamicField": "tenant_name",
+          "xMm": 11,
+          "yMm": 2,
+          "wMm": 22,
+          "hMm": 6,
+          "fontFamily": "Cairo",
+          "fontSizePt": 9,
+          "fontWeight": "bold",
+          "color": "#0F172A",
+          "align": "right",
           "rotation": 0
         },
         {
-          "id": "el_s3",
+          "id": "el_mya4e0u0",
           "type": "barcode",
-          "label": "الباركود",
-          "dynamicField": "barcode",
-          "barcodeFormat": "EAN13",
-          "xMm": 2,
-          "yMm": 13,
-          "wMm": 34,
-          "hMm": 10,
-          "fontFamily": "IBM Plex Mono",
-          "fontSizePt": 7,
-          "fontWeight": "normal",
+          "label": "باركود SKU",
+          "dynamicField": "sku",
+          "barcodeFormat": "CODE128",
+          "xMm": 12,
+          "yMm": 14,
+          "wMm": 23,
+          "hMm": 9,
+          "fontFamily": "Cairo",
+          "fontSizePt": 9,
+          "fontWeight": "bold",
           "color": "#0F172A",
           "align": "center",
           "rotation": 0
         }
-      ]
+      ],
+      "updatedAt": "2026-12-30T12:37:41.615Z"
     }
   ],
   "printJobs": [
@@ -1874,18 +1891,7 @@
   ],
   "processedIdempotencyKeys": {},
   "conflicts": [],
-  "activeSessions": {
-    "usr_super": {
-      "sessionId": "sess_4fZgnUEU8OdCOOiyF_UnPqzKdRLYDSdc",
-      "deviceId": "POS-WEB-8XEAMG",
-      "deviceLabel": "Chrome · POS-WEB-8XEAMG",
-      "loginAt": "2026-12-29T15:49:11.072Z",
-      "fiscalArchiveId": null,
-      "expiresAt": "2026-12-29T16:49:11.072Z",
-      "refreshTokenHash": "4f24939495fd14b9a83d86c36dd6c8ebe314440a25d100589cef1c9874dcf2ca",
-      "refreshExpiresAt": "2027-01-05T15:49:11.072Z"
-    }
-  },
+  "activeSessions": {},
   "warehouses": [
     {
       "id": "wh_slm_main",
@@ -3701,7 +3707,7 @@
   ],
   "salesRepCommissionSchemes": [],
   "stateRevisions": {
-    "tenant_nakheel": 115
+    "tenant_nakheel": 152
   },
   "driverSettlements": [],
   "purchaseOrders": [],

@@ -70,7 +70,9 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
         : target.kind === 'purchase'
         ? target.doc.referenceNo
         : target.doc.voucherNumber;
-    printDocument(title);
+    printDocument(title, {
+      target: docPrintRef.current,
+    });
   };
 
   const handleExportCsv = () => {

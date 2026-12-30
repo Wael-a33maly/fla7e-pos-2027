@@ -407,7 +407,7 @@ const WorkspaceShell: React.FC = () => {
       )}
 
       {/* Main Workspace Area with independent scroll (full-viewport dual-pane on desktop POS) */}
-      <div className={`flex-1 flex flex-col h-full min-w-0 ${isPosScreen ? 'overflow-y-auto lg:overflow-hidden' : 'overflow-y-auto'}`}>
+      <div className={`flex-1 flex flex-col h-full min-w-0 print:h-auto print:overflow-visible ${isPosScreen ? 'overflow-y-auto lg:overflow-hidden' : 'overflow-y-auto'}`}>
         {!isPosScreen && (
           <TopStatusBar
             onToggleMobileMenu={() => setMobileMenuOpen(true)}

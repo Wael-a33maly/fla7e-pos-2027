@@ -9,6 +9,8 @@ interface BarcodeSvgProps {
   width?: number;
   displayValue?: boolean;
   fontSize?: number;
+  fontFamily?: string;
+  fontWeight?: 'normal' | 'bold';
   className?: string;
 }
 
@@ -19,6 +21,8 @@ export const BarcodeSvg: React.FC<BarcodeSvgProps> = ({
   width = 1.6,
   displayValue = true,
   fontSize = 11,
+  fontFamily,
+  fontWeight,
   className = '',
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -53,6 +57,8 @@ export const BarcodeSvg: React.FC<BarcodeSvgProps> = ({
           height,
           displayValue,
           fontSize,
+          ...(fontFamily ? { font: fontFamily } : {}),
+          ...(fontWeight === 'bold' ? { fontOptions: 'bold' } : {}),
           margin: 2,
           background: 'transparent',
           lineColor: '#0F172A',
@@ -65,6 +71,8 @@ export const BarcodeSvg: React.FC<BarcodeSvgProps> = ({
             height,
             displayValue,
             fontSize,
+            ...(fontFamily ? { font: fontFamily } : {}),
+            ...(fontWeight === 'bold' ? { fontOptions: 'bold' } : {}),
             margin: 2,
             background: 'transparent',
             lineColor: '#0F172A',
@@ -74,7 +82,7 @@ export const BarcodeSvg: React.FC<BarcodeSvgProps> = ({
         }
       }
     }
-  }, [value, format, height, width, displayValue, fontSize, isQr]);
+  }, [value, format, height, width, displayValue, fontSize, fontFamily, fontWeight, isQr]);
 
   if (isQr) {
     return <canvas ref={canvasRef} className={className} />;

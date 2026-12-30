@@ -192,6 +192,9 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
           page: invoice-thermal-page;
           width: ${receiptWidth} !important;
           max-width: ${receiptWidth} !important;
+          min-height: 0 !important;
+          height: auto !important;
+          overflow: visible !important;
           padding: ${effMargins.top}mm ${effMargins.right}mm ${effMargins.bottom}mm ${effMargins.left}mm !important;
           margin: 0 auto !important;
           border: none !important;
@@ -209,7 +212,9 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
           width: 100% !important;
           max-width: none !important;
           min-width: 0 !important;
-          min-height: ${isLetter ? '258mm' : '275mm'} !important;
+          min-height: 0 !important;
+          height: auto !important;
+          overflow: visible !important;
           padding: 0 !important;
           margin: 0 !important;
           border: none !important;
@@ -706,7 +711,7 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
         isLetter
           ? 'max-w-[215.9mm] min-h-[279.4mm]'
           : 'max-w-[210mm] min-h-[297mm]'
-      } min-w-[660px] flex flex-col bg-white text-[#0f172a] border border-[#cbd5e1] shadow-[0_6px_28px_-8px_rgba(15,23,42,0.28)] print:shadow-none print:border-0 print:max-w-none print:min-w-0 print:p-0`}
+      } min-w-[660px] flex flex-col bg-white text-[#0f172a] border border-[#cbd5e1] shadow-[0_6px_28px_-8px_rgba(15,23,42,0.28)] print:shadow-none print:border-0 print:max-w-none print:min-w-0 print:min-h-0 print:h-auto print:overflow-visible print:p-0`}
       style={{
         fontFamily: fontFamilyCss,
         paddingTop: `${effMargins.top}mm`,

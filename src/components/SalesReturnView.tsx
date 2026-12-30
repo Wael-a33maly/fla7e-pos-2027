@@ -134,6 +134,8 @@ export const SalesReturnView: React.FC = () => {
   const [selectedSalesRepId, setSelectedSalesRepId] = useState<string>('');
 
   const [sourceInvoiceId, setSourceInvoiceId] = useState<string>('');
+  const [invoiceScanInput, setInvoiceScanInput] = useState<string>('');
+  const [invoiceScanError, setInvoiceScanError] = useState<string | null>(null);
   const [paymentMethodId, setPaymentMethodId] = useState<string>(
     () => paymentMethods[0]?.id || ''
   );
@@ -297,8 +299,40 @@ export const SalesReturnView: React.FC = () => {
     [candidateSaleInvoices, formatMoney]
   );
 
+  const sourceInvoiceSummary = useMemo(() => {
+    if (!sourceInvoiceId) return null;
+    const inv = invoices.find((x) => x.id === sourceInvoiceId);
+    if (!inv) return null;
+    const alreadyReturned = new Map<string, number>();
+    invoices
+      .filter((x) => x.type === 'return' && x.status === 'completed' && x.parentInvoiceId === inv.id)
+      .forEach((ret) => {
+        ret.items.forEach((it) => {
+          const k = `${it.productId}__${it.variantId}`;
+          alreadyReturned.set(k, (alreadyReturned.get(k) || 0) + it.qty);
+        });
+      });
+    const rows = inv.items.map((it) => {
+      const k = `${it.productId}__${it.variantId}`;
+      const returnedQty = Number((alreadyReturned.get(k) || 0).toFixed(3));
+      const remainingQty = Math.max(0, Number((it.qty - returnedQty).toFixed(3)));
+      return {
+        productId: it.productId,
+        variantId: it.variantId,
+        productName: it.productName,
+        variantName: it.variantName,
+        soldQty: it.qty,
+        returnedQty,
+        remainingQty,
+      };
+    });
+    return { inv, rows };
+  }, [invoices, sourceInvoiceId]);
+
   const handleLoadFromSaleInvoice = (inv: Invoice) => {
+    setInvoiceScanError(null);
     setSourceInvoiceId(inv.id);
+    setInvoiceScanInput(inv.invoiceNumber);
     if (inv.customerId) setSelectedCustomerId(inv.customerId);
     if (inv.salesRepId) setSelectedSalesRepId(inv.salesRepId);
     if (inv.warehouseId) setReturnWarehouseId(inv.warehouseId);
@@ -337,11 +371,57 @@ export const SalesReturnView: React.FC = () => {
       .filter(Boolean) as ReturnDraftItem[];
 
     if (loaded.length === 0) {
-      notifyToast('warning', `جميع بنود الفاتورة ${inv.invoiceNumber} تم إرجاعها بالكامل مسبقاً.`);
+      setDraftItems([]);
+      const msg = `جميع بنود الفاتورة ${inv.invoiceNumber} تم إرجاعها بالكامل مسبقاً.`;
+      setInvoiceScanError(msg);
+      notifyToast('warning', msg);
       return;
     }
     setDraftItems(loaded);
     notifyToast('success', `تم استدعاء ${loaded.length} صنف من الفاتورة ${inv.invoiceNumber}.`);
+  };
+
+  const handleScanSourceInvoice = (rawQuery: string): boolean => {
+    const clean = rawQuery.trim().toLowerCase();
+    if (!clean) {
+      setInvoiceScanError('يرجى إدخال أو مسح رقم الفاتورة أو الباركود أو UUID.');
+      return false;
+    }
+    const matched = invoices.find(
+      (inv) =>
+        inv.invoiceNumber.toLowerCase() === clean ||
+        inv.id.toLowerCase() === clean ||
+        (inv.uuid || '').toLowerCase() === clean
+    );
+    if (!matched) {
+      const msg = `لم يتم العثور على فاتورة مطابقة لـ: ${rawQuery.trim()}`;
+      setInvoiceScanError(msg);
+      notifyToast('error', msg);
+      return false;
+    }
+    if (matched.type !== 'sale') {
+      const msg = `المستند ${matched.invoiceNumber} هو سند مرتجع وليس فاتورة بيع قابلة للإرجاع.`;
+      setInvoiceScanError(msg);
+      notifyToast('warning', msg);
+      return false;
+    }
+    if (matched.status !== 'completed') {
+      const msg = `الفاتورة ${matched.invoiceNumber} ملغاة أو غير مكتملة ولا يمكن عمل مرتجع عليها.`;
+      setInvoiceScanError(msg);
+      notifyToast('error', msg);
+      return false;
+    }
+    if (!isSuperAdmin && matched.branchId !== returnBranchId) {
+      const msg = `الفاتورة ${matched.invoiceNumber} تخص فرعاً آخر ولا يمكنك إرجاعها من هذا الفرع.`;
+      setInvoiceScanError(msg);
+      notifyToast('error', msg);
+      return false;
+    }
+    if (matched.branchId !== returnBranchId && isSuperAdmin) {
+      setReturnBranchId(matched.branchId);
+    }
+    handleLoadFromSaleInvoice(matched);
+    return true;
   };
 
   // All returnable branch catalog items (fed to single-field ProductScanInput)
@@ -500,6 +580,8 @@ export const SalesReturnView: React.FC = () => {
     setReturnDate(today);
     setReturnNumber(generateReturnNo(today));
     setSourceInvoiceId('');
+    setInvoiceScanInput('');
+    setInvoiceScanError(null);
     setSelectedSalesRepId(selectedCustomer?.salesRepId || '');
     setDraftItems([]);
     setDiscountInput('0');
@@ -593,6 +675,16 @@ export const SalesReturnView: React.FC = () => {
     }
     if (!selectedMethod) {
       notifyToast('error', 'يرجى اختيار طريقة رد المبلغ / التسوية.');
+      return;
+    }
+    const invalidQtyItem = draftItems.find(
+      (it) => it.qty <= 0 || (it.maxQty !== undefined && it.qty > it.maxQty + 0.0001)
+    );
+    if (invalidQtyItem) {
+      notifyToast(
+        'error',
+        `الكمية المرتجعة للصنف "${invalidQtyItem.productName}" يجب أن تكون أكبر من صفر وألا تتجاوز المتبقي القابل للإرجاع (${invalidQtyItem.maxQty ?? 'غير محدد'}).`
+      );
       return;
     }
 
@@ -910,6 +1002,8 @@ export const SalesReturnView: React.FC = () => {
                   onChange={(id) => {
                     if (!id) {
                       setSourceInvoiceId('');
+                      setInvoiceScanInput('');
+                      setInvoiceScanError(null);
                       return;
                     }
                     const found = invoices.find((x) => x.id === id);
@@ -919,6 +1013,107 @@ export const SalesReturnView: React.FC = () => {
                   searchPlaceholder="رقم الفاتورة / العميل..."
                 />
               </div>
+            </div>
+
+            {/* Direct Invoice Barcode / Number / UUID Scan Bar */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="flex-1 min-w-[220px]">
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    مسح باركود / رقم / UUID الفاتورة الأصلية
+                  </label>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={invoiceScanInput}
+                      onChange={(e) => {
+                        setInvoiceScanInput(e.target.value);
+                        if (invoiceScanError) setInvoiceScanError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleScanSourceInvoice(invoiceScanInput);
+                        }
+                      }}
+                      placeholder="امسح باركود الفاتورة أو اكتب رقمها مثل INV-... ثم اضغط Enter"
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pr-9 pl-3 py-2 font-mono-tabular font-semibold"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleScanSourceInvoice(invoiceScanInput)}
+                  className="px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold inline-flex items-center gap-1.5"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>استدعاء الفاتورة</span>
+                </button>
+                {sourceInvoiceId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSourceInvoiceId('');
+                      setInvoiceScanInput('');
+                      setInvoiceScanError(null);
+                    }}
+                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold hover:bg-white dark:hover:bg-slate-900"
+                  >
+                    فك الارتباط
+                  </button>
+                )}
+              </div>
+
+              {invoiceScanError && (
+                <div className="rounded-lg border border-rose-300 bg-rose-50 dark:bg-rose-950/40 dark:border-rose-800 px-3 py-2 text-rose-700 dark:text-rose-300 font-semibold flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{invoiceScanError}</span>
+                </div>
+              )}
+
+              {sourceInvoiceSummary && (
+                <div className="rounded-lg border border-teal-200 dark:border-teal-800 bg-white dark:bg-slate-900 overflow-hidden">
+                  <div className="px-3 py-2 bg-teal-50/70 dark:bg-teal-950/30 border-b border-teal-200 dark:border-teal-800 flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-teal-900 dark:text-teal-200">
+                      الفاتورة المرتبطة: {sourceInvoiceSummary.inv.invoiceNumber}
+                    </span>
+                    <span className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                      التاريخ: {sourceInvoiceSummary.inv.invoiceDate || sourceInvoiceSummary.inv.createdAt.slice(0, 10)} · الإجمالي: {formatMoney(sourceInvoiceSummary.inv.netTotal)}
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-[11px] text-right">
+                      <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500">
+                        <tr>
+                          <th className="py-1.5 px-3">الصنف</th>
+                          <th className="py-1.5 px-3">المباع</th>
+                          <th className="py-1.5 px-3">المرتجع سابقاً</th>
+                          <th className="py-1.5 px-3">المتبقي للإرجاع</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {sourceInvoiceSummary.rows.map((r, i) => (
+                          <tr key={`${r.productId}_${r.variantId}_${i}`} className={r.remainingQty <= 0 ? 'opacity-55' : ''}>
+                            <td className="py-1.5 px-3 font-semibold">
+                              {r.productName} <span className="text-slate-500">({r.variantName})</span>
+                            </td>
+                            <td className="py-1.5 px-3 tabular-nums">{r.soldQty}</td>
+                            <td className="py-1.5 px-3 tabular-nums text-amber-700 dark:text-amber-400">{r.returnedQty}</td>
+                            <td className="py-1.5 px-3 tabular-nums font-bold">
+                              {r.remainingQty > 0 ? (
+                                <span className="text-emerald-700 dark:text-emerald-400">{r.remainingQty}</span>
+                              ) : (
+                                <span className="text-rose-600 dark:text-rose-400">0 (مرتجع بالكامل)</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Selected Customer Account Summary Strip */}

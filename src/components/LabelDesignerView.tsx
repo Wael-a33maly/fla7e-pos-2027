@@ -113,6 +113,8 @@ export const LabelDesignerView: React.FC = () => {
     return p && v ? [{ productId: p.id, variantId: v.id, copies: 5 }] : [];
   });
   const [showPrintPreviewModal, setShowPrintPreviewModal] = useState(false);
+  const [labelPrintLayoutMode, setLabelPrintLayoutMode] = useState<'roll' | 'a4_grid'>('roll');
+  const labelsPrintRef = useRef<HTMLDivElement | null>(null);
   const [showCodeModal, setShowCodeModal] = useState(false);
   const [codeLang, setCodeLang] = useState<PrinterLang>('ZPL');
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
@@ -562,57 +564,62 @@ export const LabelDesignerView: React.FC = () => {
     );
   }, [batchSearch, products]);
 
-  const renderLabelCardSurface = (ctx: LabelDataContext, scale: number) => (
-    <div
-      dir="rtl"
-      className="relative bg-white text-slate-900 border border-slate-300 overflow-hidden shrink-0"
-      style={{
-        width: `${activeTemplate.widthMm * scale}px`,
-        height: `${activeTemplate.heightMm * scale}px`,
-      }}
-    >
-      {activeTemplate.elements.map((el) => {
-        const textVal = resolveElementText(el, ctx);
-        const ratio = scale / SCALE_PX_PER_MM;
-        return (
-          <div
-            key={el.id}
-            style={{
-              position: 'absolute',
-              left: `${el.xMm * scale}px`,
-              top: `${el.yMm * scale}px`,
-              width: `${el.wMm * scale}px`,
-              height: `${el.hMm * scale}px`,
-              fontFamily: el.fontFamily,
-              fontSize: `${Math.max(7, el.fontSizePt * 1.45 * ratio)}px`,
-              fontWeight: el.fontWeight,
-              color: el.color,
-              textAlign: el.align,
-              transform: `rotate(${el.rotation}deg)`,
-            }}
-            className="flex items-center overflow-hidden"
-          >
-            {(el.type === 'fixed_text' || el.type === 'dynamic_field') && (
-              <span className="w-full truncate leading-tight">{textVal}</span>
-            )}
-            {(el.type === 'barcode' || el.type === 'qr') && (
-              <div className="w-full h-full flex items-center justify-center">
-                <BarcodeSvg
-                  value={resolveBarcodeValue(el, ctx)}
-                  format={el.type === 'qr' ? 'QR' : el.barcodeFormat || 'CODE128'}
-                  height={Math.max(14, el.hMm * scale - 10)}
-                  width={Math.max(0.8, 1.2 * ratio)}
-                  fontSize={Math.max(6, Math.round(8 * ratio))}
-                />
-              </div>
-            )}
-            {el.type === 'line' && <div className="w-full h-[1.5px]" style={{ backgroundColor: el.color }} />}
-            {el.type === 'rect' && <div className="w-full h-full border" style={{ borderColor: el.color }} />}
-          </div>
-        );
-      })}
-    </div>
-  );
+  const renderLabelCardSurface = (ctx: LabelDataContext, scale: number, physicalMm = false) => {
+    const pxScale = physicalMm ? 96 / 25.4 : scale;
+    const ratio = pxScale / SCALE_PX_PER_MM;
+    return (
+      <div
+        dir="rtl"
+        className="relative bg-white text-slate-900 border border-slate-300 print:border-0 overflow-hidden shrink-0"
+        style={{
+          width: physicalMm ? `${activeTemplate.widthMm}mm` : `${activeTemplate.widthMm * scale}px`,
+          height: physicalMm ? `${activeTemplate.heightMm}mm` : `${activeTemplate.heightMm * scale}px`,
+        }}
+      >
+        {activeTemplate.elements.map((el) => {
+          const textVal = resolveElementText(el, ctx);
+          return (
+            <div
+              key={el.id}
+              style={{
+                position: 'absolute',
+                left: physicalMm ? `${el.xMm}mm` : `${el.xMm * scale}px`,
+                top: physicalMm ? `${el.yMm}mm` : `${el.yMm * scale}px`,
+                width: physicalMm ? `${el.wMm}mm` : `${el.wMm * scale}px`,
+                height: physicalMm ? `${el.hMm}mm` : `${el.hMm * scale}px`,
+                fontFamily: el.fontFamily,
+                fontSize: `${Math.max(7, el.fontSizePt * 1.45 * ratio)}px`,
+                fontWeight: el.fontWeight,
+                color: el.color,
+                textAlign: el.align,
+                transform: `rotate(${el.rotation}deg)`,
+              }}
+              className="flex items-center overflow-hidden"
+            >
+              {(el.type === 'fixed_text' || el.type === 'dynamic_field') && (
+                <span className="w-full truncate leading-tight">{textVal}</span>
+              )}
+              {(el.type === 'barcode' || el.type === 'qr') && (
+                <div className="w-full h-full flex items-center justify-center">
+                  <BarcodeSvg
+                    value={resolveBarcodeValue(el, ctx)}
+                    format={el.type === 'qr' ? 'QR' : el.barcodeFormat || 'CODE128'}
+                    height={Math.max(14, el.hMm * pxScale - 10)}
+                    width={Math.max(0.8, 1.2 * ratio)}
+                    fontSize={Math.max(6, Math.round(el.fontSizePt * ratio))}
+                    fontFamily={el.fontFamily}
+                    fontWeight={el.fontWeight}
+                  />
+                </div>
+              )}
+              {el.type === 'line' && <div className="w-full h-[1.5px]" style={{ backgroundColor: el.color }} />}
+              {el.type === 'rect' && <div className="w-full h-full border" style={{ borderColor: el.color }} />}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
 
   if (!canPrintLabels) {
     return (
@@ -638,13 +645,16 @@ export const LabelDesignerView: React.FC = () => {
               <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
                 نظام طباعة الملصقات المتقدم
               </h1>
+              <span className="px-2.5 py-0.5 rounded-md bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800 text-teal-900 dark:text-teal-200 text-xs font-bold">
+                {activeTemplate.name}
+              </span>
               {activeTemplate.isDefault && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-100 dark:bg-teal-900/50 text-teal-800 dark:text-teal-300 text-[10px] font-bold">
                   <Star className="w-3 h-3 fill-current" />
                   الافتراضي
                 </span>
               )}
-              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-mono-tabular">
+              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-mono-tabular font-bold">
                 {activeTemplate.widthMm}×{activeTemplate.heightMm} مم · {activeTemplate.dpi} DPI
               </span>
             </div>
@@ -759,6 +769,7 @@ export const LabelDesignerView: React.FC = () => {
             tenantId={currentTenant.id}
             activeTemplateId={activeTemplate.id}
             canDesign={canDesignLabels}
+            previewContext={previewContext}
             onEditTemplate={(tplId) => {
               switchTemplate(tplId);
               setSubTab('designer');
@@ -978,7 +989,10 @@ export const LabelDesignerView: React.FC = () => {
                   <button type="button" disabled={!canDesignLabels} onClick={() => addElement('dynamic_field', 'branch_name')} className="py-1.5 px-2 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1 disabled:opacity-50">
                     <Plus className="w-3 h-3 shrink-0" /> الفرع
                   </button>
-                  <button type="button" disabled={!canDesignLabels} onClick={() => addElement('fixed_text')} className="py-1.5 px-2 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1 disabled:opacity-50">
+                  <button type="button" disabled={!canDesignLabels} onClick={() => addElement('dynamic_field', 'tenant_name')} className="py-1.5 px-2 rounded bg-teal-50 dark:bg-teal-950/50 border border-teal-200/70 dark:border-teal-800 text-teal-900 dark:text-teal-200 hover:bg-teal-100 dark:hover:bg-teal-900/60 flex items-center gap-1 font-semibold disabled:opacity-50">
+                    <Plus className="w-3 h-3 shrink-0" /> اسم الشركة
+                  </button>
+                  <button type="button" disabled={!canDesignLabels} onClick={() => addElement('fixed_text')} className="py-1.5 px-2 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1 col-span-2 disabled:opacity-50">
                     <Plus className="w-3 h-3 shrink-0" /> نص ثابت
                   </button>
                 </div>
@@ -1096,6 +1110,26 @@ export const LabelDesignerView: React.FC = () => {
                   >
                     <Maximize2 className="w-3 h-3" />
                   </button>
+                </div>
+              </div>
+
+              {/* Clear Active Template Name & Size Banner */}
+              <div className="px-3.5 py-2 bg-teal-50/80 dark:bg-teal-950/35 border-b border-teal-200/80 dark:border-teal-800/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="text-[10px] font-semibold text-teal-700 dark:text-teal-400">جاري تعديل:</span>
+                  <strong className="text-slate-900 dark:text-slate-100 truncate">{activeTemplate.name}</strong>
+                  {activeTemplate.isDefault && (
+                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-teal-100 dark:bg-teal-900/60 text-teal-800 dark:text-teal-300 text-[9px] font-bold">
+                      <Star className="w-2.5 h-2.5 fill-current" />
+                      افتراضي
+                    </span>
+                  )}
+                </div>
+                <div className="px-2 py-0.5 rounded bg-white/80 dark:bg-slate-900/80 border border-teal-200 dark:border-teal-800 font-mono-tabular text-[11px] font-bold text-teal-900 dark:text-teal-200 shrink-0">
+                  المقاس: {activeTemplate.widthMm} × {activeTemplate.heightMm} مم · {activeTemplate.dpi} DPI
+                  {activeTemplate.columns > 1 || activeTemplate.rows > 1
+                    ? ` (${activeTemplate.columns}×${activeTemplate.rows})`
+                    : ''}
                 </div>
               </div>
 
@@ -1280,7 +1314,9 @@ export const LabelDesignerView: React.FC = () => {
                               format={el.type === 'qr' ? 'QR' : el.barcodeFormat || 'CODE128'}
                               height={Math.max(16, el.hMm * effectiveScale - 16 * zoom)}
                               width={Math.max(0.8, 1.2 * zoom)}
-                              fontSize={Math.max(6, Math.round(8 * zoom))}
+                              fontSize={Math.max(6, Math.round(el.fontSizePt * zoom))}
+                              fontFamily={el.fontFamily}
+                              fontWeight={el.fontWeight}
                             />
                           </div>
                         )}
@@ -1502,12 +1538,13 @@ export const LabelDesignerView: React.FC = () => {
                   <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                     {(selectedElement.type === 'fixed_text' || selectedElement.type === 'dynamic_field') && (
                       <>
-                        <div className="font-semibold text-slate-500">تنسيق النص</div>
+                        <div className="font-semibold text-slate-500">الخط والحجم والسماكة</div>
                         <div className="grid grid-cols-3 gap-2">
                           <div>
-                            <label className="block mb-1 text-[10px] text-slate-500">الخط</label>
+                            <label className="block mb-1 text-[10px] text-slate-500">نوع الخط</label>
                             <select
                               disabled={!canDesignLabels}
+                              aria-label="نوع الخط"
                               value={selectedElement.fontFamily}
                               onChange={(e) => updateElement(selectedElement.id, { fontFamily: e.target.value as LabelElement['fontFamily'] })}
                               className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
@@ -1520,19 +1557,43 @@ export const LabelDesignerView: React.FC = () => {
                           </div>
                           <div>
                             <label className="block mb-1 text-[10px] text-slate-500">الحجم (pt)</label>
-                            <input
-                              type="number"
-                              min={5}
-                              disabled={!canDesignLabels}
-                              value={selectedElement.fontSizePt}
-                              onChange={(e) => updateElement(selectedElement.id, { fontSizePt: Math.max(5, Number(e.target.value)) })}
-                              className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
-                            />
+                            <div className="flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                disabled={!canDesignLabels || selectedElement.fontSizePt <= 5}
+                                onClick={() => updateElement(selectedElement.id, { fontSizePt: Math.max(5, selectedElement.fontSizePt - 1) })}
+                                className="px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-40"
+                                aria-label="تصغير حجم الخط"
+                              >
+                                -
+                              </button>
+                              <input
+                                type="number"
+                                min={5}
+                                max={72}
+                                step={1}
+                                disabled={!canDesignLabels}
+                                aria-label="حجم الخط"
+                                value={selectedElement.fontSizePt}
+                                onChange={(e) => updateElement(selectedElement.id, { fontSizePt: Math.max(5, Math.min(72, Number(e.target.value) || 5)) })}
+                                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-1 py-1 text-center tabular-nums"
+                              />
+                              <button
+                                type="button"
+                                disabled={!canDesignLabels || selectedElement.fontSizePt >= 72}
+                                onClick={() => updateElement(selectedElement.id, { fontSizePt: Math.min(72, selectedElement.fontSizePt + 1) })}
+                                className="px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-40"
+                                aria-label="تكبير حجم الخط"
+                              >
+                                +
+                              </button>
+                            </div>
                           </div>
                           <div>
-                            <label className="block mb-1 text-[10px] text-slate-500">الوزن</label>
+                            <label className="block mb-1 text-[10px] text-slate-500">السماكة</label>
                             <select
                               disabled={!canDesignLabels}
+                              aria-label="سماكة الخط"
                               value={selectedElement.fontWeight}
                               onChange={(e) => updateElement(selectedElement.id, { fontWeight: e.target.value as 'normal' | 'bold' })}
                               className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
@@ -1585,30 +1646,77 @@ export const LabelDesignerView: React.FC = () => {
                     )}
 
                     {(selectedElement.type === 'barcode' || selectedElement.type === 'qr') && (
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label className="block mb-1 text-[10px] text-slate-500">الدوران</label>
-                          <select
-                            disabled={!canDesignLabels}
-                            value={selectedElement.rotation}
-                            onChange={(e) => updateElement(selectedElement.id, { rotation: Number(e.target.value) as 0 | 90 | 180 | 270 })}
-                            className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
-                          >
-                            <option value={0}>0°</option>
-                            <option value={90}>90°</option>
-                            <option value={180}>180°</option>
-                            <option value={270}>270°</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block mb-1 text-[10px] text-slate-500">اللون</label>
-                          <input
-                            type="color"
-                            disabled={!canDesignLabels}
-                            value={selectedElement.color}
-                            onChange={(e) => updateElement(selectedElement.id, { color: e.target.value })}
-                            className="w-full h-7 rounded border border-slate-300 dark:border-slate-700"
-                          />
+                      <div className="space-y-2">
+                        {selectedElement.type === 'barcode' && (
+                          <div className="grid grid-cols-3 gap-2">
+                            <div>
+                              <label className="block mb-1 text-[10px] text-slate-500">نوع الخط</label>
+                              <select
+                                disabled={!canDesignLabels}
+                                aria-label="نوع خط الباركود"
+                                value={selectedElement.fontFamily}
+                                onChange={(e) => updateElement(selectedElement.id, { fontFamily: e.target.value as LabelElement['fontFamily'] })}
+                                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
+                              >
+                                <option value="Cairo">Cairo</option>
+                                <option value="Tajawal">Tajawal</option>
+                                <option value="IBM Plex Mono">Mono</option>
+                                <option value="Arial">Arial</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block mb-1 text-[10px] text-slate-500">الحجم (pt)</label>
+                              <input
+                                type="number"
+                                min={5}
+                                max={24}
+                                disabled={!canDesignLabels}
+                                aria-label="حجم خط الباركود"
+                                value={selectedElement.fontSizePt}
+                                onChange={(e) => updateElement(selectedElement.id, { fontSizePt: Math.max(5, Math.min(24, Number(e.target.value) || 8)) })}
+                                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
+                              />
+                            </div>
+                            <div>
+                              <label className="block mb-1 text-[10px] text-slate-500">السماكة</label>
+                              <select
+                                disabled={!canDesignLabels}
+                                aria-label="سماكة خط الباركود"
+                                value={selectedElement.fontWeight}
+                                onChange={(e) => updateElement(selectedElement.id, { fontWeight: e.target.value as 'normal' | 'bold' })}
+                                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
+                              >
+                                <option value="normal">عادي</option>
+                                <option value="bold">عريض</option>
+                              </select>
+                            </div>
+                          </div>
+                        )}
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block mb-1 text-[10px] text-slate-500">الدوران</label>
+                            <select
+                              disabled={!canDesignLabels}
+                              value={selectedElement.rotation}
+                              onChange={(e) => updateElement(selectedElement.id, { rotation: Number(e.target.value) as 0 | 90 | 180 | 270 })}
+                              className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1"
+                            >
+                              <option value={0}>0°</option>
+                              <option value={90}>90°</option>
+                              <option value={180}>180°</option>
+                              <option value={270}>270°</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block mb-1 text-[10px] text-slate-500">اللون</label>
+                            <input
+                              type="color"
+                              disabled={!canDesignLabels}
+                              value={selectedElement.color}
+                              onChange={(e) => updateElement(selectedElement.id, { color: e.target.value })}
+                              className="w-full h-7 rounded border border-slate-300 dark:border-slate-700"
+                            />
+                          </div>
                         </div>
                       </div>
                     )}
@@ -1952,10 +2060,41 @@ export const LabelDesignerView: React.FC = () => {
                   مقاس الملصق: {activeTemplate.widthMm}×{activeTemplate.heightMm} مم · القالب: {activeTemplate.name}
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setLabelPrintLayoutMode('roll')}
+                    className={`px-2.5 py-1.5 ${
+                      labelPrintLayoutMode === 'roll'
+                        ? 'bg-teal-700 text-white'
+                        : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    رول عمودي
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLabelPrintLayoutMode('a4_grid')}
+                    className={`px-2.5 py-1.5 ${
+                      labelPrintLayoutMode === 'a4_grid'
+                        ? 'bg-teal-700 text-white'
+                        : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    شبكة A4
+                  </button>
+                </div>
                 <button
                   type="button"
-                  onClick={() => printDocument()}
+                  onClick={() => {
+                    const isRoll = labelPrintLayoutMode === 'roll';
+                    printDocument(`ملصقات-${activeTemplate.name}`, {
+                      target: labelsPrintRef.current,
+                      pageSize: isRoll ? `${activeTemplate.widthMm}mm ${activeTemplate.heightMm}mm` : 'A4 portrait',
+                      pageMargin: isRoll ? '0mm' : '8mm',
+                    });
+                  }}
                   className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800"
                 >
                   <Printer className="w-4 h-4" />
@@ -1972,10 +2111,23 @@ export const LabelDesignerView: React.FC = () => {
             </div>
 
             <div className="p-5 overflow-y-auto bg-slate-100 dark:bg-slate-950 print:bg-white print:p-0 print:overflow-visible">
-              <div className="flex flex-wrap gap-3 justify-center print:justify-start print:gap-1.5">
+              <div
+                ref={labelsPrintRef}
+                data-label-layout={labelPrintLayoutMode}
+                className={
+                  labelPrintLayoutMode === 'roll'
+                    ? 'label-roll-print-container flex flex-col items-center gap-3 print:block print:gap-0'
+                    : 'label-grid-print-container flex flex-wrap gap-3 justify-center print:justify-start print:gap-1.5'
+                }
+              >
                 {expandedPrintableLabels.map((lbl) => (
-                  <div key={lbl.key} className="bg-white shadow-xs print:shadow-none break-inside-avoid">
-                    {renderLabelCardSurface(lbl.ctx, PRINT_SHEET_SCALE)}
+                  <div
+                    key={lbl.key}
+                    className={`bg-white shadow-xs print:shadow-none break-inside-avoid ${
+                      labelPrintLayoutMode === 'roll' ? 'label-roll-print-item mx-auto' : 'label-grid-print-item'
+                    }`}
+                  >
+                    {renderLabelCardSurface(lbl.ctx, PRINT_SHEET_SCALE, true)}
                   </div>
                 ))}
               </div>

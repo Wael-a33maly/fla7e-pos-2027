@@ -65,9 +65,13 @@ async function run() {
     await check('P5-4 / P6-1: Navigate to POS and check sync status indicator opens popover', async () => {
       const btn = page.locator('[data-testid="sync-status-button"]').first();
       if (!(await btn.isVisible().catch(() => false))) {
-        const posNav = page.locator('aside button, nav button').filter({ hasText: /نقطة البيع|شاشة البيع|POS/ }).first();
-        if (await posNav.count()) {
-          await posNav.click();
+        const posNav = page.locator('aside button, nav button').filter({ hasText: /شاشة البيع POS/ }).first();
+        await posNav.waitFor({ state: 'visible', timeout: 10000 });
+        await posNav.click();
+        await page.waitForTimeout(800);
+        const openShiftBtn = page.locator('button').filter({ hasText: /فتح وردية جديدة لحسابي/ }).first();
+        if (await openShiftBtn.isVisible().catch(() => false)) {
+          await openShiftBtn.click();
           await page.waitForTimeout(800);
         }
       }

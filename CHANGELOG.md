@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [P7-3] — 2026-12-31
+
+### Production Release Packaging & Security Hardening
+- Explicitly passed `{ override: false }` to `dotenv.config()` in `server.ts` so hPanel/OS environment variables always take precedence over `.env`.
+- Added HTTP hidden-file blocker middleware before Vite/static routes returning `404` for `/.env`, `/.git/*`, and `/.htaccess`.
+- Added unauthenticated `GET /healthz` returning boolean readiness flags only (never leaking secrets) plus production startup validation exiting non-zero if `APP_ENCRYPTION_KEY`, `VAPID_*`, or required MySQL `DB_*` variables are missing.
+- Added `scripts/package-release.mjs` (`npm run package:release`) generating `deploy/hostinger-release-<timestamp>.tar.gz` with strict exclusions (`node_modules`, `tests/`, `*.test.*`, `.git`, `data/*.secret`, `load-tests/`).
+- Updated `.gitignore` (`deploy/`, `data/*.secret`, `*.pem`, `*.key`) and added `docs/deploy-checklist.md`.
+
 ## [P7] — 2026-12-31
 
 ### P7-1 — Print Preferences (`printPreferences`) & Settings UI

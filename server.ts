@@ -103,7 +103,8 @@ import {
   ttlCacheSet,
 } from './serverP6';
 
-dotenv.config();
+// hPanel / OS Environment Variables always take precedence over local .env (override: false is explicit)
+dotenv.config({ override: false });
 
 const app = express();
 
@@ -1407,6 +1408,14 @@ async function startServer() {
   // Express app instance is created at module scope for Passenger default export compatibility
   // Trust the first reverse proxy hop (e.g. Cloud Run / Nginx LB) so req.ip reflects real client IP for rate limiting
   app.set('trust proxy', 1);
+  // Block hidden dotfiles (.env, .git, .htaccess, etc.) from ever being served via HTTP
+  app.use((req, res, next) => {
+    if (/\/\.(env|git|htaccess)(\b|\/|$)/i.test(req.path)) {
+      res.status(404).end();
+      return;
+    }
+    next();
+  });
   app.use(
     helmet({
       contentSecurityPolicy: {
@@ -1434,6 +1443,76 @@ async function startServer() {
       referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
     })
   );
+
+  // Unauthenticated deployment health check (never leaks secret values)
+  app.get('/healthz', (_req, res) => {
+    const distSw = path.resolve(__dirname, 'dist', 'sw.js');
+    const pubSw = path.resolve(__dirname, 'public', 'sw.js');
+    const distManifest = path.resolve(__dirname, 'dist', 'manifest.webmanifest');
+    const pubManifest = path.resolve(__dirname, 'public', 'manifest.webmanifest');
+    let pkgVersion = '0.0.0';
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as { version?: string };
+      if (pkg?.version) pkgVersion = String(pkg.version);
+    } catch {
+      // ignore missing package.json
+    }
+    const cfg = readFullDbConfig();
+    const dbConnected =
+      cfg.driver === 'mysql' ? Boolean(mysqlInstalledFlag) : fs.existsSync(STORE_PATH);
+    const encryptionKeySet = Boolean(process.env.APP_ENCRYPTION_KEY?.trim());
+    const vapidSet = Boolean(
+      process.env.VAPID_PUBLIC_KEY?.trim() && process.env.VAPID_PRIVATE_KEY?.trim()
+    );
+    const swPresent = fs.existsSync(distSw) || fs.existsSync(pubSw);
+    const manifestPresent = fs.existsSync(distManifest) || fs.existsSync(pubManifest);
+    const ok = Boolean(encryptionKeySet && vapidSet && dbConnected && swPresent && manifestPresent);
+    res.status(ok ? 200 : 503).json({
+      ok,
+      encryptionKeySet,
+      vapidSet,
+      dbConnected,
+      swPresent,
+      manifestPresent,
+      version: pkgVersion,
+      nodeEnv: process.env.NODE_ENV || 'development',
+    });
+  });
+
+  // Startup validation in production (prints booleans only — never secret values)
+  if (process.env.NODE_ENV === 'production') {
+    const cfg = readFullDbConfig();
+    const encryptionKeySet = Boolean(process.env.APP_ENCRYPTION_KEY?.trim());
+    const vapidSet = Boolean(
+      process.env.VAPID_PUBLIC_KEY?.trim() && process.env.VAPID_PRIVATE_KEY?.trim()
+    );
+    const dbConfigured =
+      cfg.driver === 'mysql'
+        ? Boolean(cfg.host?.trim() && cfg.database?.trim() && cfg.username?.trim())
+        : true;
+    console.log('[startup] Production env check:', {
+      encryptionKeySet,
+      vapidSet,
+      dbDriver: cfg.driver,
+      dbConfigured,
+    });
+    const missing: string[] = [];
+    if (!encryptionKeySet) missing.push('APP_ENCRYPTION_KEY');
+    if (!process.env.VAPID_PUBLIC_KEY?.trim()) missing.push('VAPID_PUBLIC_KEY');
+    if (!process.env.VAPID_PRIVATE_KEY?.trim()) missing.push('VAPID_PRIVATE_KEY');
+    if (cfg.driver === 'mysql') {
+      if (!cfg.host?.trim()) missing.push('DB_HOST');
+      if (!cfg.database?.trim()) missing.push('DB_DATABASE');
+      if (!cfg.username?.trim()) missing.push('DB_USERNAME');
+    }
+    if (missing.length > 0) {
+      console.error(
+        `[startup] Missing required production environment variables: ${missing.join(', ')}`
+      );
+      process.exit(1);
+    }
+  }
+
   // Route-scoped higher limit for authenticated snapshot/sync/backup routes containing base64 logos, audio alerts, or attachments
   // Verify caller session BEFORE parsing >1MB bodies so unauthenticated callers never trigger 10MB JSON parsing
   const largePayloadParser = express.json({ limit: '10mb' });

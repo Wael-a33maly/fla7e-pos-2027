@@ -1107,6 +1107,7 @@ export interface StoreSettings {
   allowGuestCheckout: boolean;
   allowDelivery: boolean;
   allowPickup: boolean;
+  hideOutOfStockProducts?: boolean;
   minOrderAmount: number;
   freeDeliveryThreshold: number;
   cartDiscountPercent: number;

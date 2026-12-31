@@ -12,7 +12,7 @@ interface ZReportModalProps {
   shift: Shift;
   mode: 'view' | 'close';
   onClose: () => void;
-  onShiftClosed?: () => void;
+  onShiftClosed?: (closedShift: Shift) => void;
 }
 
 export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose, onShiftClosed }) => {
@@ -75,14 +75,18 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
     const ok = await closeShift(shift.id, parsedClosingCash);
     setClosingBusy(false);
     if (ok) {
-      onShiftClosed?.();
-      setClosedSnapshot({
+      const snapshot: Shift = {
         ...shift,
         status: 'closed',
         closingCash: parsedClosingCash,
         closedAt: new Date().toISOString(),
-      });
-      setShowPrintPreview(true);
+      };
+      if (onShiftClosed) {
+        onShiftClosed(snapshot);
+      } else {
+        setClosedSnapshot(snapshot);
+        setShowPrintPreview(true);
+      }
     }
   };
 

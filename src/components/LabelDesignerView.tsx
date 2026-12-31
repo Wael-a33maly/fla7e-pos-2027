@@ -6,6 +6,7 @@ import {
   AlignEndVertical,
   AlignStartHorizontal,
   AlignStartVertical,
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Code2,
@@ -46,12 +47,49 @@ import {
 } from '../types/pos';
 import { BarcodeSvg } from './BarcodeSvg';
 import { SavedLabelTemplatesPanel } from './labels/SavedLabelTemplatesPanel';
-import { printDocument } from '../utils/print';
+import { computeLabelElementMetrics, CSS_PX_PER_MM, printDocument } from '../utils/print';
 
 const SCALE_PX_PER_MM = 7;
 const CARD_PREVIEW_SCALE = 4.2;
 const PRINT_SHEET_SCALE = 4.0;
 const MAX_HISTORY = 40;
+
+const roundMm = (val: number) => Math.round(val * 100) / 100;
+
+function clampElementPatch(
+  el: LabelElement,
+  patch: Partial<LabelElement>,
+  tplWidthMm: number,
+  tplHeightMm: number
+): Partial<LabelElement> {
+  const out: Partial<LabelElement> = { ...patch };
+  const safeFinite = (v: unknown, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  let nextW = safeFinite(out.wMm, el.wMm);
+  let nextH = safeFinite(out.hMm, el.hMm);
+  const nextX = safeFinite(out.xMm, el.xMm);
+  const nextY = safeFinite(out.yMm, el.yMm);
+
+  if (out.wMm !== undefined) {
+    const maxW = Math.max(2, tplWidthMm - nextX);
+    nextW = roundMm(Math.min(maxW, Math.max(2, nextW)));
+    out.wMm = nextW;
+  }
+  if (out.hMm !== undefined) {
+    const maxH = Math.max(1, tplHeightMm - nextY);
+    nextH = roundMm(Math.min(maxH, Math.max(1, nextH)));
+    out.hMm = nextH;
+  }
+  if (out.xMm !== undefined) {
+    const maxX = Math.max(0, tplWidthMm - nextW);
+    out.xMm = roundMm(Math.min(maxX, Math.max(0, nextX)));
+  }
+  if (out.yMm !== undefined) {
+    const maxY = Math.max(0, tplHeightMm - nextH);
+    out.yMm = roundMm(Math.min(maxY, Math.max(0, nextY)));
+  }
+  return out;
+}
 
 type PrinterLang = 'ZPL' | 'TSPL' | 'EPL' | 'ESC_POS';
 
@@ -113,10 +151,11 @@ export const LabelDesignerView: React.FC = () => {
     return p && v ? [{ productId: p.id, variantId: v.id, copies: 5 }] : [];
   });
   const [showPrintPreviewModal, setShowPrintPreviewModal] = useState(false);
-  const [labelPrintLayoutMode, setLabelPrintLayoutMode] = useState<'roll' | 'a4_grid'>('roll');
+  const [labelPrintLayoutMode, setLabelPrintLayoutMode] = useState<'roll' | 'roll_multi' | 'a4_grid'>('roll');
   const labelsPrintRef = useRef<HTMLDivElement | null>(null);
   const [showCodeModal, setShowCodeModal] = useState(false);
   const [codeLang, setCodeLang] = useState<PrinterLang>('ZPL');
+  const [multiColCode, setMultiColCode] = useState(false);
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
   const [showLayers, setShowLayers] = useState(false);
   const [pendingHeaderDelete, setPendingHeaderDelete] = useState(false);
@@ -139,6 +178,7 @@ export const LabelDesignerView: React.FC = () => {
   const interactionRef = useRef<{
     mode: 'move' | 'resize';
     elId: string;
+    pointerId?: number;
     startX: number;
     startY: number;
     origXMm: number;
@@ -163,6 +203,9 @@ export const LabelDesignerView: React.FC = () => {
   const persistTimerRef = useRef<number | null>(null);
   const lastAddedToastRef = useRef<string | null>(null);
   const canvasOuterRef = useRef<HTMLDivElement | null>(null);
+  const canvasSurfaceRef = useRef<HTMLDivElement | null>(null);
+  const textSpanRefs = useRef<Record<string, HTMLSpanElement | null>>({});
+  const [clippedElIds, setClippedElIds] = useState<string[]>([]);
 
   // Reset history when switching templates
   const switchTemplate = useCallback(
@@ -256,11 +299,12 @@ export const LabelDesignerView: React.FC = () => {
         ? [{ ctx: previewContext, copies: 1 }]
         : [];
     if (items.length === 0) return '';
-    if (codeLang === 'ZPL') return generateZPL(activeTemplate, items);
-    if (codeLang === 'TSPL') return generateTSPL(activeTemplate, items);
+    const useMultiCol = multiColCode && activeTemplate.columns > 1;
+    if (codeLang === 'ZPL') return generateZPL(activeTemplate, items, { multiColumn: useMultiCol });
+    if (codeLang === 'TSPL') return generateTSPL(activeTemplate, items, { multiColumn: useMultiCol });
     if (codeLang === 'EPL') return generateEPL(activeTemplate, items);
     return generateEscPos(activeTemplate, items);
-  }, [activeTemplate, batchContexts, codeLang, previewContext, showCodeModal]);
+  }, [activeTemplate, batchContexts, codeLang, multiColCode, previewContext, showCodeModal]);
 
   const scheduleSilentPersist = useCallback(
     (tpl: LabelTemplate) => {
@@ -322,7 +366,11 @@ export const LabelDesignerView: React.FC = () => {
       if (options?.recordHistory) {
         pushHistory(activeTemplate.elements);
       }
-      const nextEls = activeTemplate.elements.map((e) => (e.id === elId ? { ...e, ...patch } : e));
+      const nextEls = activeTemplate.elements.map((e) =>
+        e.id === elId
+          ? { ...e, ...clampElementPatch(e, patch, activeTemplate.widthMm, activeTemplate.heightMm) }
+          : e
+      );
       const nextTpl = { ...activeTemplate, elements: nextEls };
       upsertLabelTemplate(nextTpl, { silent: true, persist: false });
       if (!options?.liveOnly) {
@@ -335,6 +383,13 @@ export const LabelDesignerView: React.FC = () => {
   const commitInteraction = useCallback(() => {
     const inter = interactionRef.current;
     interactionRef.current = null;
+    if (inter?.pointerId !== undefined && canvasSurfaceRef.current?.hasPointerCapture?.(inter.pointerId)) {
+      try {
+        canvasSurfaceRef.current.releasePointerCapture(inter.pointerId);
+      } catch {
+        // ignore if pointer capture was already released
+      }
+    }
     setActiveIndicator(null);
     setGuideLines({ xMm: null, yMm: null });
     if (!inter || !inter.moved || !activeTemplate) return;
@@ -370,6 +425,11 @@ export const LabelDesignerView: React.FC = () => {
         : type === 'rect'
         ? 'مستطيل'
         : (dynamicField && DYNAMIC_FIELD_LABELS[dynamicField]) || 'حقل متغير';
+    const isSmall = activeTemplate.widthMm < 20 || activeTemplate.heightMm < 15;
+    const marginX = isSmall ? 1 : 3;
+    const marginY = isSmall ? 1 : 3;
+    const maxAvailW = Math.max(4, activeTemplate.widthMm - marginX * 2);
+    const maxAvailH = Math.max(2, activeTemplate.heightMm - marginY * 2);
     const newEl: LabelElement = {
       id: `el_${Date.now().toString(36)}`,
       type,
@@ -377,12 +437,24 @@ export const LabelDesignerView: React.FC = () => {
       text: type === 'fixed_text' ? 'عروض خاصة' : undefined,
       dynamicField: dynamicField || (type === 'barcode' ? 'barcode' : undefined),
       barcodeFormat: type === 'barcode' ? 'CODE128' : type === 'qr' ? 'QR' : undefined,
-      xMm: 3,
-      yMm: 3,
-      wMm: type === 'qr' ? 14 : type === 'rect' ? Math.max(16, activeTemplate.widthMm - 6) : Math.min(34, activeTemplate.widthMm - 6),
-      hMm: type === 'line' ? 1 : type === 'qr' ? 14 : type === 'barcode' ? 11 : 6,
+      xMm: marginX,
+      yMm: marginY,
+      wMm:
+        type === 'qr'
+          ? Math.min(14, Math.min(maxAvailW, maxAvailH))
+          : type === 'rect'
+          ? maxAvailW
+          : Math.min(34, maxAvailW),
+      hMm:
+        type === 'line'
+          ? 1
+          : type === 'qr'
+          ? Math.min(14, Math.min(maxAvailW, maxAvailH))
+          : type === 'barcode'
+          ? Math.min(11, maxAvailH)
+          : Math.min(6, maxAvailH),
       fontFamily: 'Cairo',
-      fontSizePt: 9,
+      fontSizePt: isSmall ? 6 : 9,
       fontWeight: 'bold',
       color: '#0F172A',
       align: type === 'barcode' || type === 'qr' ? 'center' : 'right',
@@ -450,12 +522,12 @@ export const LabelDesignerView: React.FC = () => {
       const el = activeTemplate.elements.find((x) => x.id === selectedElId);
       if (!el) return;
       let patch: Partial<LabelElement> = {};
-      if (axis === 'left') patch = { xMm: 1 };
-      else if (axis === 'centerX') patch = { xMm: Math.max(0, Math.round((activeTemplate.widthMm - el.wMm) / 2)) };
-      else if (axis === 'right') patch = { xMm: Math.max(0, activeTemplate.widthMm - el.wMm - 1) };
-      else if (axis === 'top') patch = { yMm: 1 };
-      else if (axis === 'centerY') patch = { yMm: Math.max(0, Math.round((activeTemplate.heightMm - el.hMm) / 2)) };
-      else if (axis === 'bottom') patch = { yMm: Math.max(0, activeTemplate.heightMm - el.hMm - 1) };
+      if (axis === 'left') patch = { xMm: 0 };
+      else if (axis === 'centerX') patch = { xMm: Math.max(0, roundMm((activeTemplate.widthMm - el.wMm) / 2)) };
+      else if (axis === 'right') patch = { xMm: Math.max(0, roundMm(activeTemplate.widthMm - el.wMm)) };
+      else if (axis === 'top') patch = { yMm: 0 };
+      else if (axis === 'centerY') patch = { yMm: Math.max(0, roundMm((activeTemplate.heightMm - el.hMm) / 2)) };
+      else if (axis === 'bottom') patch = { yMm: Math.max(0, roundMm(activeTemplate.heightMm - el.hMm)) };
       updateElement(el.id, patch, { recordHistory: true });
     },
     [activeTemplate, canDesignLabels, selectedElId, updateElement]
@@ -515,18 +587,20 @@ export const LabelDesignerView: React.FC = () => {
         return;
       }
       const step = e.shiftKey ? 5 : 1;
+      const maxX = Math.max(0, activeTemplate.widthMm - el.wMm);
+      const maxY = Math.max(0, activeTemplate.heightMm - el.hMm);
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         updateElement(el.id, { xMm: Math.max(0, el.xMm - step) }, { recordHistory: true });
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        updateElement(el.id, { xMm: Math.max(0, el.xMm + step) }, { recordHistory: true });
+        updateElement(el.id, { xMm: Math.min(maxX, Math.max(0, el.xMm + step)) }, { recordHistory: true });
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         updateElement(el.id, { yMm: Math.max(0, el.yMm - step) }, { recordHistory: true });
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        updateElement(el.id, { yMm: Math.max(0, el.yMm + step) }, { recordHistory: true });
+        updateElement(el.id, { yMm: Math.min(maxY, Math.max(0, el.yMm + step)) }, { recordHistory: true });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -549,6 +623,39 @@ export const LabelDesignerView: React.FC = () => {
   const selectedElement = activeTemplate?.elements.find((e) => e.id === selectedElId) || null;
   const effectiveScale = SCALE_PX_PER_MM * zoom;
 
+  useEffect(() => {
+    if (!activeTemplate || subTab !== 'designer') {
+      setClippedElIds([]);
+      return;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      const clipped: string[] = [];
+      for (const el of activeTemplate.elements) {
+        const edgeOverflow =
+          el.xMm + el.wMm > activeTemplate.widthMm + 0.05 ||
+          el.yMm + el.hMm > activeTemplate.heightMm + 0.05;
+        let textTruncated = false;
+        if (el.type === 'fixed_text' || el.type === 'dynamic_field') {
+          const span = textSpanRefs.current[el.id];
+          if (span && span.clientWidth > 0 && span.scrollWidth > span.clientWidth + 2) {
+            textTruncated = true;
+          }
+          const metrics = computeLabelElementMetrics(el, effectiveScale);
+          if (metrics.fontSizePx > metrics.boxHeightPx + 1.5) {
+            textTruncated = true;
+          }
+        }
+        if (edgeOverflow || textTruncated) {
+          clipped.push(el.id);
+        }
+      }
+      setClippedElIds((prev) =>
+        prev.length === clipped.length && prev.every((id, i) => id === clipped[i]) ? prev : clipped
+      );
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeTemplate, effectiveScale, previewContext, subTab]);
+
   const matchingBatchProducts = useMemo(() => {
     const q = batchSearch.trim().toLowerCase();
     return products.flatMap((p) =>
@@ -565,8 +672,7 @@ export const LabelDesignerView: React.FC = () => {
   }, [batchSearch, products]);
 
   const renderLabelCardSurface = (ctx: LabelDataContext, scale: number, physicalMm = false) => {
-    const pxScale = physicalMm ? 96 / 25.4 : scale;
-    const ratio = pxScale / SCALE_PX_PER_MM;
+    const pxScale = physicalMm ? CSS_PX_PER_MM : scale;
     return (
       <div
         dir="rtl"
@@ -578,17 +684,18 @@ export const LabelDesignerView: React.FC = () => {
       >
         {activeTemplate.elements.map((el) => {
           const textVal = resolveElementText(el, ctx);
+          const metrics = computeLabelElementMetrics(el, pxScale);
           return (
             <div
               key={el.id}
               style={{
                 position: 'absolute',
-                left: physicalMm ? `${el.xMm}mm` : `${el.xMm * scale}px`,
-                top: physicalMm ? `${el.yMm}mm` : `${el.yMm * scale}px`,
-                width: physicalMm ? `${el.wMm}mm` : `${el.wMm * scale}px`,
-                height: physicalMm ? `${el.hMm}mm` : `${el.hMm * scale}px`,
+                left: physicalMm ? `${el.xMm}mm` : `${metrics.xPx}px`,
+                top: physicalMm ? `${el.yMm}mm` : `${metrics.yPx}px`,
+                width: physicalMm ? `${el.wMm}mm` : `${metrics.boxWidthPx}px`,
+                height: physicalMm ? `${el.hMm}mm` : `${metrics.boxHeightPx}px`,
                 fontFamily: el.fontFamily,
-                fontSize: `${Math.max(7, el.fontSizePt * 1.45 * ratio)}px`,
+                fontSize: physicalMm ? `${el.fontSizePt}pt` : `${metrics.fontSizePx}px`,
                 fontWeight: el.fontWeight,
                 color: el.color,
                 textAlign: el.align,
@@ -604,9 +711,12 @@ export const LabelDesignerView: React.FC = () => {
                   <BarcodeSvg
                     value={resolveBarcodeValue(el, ctx)}
                     format={el.type === 'qr' ? 'QR' : el.barcodeFormat || 'CODE128'}
-                    height={Math.max(14, el.hMm * pxScale - 10)}
-                    width={Math.max(0.8, 1.2 * ratio)}
-                    fontSize={Math.max(6, Math.round(el.fontSizePt * ratio))}
+                    height={metrics.barcodeHeightPx}
+                    width={metrics.barcodeModuleWidthPx}
+                    boxWidthPx={metrics.boxWidthPx}
+                    boxHeightPx={metrics.boxHeightPx}
+                    dpi={activeTemplate.dpi}
+                    fontSize={metrics.barcodeCaptionFontPx}
                     fontFamily={el.fontFamily}
                     fontWeight={el.fontWeight}
                   />
@@ -847,10 +957,16 @@ export const LabelDesignerView: React.FC = () => {
                     <span className="text-[11px] text-slate-500">عرض (مم)</span>
                     <input
                       type="number"
-                      min={20}
+                      aria-label="عرض الملصق (مم)"
+                      min={10}
+                      max={210}
                       disabled={!canDesignLabels}
                       value={activeTemplate.widthMm}
-                      onChange={(e) => updateTemplate({ widthMm: Math.max(20, Number(e.target.value)) })}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (!Number.isFinite(v)) return;
+                        updateTemplate({ widthMm: Math.max(10, Math.min(210, v)) });
+                      }}
                       className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
                     />
                   </div>
@@ -858,10 +974,16 @@ export const LabelDesignerView: React.FC = () => {
                     <span className="text-[11px] text-slate-500">ارتفاع (مم)</span>
                     <input
                       type="number"
-                      min={15}
+                      aria-label="ارتفاع الملصق (مم)"
+                      min={10}
+                      max={297}
                       disabled={!canDesignLabels}
                       value={activeTemplate.heightMm}
-                      onChange={(e) => updateTemplate({ heightMm: Math.max(15, Number(e.target.value)) })}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (!Number.isFinite(v)) return;
+                        updateTemplate({ heightMm: Math.max(10, Math.min(297, v)) });
+                      }}
                       className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
                     />
                   </div>
@@ -1133,6 +1255,31 @@ export const LabelDesignerView: React.FC = () => {
                 </div>
               </div>
 
+              {(activeTemplate.widthMm < 20 || activeTemplate.heightMm < 15) &&
+                activeTemplate.elements.some((el) => el.type === 'barcode' || el.type === 'qr') && (
+                  <div
+                    data-testid="small-barcode-warning"
+                    className="px-3.5 py-2 bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-800/80 flex items-center gap-2 text-[11px] font-semibold text-amber-800 dark:text-amber-300"
+                  >
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>
+                      تنبيه: مقاس الملصق أصغر من 20×15 مم ويحتوي على باركود/QR — الباركود الصغير جداً قد لا يُمسح جيداً بقارئ الباركود.
+                    </span>
+                  </div>
+                )}
+
+              {clippedElIds.length > 0 && (
+                <div
+                  data-testid="label-clip-warning"
+                  className="px-3.5 py-2 bg-amber-50/90 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-800/70 flex items-center gap-2 text-[11px] font-semibold text-amber-800 dark:text-amber-300"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    تنبيه قص بصري: {clippedElIds.length} عنصر قد يُقتطع نصه أو يتجاوز حدود الملصق — وسّع الصندوق أو صغّر حجم الخط.
+                  </span>
+                </div>
+              )}
+
               {/* Canvas Area */}
               <div className="p-5 flex flex-col items-center justify-center min-h-[340px] overflow-auto">
                 <div className="text-[11px] text-slate-500 mb-3 flex items-center gap-2 flex-wrap justify-center">
@@ -1149,8 +1296,10 @@ export const LabelDesignerView: React.FC = () => {
                 </div>
 
                 <div
+                  ref={canvasSurfaceRef}
+                  data-testid="label-canvas"
                   dir="rtl"
-                  className="relative bg-white text-slate-900 shadow-md border border-slate-300 select-none overflow-hidden shrink-0"
+                  className="relative bg-white text-slate-900 shadow-md border border-slate-300 select-none touch-none overflow-hidden shrink-0"
                   style={{
                     width: `${activeTemplate.widthMm * effectiveScale}px`,
                     height: `${activeTemplate.heightMm * effectiveScale}px`,
@@ -1164,30 +1313,52 @@ export const LabelDesignerView: React.FC = () => {
                     const dyMm = (e.clientY - inter.startY) / effectiveScale;
 
                     if (inter.mode === 'move') {
-                      let nextX = Math.max(0, inter.origXMm + dxMm);
-                      let nextY = Math.max(0, inter.origYMm + dyMm);
+                      const maxX = Math.max(0, activeTemplate.widthMm - inter.origWMm);
+                      const maxY = Math.max(0, activeTemplate.heightMm - inter.origHMm);
+                      const rawX = Math.min(maxX, Math.max(0, inter.origXMm + dxMm));
+                      const rawY = Math.min(maxY, Math.max(0, inter.origYMm + dyMm));
+                      let nextX = rawX;
+                      let nextY = rawY;
                       let guideX: number | null = null;
                       let guideY: number | null = null;
 
                       if (snapEnabled) {
-                        nextX = Math.round(nextX);
-                        nextY = Math.round(nextY);
-                        const elCenterX = nextX + inter.origWMm / 2;
                         const canvasCenterX = activeTemplate.widthMm / 2;
-                        if (Math.abs(elCenterX - canvasCenterX) <= 1) {
-                          nextX = Math.round(canvasCenterX - inter.origWMm / 2);
-                          guideX = canvasCenterX;
-                        }
-                        const elCenterY = nextY + inter.origHMm / 2;
                         const canvasCenterY = activeTemplate.heightMm / 2;
-                        if (Math.abs(elCenterY - canvasCenterY) <= 1) {
-                          nextY = Math.round(canvasCenterY - inter.origHMm / 2);
+                        const edgeThreshold = 0.8;
+
+                        if (Math.abs(rawX) <= edgeThreshold) {
+                          nextX = 0;
+                          guideX = 0;
+                        } else if (Math.abs(rawX - maxX) <= edgeThreshold) {
+                          nextX = roundMm(maxX);
+                          guideX = activeTemplate.widthMm;
+                        } else if (Math.abs(rawX + inter.origWMm / 2 - canvasCenterX) <= 1) {
+                          nextX = Math.round((canvasCenterX - inter.origWMm / 2) * 4) / 4;
+                          guideX = canvasCenterX;
+                        } else {
+                          nextX = Math.round(rawX);
+                        }
+
+                        if (Math.abs(rawY) <= edgeThreshold) {
+                          nextY = 0;
+                          guideY = 0;
+                        } else if (Math.abs(rawY - maxY) <= edgeThreshold) {
+                          nextY = roundMm(maxY);
+                          guideY = activeTemplate.heightMm;
+                        } else if (Math.abs(rawY + inter.origHMm / 2 - canvasCenterY) <= 1) {
+                          nextY = Math.round((canvasCenterY - inter.origHMm / 2) * 4) / 4;
                           guideY = canvasCenterY;
+                        } else {
+                          nextY = Math.round(rawY);
                         }
                       } else {
-                        nextX = Math.round(nextX * 2) / 2;
-                        nextY = Math.round(nextY * 2) / 2;
+                        nextX = Math.round(rawX * 4) / 4;
+                        nextY = Math.round(rawY * 4) / 4;
                       }
+
+                      nextX = roundMm(Math.min(maxX, Math.max(0, nextX)));
+                      nextY = roundMm(Math.min(maxY, Math.max(0, nextY)));
 
                       if (nextX === inter.lastXMm && nextY === inter.lastYMm) return;
                       inter.lastXMm = nextX;
@@ -1204,18 +1375,40 @@ export const LabelDesignerView: React.FC = () => {
                       });
                       updateElement(inter.elId, { xMm: nextX, yMm: nextY }, { liveOnly: true });
                     } else {
-                      const nextW = Math.max(
-                        4,
-                        snapEnabled ? Math.round(inter.origWMm + dxMm) : Math.round((inter.origWMm + dxMm) * 2) / 2
-                      );
-                      const nextH = Math.max(
-                        1,
-                        snapEnabled ? Math.round(inter.origHMm + dyMm) : Math.round((inter.origHMm + dyMm) * 2) / 2
-                      );
+                      const maxW = Math.max(2, activeTemplate.widthMm - inter.origXMm);
+                      const maxH = Math.max(1, activeTemplate.heightMm - inter.origYMm);
+                      const rawWInput = Math.min(maxW, Math.max(2, inter.origWMm + dxMm));
+                      const rawHInput = Math.min(maxH, Math.max(1, inter.origHMm + dyMm));
+                      let guideX: number | null = null;
+                      let guideY: number | null = null;
+                      let nextW: number;
+                      let nextH: number;
+
+                      if (snapEnabled) {
+                        if (Math.abs(rawWInput - maxW) <= 0.8) {
+                          nextW = roundMm(maxW);
+                          guideX = activeTemplate.widthMm;
+                        } else {
+                          nextW = Math.round(rawWInput);
+                        }
+                        if (Math.abs(rawHInput - maxH) <= 0.8) {
+                          nextH = roundMm(maxH);
+                          guideY = activeTemplate.heightMm;
+                        } else {
+                          nextH = Math.round(rawHInput);
+                        }
+                      } else {
+                        nextW = Math.round(rawWInput * 4) / 4;
+                        nextH = Math.round(rawHInput * 4) / 4;
+                      }
+
+                      nextW = roundMm(Math.min(maxW, Math.max(2, nextW)));
+                      nextH = roundMm(Math.min(maxH, Math.max(1, nextH)));
                       if (nextW === inter.lastWMm && nextH === inter.lastHMm) return;
                       inter.lastWMm = nextW;
                       inter.lastHMm = nextH;
                       inter.moved = true;
+                      setGuideLines({ xMm: guideX, yMm: guideY });
                       setActiveIndicator({
                         elId: inter.elId,
                         mode: 'resize',
@@ -1228,20 +1421,23 @@ export const LabelDesignerView: React.FC = () => {
                     }
                   }}
                   onPointerUp={commitInteraction}
-                  onPointerLeave={commitInteraction}
                   onPointerCancel={commitInteraction}
                 >
-                  {/* Snap center alignment guide lines */}
+                  {/* Snap edge & center alignment guide lines */}
                   {guideLines.xMm !== null && (
                     <div
                       className="pointer-events-none absolute top-0 bottom-0 w-px bg-teal-500/80 z-20"
-                      style={{ left: `${guideLines.xMm * effectiveScale}px` }}
+                      style={{
+                        left: `${Math.min(activeTemplate.widthMm * effectiveScale - 1, Math.max(0, guideLines.xMm * effectiveScale))}px`,
+                      }}
                     />
                   )}
                   {guideLines.yMm !== null && (
                     <div
                       className="pointer-events-none absolute left-0 right-0 h-px bg-teal-500/80 z-20"
-                      style={{ top: `${guideLines.yMm * effectiveScale}px` }}
+                      style={{
+                        top: `${Math.min(activeTemplate.heightMm * effectiveScale - 1, Math.max(0, guideLines.yMm * effectiveScale))}px`,
+                      }}
                     />
                   )}
 
@@ -1249,6 +1445,7 @@ export const LabelDesignerView: React.FC = () => {
                     const isSelected = el.id === selectedElId;
                     const isInteracting = activeIndicator?.elId === el.id;
                     const textVal = resolveElementText(el, previewContext);
+                    const metrics = computeLabelElementMetrics(el, effectiveScale);
                     return (
                       <div
                         key={el.id}
@@ -1257,9 +1454,15 @@ export const LabelDesignerView: React.FC = () => {
                           e.stopPropagation();
                           setSelectedElId(el.id);
                           if (!canDesignLabels) return;
+                          try {
+                            canvasSurfaceRef.current?.setPointerCapture(e.pointerId);
+                          } catch {
+                            // ignore synthetic pointer events without active pointerId
+                          }
                           interactionRef.current = {
                             mode: 'move',
                             elId: el.id,
+                            pointerId: e.pointerId,
                             startX: e.clientX,
                             startY: e.clientY,
                             origXMm: el.xMm,
@@ -1284,12 +1487,12 @@ export const LabelDesignerView: React.FC = () => {
                         }}
                         style={{
                           position: 'absolute',
-                          left: `${el.xMm * effectiveScale}px`,
-                          top: `${el.yMm * effectiveScale}px`,
-                          width: `${el.wMm * effectiveScale}px`,
-                          height: `${el.hMm * effectiveScale}px`,
+                          left: `${metrics.xPx}px`,
+                          top: `${metrics.yPx}px`,
+                          width: `${metrics.boxWidthPx}px`,
+                          height: `${metrics.boxHeightPx}px`,
                           fontFamily: el.fontFamily,
-                          fontSize: `${el.fontSizePt * 1.45 * zoom}px`,
+                          fontSize: `${metrics.fontSizePx}px`,
                           fontWeight: el.fontWeight,
                           color: el.color,
                           textAlign: el.align,
@@ -1301,20 +1504,32 @@ export const LabelDesignerView: React.FC = () => {
                             ? 'ring-2 ring-teal-500 bg-teal-50/50 shadow-md z-10'
                             : isSelected
                             ? 'ring-2 ring-teal-600 bg-teal-50/25'
+                            : clippedElIds.includes(el.id)
+                            ? 'ring-2 ring-amber-500/85 bg-amber-50/30'
                             : 'hover:ring-1 hover:ring-slate-400'
                         }`}
                       >
                         {(el.type === 'fixed_text' || el.type === 'dynamic_field') && (
-                          <span className="w-full truncate leading-tight">{textVal}</span>
+                          <span
+                            ref={(node) => {
+                              textSpanRefs.current[el.id] = node;
+                            }}
+                            className="w-full truncate leading-tight"
+                          >
+                            {textVal}
+                          </span>
                         )}
                         {(el.type === 'barcode' || el.type === 'qr') && (
                           <div className="w-full h-full flex items-center justify-center">
                             <BarcodeSvg
                               value={resolveBarcodeValue(el, previewContext)}
                               format={el.type === 'qr' ? 'QR' : el.barcodeFormat || 'CODE128'}
-                              height={Math.max(16, el.hMm * effectiveScale - 16 * zoom)}
-                              width={Math.max(0.8, 1.2 * zoom)}
-                              fontSize={Math.max(6, Math.round(el.fontSizePt * zoom))}
+                              height={metrics.barcodeHeightPx}
+                              width={metrics.barcodeModuleWidthPx}
+                              boxWidthPx={metrics.boxWidthPx}
+                              boxHeightPx={metrics.boxHeightPx}
+                              dpi={activeTemplate.dpi}
+                              fontSize={metrics.barcodeCaptionFontPx}
                               fontFamily={el.fontFamily}
                               fontWeight={el.fontWeight}
                             />
@@ -1323,15 +1538,26 @@ export const LabelDesignerView: React.FC = () => {
                         {el.type === 'line' && <div className="w-full h-[2px]" style={{ backgroundColor: el.color }} />}
                         {el.type === 'rect' && <div className="w-full h-full border-2" style={{ borderColor: el.color }} />}
 
-                        {/* Subtle resize handle for selected element */}
+                        {/* RTL-safe bottom-right resize handle for selected element */}
                         {isSelected && canDesignLabels && (
                           <div
+                            data-testid={`label-resize-${el.id}`}
+                            role="button"
+                            tabIndex={0}
+                            aria-label="تغيير حجم العنصر"
                             title="سحب لتغيير الحجم"
+                            style={{ right: 0, bottom: 0 }}
                             onPointerDown={(e) => {
                               e.stopPropagation();
+                              try {
+                                canvasSurfaceRef.current?.setPointerCapture(e.pointerId);
+                              } catch {
+                                // ignore synthetic pointer events without active pointerId
+                              }
                               interactionRef.current = {
                                 mode: 'resize',
                                 elId: el.id,
+                                pointerId: e.pointerId,
                                 startX: e.clientX,
                                 startY: e.clientY,
                                 origXMm: el.xMm,
@@ -1354,8 +1580,10 @@ export const LabelDesignerView: React.FC = () => {
                                 hMm: el.hMm,
                               });
                             }}
-                            className="absolute right-0 bottom-0 w-3 h-3 bg-teal-600 border border-white cursor-nwse-resize z-20"
-                          />
+                            className="absolute w-3.5 h-3.5 rounded-tl bg-teal-700 hover:bg-teal-800 border border-white cursor-nwse-resize z-20 flex items-center justify-center shadow-sm"
+                          >
+                            <span className="block w-1.5 h-1.5 border-r-2 border-b-2 border-white/90" />
+                          </div>
                         )}
                       </div>
                     );
@@ -1469,9 +1697,20 @@ export const LabelDesignerView: React.FC = () => {
                         <label className="block mb-1 text-[10px] text-slate-500">X</label>
                         <input
                           type="number"
+                          aria-label="الموضع X (مم)"
+                          min={0}
+                          max={Math.max(0, roundMm(activeTemplate.widthMm - selectedElement.wMm))}
+                          step={0.25}
                           disabled={!canDesignLabels}
                           value={selectedElement.xMm}
-                          onChange={(e) => updateElement(selectedElement.id, { xMm: Number(e.target.value) })}
+                          onChange={(e) => {
+                            if (e.target.value.trim() === '') return;
+                            const v = Number(e.target.value);
+                            if (!Number.isFinite(v)) return;
+                            updateElement(selectedElement.id, {
+                              xMm: Math.min(Math.max(0, activeTemplate.widthMm - selectedElement.wMm), Math.max(0, v)),
+                            });
+                          }}
                           className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
                         />
                       </div>
@@ -1479,9 +1718,20 @@ export const LabelDesignerView: React.FC = () => {
                         <label className="block mb-1 text-[10px] text-slate-500">Y</label>
                         <input
                           type="number"
+                          aria-label="الموضع Y (مم)"
+                          min={0}
+                          max={Math.max(0, roundMm(activeTemplate.heightMm - selectedElement.hMm))}
+                          step={0.25}
                           disabled={!canDesignLabels}
                           value={selectedElement.yMm}
-                          onChange={(e) => updateElement(selectedElement.id, { yMm: Number(e.target.value) })}
+                          onChange={(e) => {
+                            if (e.target.value.trim() === '') return;
+                            const v = Number(e.target.value);
+                            if (!Number.isFinite(v)) return;
+                            updateElement(selectedElement.id, {
+                              yMm: Math.min(Math.max(0, activeTemplate.heightMm - selectedElement.hMm), Math.max(0, v)),
+                            });
+                          }}
                           className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
                         />
                       </div>
@@ -1489,10 +1739,20 @@ export const LabelDesignerView: React.FC = () => {
                         <label className="block mb-1 text-[10px] text-slate-500">العرض</label>
                         <input
                           type="number"
+                          aria-label="عرض العنصر (مم)"
                           min={2}
+                          max={Math.max(2, roundMm(activeTemplate.widthMm - selectedElement.xMm))}
+                          step={0.25}
                           disabled={!canDesignLabels}
                           value={selectedElement.wMm}
-                          onChange={(e) => updateElement(selectedElement.id, { wMm: Math.max(2, Number(e.target.value)) })}
+                          onChange={(e) => {
+                            if (e.target.value.trim() === '') return;
+                            const v = Number(e.target.value);
+                            if (!Number.isFinite(v)) return;
+                            updateElement(selectedElement.id, {
+                              wMm: Math.min(Math.max(2, activeTemplate.widthMm - selectedElement.xMm), Math.max(2, v)),
+                            });
+                          }}
                           className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
                         />
                       </div>
@@ -1500,10 +1760,20 @@ export const LabelDesignerView: React.FC = () => {
                         <label className="block mb-1 text-[10px] text-slate-500">الارتفاع</label>
                         <input
                           type="number"
+                          aria-label="ارتفاع العنصر (مم)"
                           min={1}
+                          max={Math.max(1, roundMm(activeTemplate.heightMm - selectedElement.yMm))}
+                          step={0.25}
                           disabled={!canDesignLabels}
                           value={selectedElement.hMm}
-                          onChange={(e) => updateElement(selectedElement.id, { hMm: Math.max(1, Number(e.target.value)) })}
+                          onChange={(e) => {
+                            if (e.target.value.trim() === '') return;
+                            const v = Number(e.target.value);
+                            if (!Number.isFinite(v)) return;
+                            updateElement(selectedElement.id, {
+                              hMm: Math.min(Math.max(1, activeTemplate.heightMm - selectedElement.yMm), Math.max(1, v)),
+                            });
+                          }}
                           className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 tabular-nums"
                         />
                       </div>
@@ -2013,7 +2283,18 @@ export const LabelDesignerView: React.FC = () => {
                 <Code2 className="w-4 h-4 text-teal-700 dark:text-teal-400" />
                 <h3 className="font-bold text-sm">معاينة كود الطابعة — {activeTemplate.name}</h3>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {activeTemplate.columns > 1 && (codeLang === 'ZPL' || codeLang === 'TSPL') && (
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={multiColCode}
+                      onChange={(e) => setMultiColCode(e.target.checked)}
+                      className="rounded border-slate-300 text-teal-700"
+                    />
+                    <span>متعدد الأعمدة ({activeTemplate.columns})</span>
+                  </label>
+                )}
                 {(['ZPL', 'TSPL', 'EPL', 'ESC_POS'] as PrinterLang[]).map((lang) => (
                   <button
                     key={lang}
@@ -2073,6 +2354,19 @@ export const LabelDesignerView: React.FC = () => {
                   >
                     رول عمودي
                   </button>
+                  {activeTemplate.columns > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setLabelPrintLayoutMode('roll_multi')}
+                      className={`px-2.5 py-1.5 ${
+                        labelPrintLayoutMode === 'roll_multi'
+                          ? 'bg-teal-700 text-white'
+                          : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      رول {activeTemplate.columns} أعمدة
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setLabelPrintLayoutMode('a4_grid')}
@@ -2088,11 +2382,23 @@ export const LabelDesignerView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    const isRoll = labelPrintLayoutMode === 'roll';
+                    const cols = Math.max(1, Number(activeTemplate.columns || 1));
+                    const gapX = Math.max(0, Number(activeTemplate.gapXMm ?? 2));
+                    const gapY = Math.max(0, Number(activeTemplate.gapYMm ?? 2));
+                    const isSingleRoll = labelPrintLayoutMode === 'roll';
+                    const isMultiRoll = labelPrintLayoutMode === 'roll_multi' && cols > 1;
+                    const pageSize = isSingleRoll
+                      ? `${activeTemplate.widthMm}mm ${activeTemplate.heightMm}mm`
+                      : isMultiRoll
+                      ? `${cols * activeTemplate.widthMm + (cols - 1) * gapX}mm ${activeTemplate.heightMm}mm`
+                      : 'A4 portrait';
                     printDocument(`ملصقات-${activeTemplate.name}`, {
                       target: labelsPrintRef.current,
-                      pageSize: isRoll ? `${activeTemplate.widthMm}mm ${activeTemplate.heightMm}mm` : 'A4 portrait',
-                      pageMargin: isRoll ? '0mm' : '8mm',
+                      pageSize,
+                      pageMargin: isSingleRoll || isMultiRoll ? '0mm' : '8mm',
+                      gapXMm: gapX,
+                      gapYMm: gapY,
+                      columns: isMultiRoll ? cols : undefined,
                     });
                   }}
                   className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800"
@@ -2114,22 +2420,60 @@ export const LabelDesignerView: React.FC = () => {
               <div
                 ref={labelsPrintRef}
                 data-label-layout={labelPrintLayoutMode}
+                style={
+                  labelPrintLayoutMode === 'a4_grid' || (labelPrintLayoutMode === 'roll_multi' && activeTemplate.columns > 1)
+                    ? ({
+                        '--label-gap-x': `${Math.max(0, Number(activeTemplate.gapXMm ?? 2))}mm`,
+                        '--label-gap-y': `${Math.max(0, Number(activeTemplate.gapYMm ?? 2))}mm`,
+                        ...(labelPrintLayoutMode === 'a4_grid'
+                          ? {
+                              columnGap: `${Math.max(0, Number(activeTemplate.gapXMm ?? 2))}mm`,
+                              rowGap: `${Math.max(0, Number(activeTemplate.gapYMm ?? 2))}mm`,
+                            }
+                          : {
+                              rowGap: '12px',
+                            }),
+                      } as unknown as React.CSSProperties)
+                    : undefined
+                }
                 className={
-                  labelPrintLayoutMode === 'roll'
+                  labelPrintLayoutMode === 'roll' || labelPrintLayoutMode === 'roll_multi'
                     ? 'label-roll-print-container flex flex-col items-center gap-3 print:block print:gap-0'
-                    : 'label-grid-print-container flex flex-wrap gap-3 justify-center print:justify-start print:gap-1.5'
+                    : 'label-grid-print-container flex flex-wrap justify-center print:justify-start'
                 }
               >
-                {expandedPrintableLabels.map((lbl) => (
-                  <div
-                    key={lbl.key}
-                    className={`bg-white shadow-xs print:shadow-none break-inside-avoid ${
-                      labelPrintLayoutMode === 'roll' ? 'label-roll-print-item mx-auto' : 'label-grid-print-item'
-                    }`}
-                  >
-                    {renderLabelCardSurface(lbl.ctx, PRINT_SHEET_SCALE, true)}
-                  </div>
-                ))}
+                {labelPrintLayoutMode === 'roll_multi' && activeTemplate.columns > 1
+                  ? (() => {
+                      const cols = Math.max(2, activeTemplate.columns);
+                      const gapX = Math.max(0, Number(activeTemplate.gapXMm ?? 2));
+                      const rows: typeof expandedPrintableLabels[] = [];
+                      for (let i = 0; i < expandedPrintableLabels.length; i += cols) {
+                        rows.push(expandedPrintableLabels.slice(i, i + cols));
+                      }
+                      return rows.map((row, rowIdx) => (
+                        <div
+                          key={`row_${rowIdx}`}
+                          className="label-roll-multi-row flex items-start justify-start print:shadow-none"
+                          style={{ columnGap: `${gapX}mm` }}
+                        >
+                          {row.map((lbl) => (
+                            <div key={lbl.key} className="bg-white shadow-xs print:shadow-none shrink-0">
+                              {renderLabelCardSurface(lbl.ctx, PRINT_SHEET_SCALE, true)}
+                            </div>
+                          ))}
+                        </div>
+                      ));
+                    })()
+                  : expandedPrintableLabels.map((lbl) => (
+                      <div
+                        key={lbl.key}
+                        className={`bg-white shadow-xs print:shadow-none break-inside-avoid ${
+                          labelPrintLayoutMode === 'roll' ? 'label-roll-print-item mx-auto' : 'label-grid-print-item'
+                        }`}
+                      >
+                        {renderLabelCardSurface(lbl.ctx, PRINT_SHEET_SCALE, true)}
+                      </div>
+                    ))}
               </div>
             </div>
           </div>

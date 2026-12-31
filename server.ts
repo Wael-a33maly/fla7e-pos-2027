@@ -3582,9 +3582,24 @@ async function startServer() {
     }
     if (Array.isArray(d.labelTemplates)) db.labelTemplates = mergeByTenant(db.labelTemplates, d.labelTemplates);
     if (Array.isArray(d.printJobs)) db.printJobs = mergeByTenant(db.printJobs, d.printJobs);
+    if (Array.isArray(d.pushRules)) {
+      type RuleRow = NonNullable<typeof db.pushRules>[number];
+      const otherTenantRules = (db.pushRules || []).filter((r) => {
+        const rTid = (r as { tenantId?: string }).tenantId;
+        return Boolean(rTid && String(rTid) !== tenantId);
+      });
+      const incomingRules = (d.pushRules as RuleRow[]).filter((r) => {
+        if (!r || typeof r !== 'object' || typeof r.event !== 'string' || !r.event) return false;
+        const rTid = (r as { tenantId?: string }).tenantId;
+        return !rTid || String(rTid) === tenantId;
+      });
+      db.pushRules = [...otherTenantRules, ...incomingRules];
+    }
     if (Array.isArray(d.notifications)) db.notifications = mergeByTenant(db.notifications, d.notifications);
     if (Array.isArray(d.apiKeys)) db.apiKeys = mergeByTenant(db.apiKeys, d.apiKeys);
     if (Array.isArray(d.webhooks)) db.webhooks = mergeByTenant(db.webhooks, d.webhooks);
+    if (Array.isArray(d.auditLogs)) db.auditLogs = mergeByTenant(db.auditLogs || [], d.auditLogs);
+    if (Array.isArray(d.conflicts)) db.conflicts = mergeByTenant(db.conflicts || [], d.conflicts);
     if (Array.isArray(d.storeSlides)) db.storeSlides = mergeByTenant(db.storeSlides || [], d.storeSlides);
     if (Array.isArray(d.storeOffers)) db.storeOffers = mergeByTenant(db.storeOffers || [], d.storeOffers);
     if (Array.isArray(d.storeCoupons)) db.storeCoupons = mergeByTenant(db.storeCoupons || [], d.storeCoupons);
@@ -3595,7 +3610,58 @@ async function startServer() {
     if (Array.isArray(d.driverSettlements)) {
       db.driverSettlements = mergeByTenant(db.driverSettlements || [], d.driverSettlements);
     }
+    if (Array.isArray(d.storeCustomers)) {
+      type CustomerRow = NonNullable<typeof db.storeCustomers>[number];
+      const existingCustomersMap = new Map(
+        (db.storeCustomers || []).filter((c) => c.tenantId === tenantId).map((c) => [c.id, c])
+      );
+      const restoredCustomers: CustomerRow[] = (d.storeCustomers as CustomerRow[])
+        .filter((c) => c && typeof c === 'object' && typeof c.id === 'string' && c.id.length > 0)
+        .map((c) => {
+          const existing = existingCustomersMap.get(c.id);
+          const incomingHash =
+            typeof (c as { passwordHash?: unknown }).passwordHash === 'string' &&
+            String((c as { passwordHash?: unknown }).passwordHash).trim()
+              ? String((c as { passwordHash?: unknown }).passwordHash)
+              : undefined;
+          return {
+            ...(existing || {}),
+            ...c,
+            tenantId,
+            savedAddresses: Array.isArray(c.savedAddresses)
+              ? c.savedAddresses
+              : existing?.savedAddresses || [],
+            passwordHash: incomingHash ?? existing?.passwordHash ?? '',
+          };
+        });
+      db.storeCustomers = [
+        ...(db.storeCustomers || []).filter((c) => c.tenantId !== tenantId),
+        ...restoredCustomers,
+      ];
+    }
     if (Array.isArray(d.storeOrders)) db.storeOrders = mergeByTenant(db.storeOrders || [], d.storeOrders);
+    if (
+      d.processedIdempotencyKeys &&
+      typeof d.processedIdempotencyKeys === 'object' &&
+      !Array.isArray(d.processedIdempotencyKeys)
+    ) {
+      db.processedIdempotencyKeys = db.processedIdempotencyKeys || {};
+      for (const [k, v] of Object.entries(d.processedIdempotencyKeys as Record<string, unknown>)) {
+        if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const entry = v as { invoiceId?: unknown; createdAt?: unknown };
+          if (typeof entry.invoiceId === 'string' && entry.invoiceId.trim()) {
+            db.processedIdempotencyKeys[k] = {
+              invoiceId: entry.invoiceId,
+              createdAt:
+                typeof entry.createdAt === 'string' && entry.createdAt
+                  ? entry.createdAt
+                  : new Date().toISOString(),
+            };
+          }
+        }
+      }
+    }
     if (d.storeSettings && typeof d.storeSettings === 'object' && !Array.isArray(d.storeSettings)) {
       db.storeSettings = {
         ...(db.storeSettings || {}),
@@ -4335,6 +4401,7 @@ async function startServer() {
             [tenantId]: {
               ...DEFAULT_STORE_SETTINGS,
               ...rawSettings,
+              hideOutOfStockProducts: Boolean(rawSettings.hideOutOfStockProducts),
               customAlertSoundDataUrl: safeAudio,
               customAlertSoundName: safeAudioName,
             },
@@ -4939,12 +5006,28 @@ async function startServer() {
       (z) => z.tenantId === tenant.id && z.active
     );
 
+    const hideOutOfStockProducts = Boolean(settings.hideOutOfStockProducts);
+    const activeBranchIds = activeBranches.map((b) => b.id);
+
     // Strip internal cost & warehouse internals from public products
     const publicProducts = db.products
       .filter((p) => p.tenantId === tenant.id && p.active && p.showInStore !== false)
       .map((p) => {
         const visibleVariants = p.variants.filter((v) => v.showInStore !== false);
         if (visibleVariants.length === 0) return null;
+        const pBranchIds =
+          Array.isArray(p.storeBranchIds) && p.storeBranchIds.length > 0
+            ? p.storeBranchIds
+            : p.branchIds || [];
+        if (hideOutOfStockProducts) {
+          const effectiveBranchIds = pBranchIds.includes('all')
+            ? activeBranchIds
+            : activeBranchIds.filter((id) => pBranchIds.includes(id));
+          const hasInStockVariant = visibleVariants.some((v) =>
+            effectiveBranchIds.some((bId) => Number(v.stockByBranch?.[bId] ?? 0) > 0)
+          );
+          if (!hasInStockVariant) return null;
+        }
         const normalizedImgs = normalizeProductImages(p);
         return {
           id: p.id,
@@ -4954,10 +5037,7 @@ async function startServer() {
           description: p.description || '',
           imageUrl: normalizedImgs[0] || '',
           imageUrls: normalizedImgs,
-          branchIds:
-            Array.isArray(p.storeBranchIds) && p.storeBranchIds.length > 0
-              ? p.storeBranchIds
-              : p.branchIds || [],
+          branchIds: pBranchIds,
           isFeatured: Boolean(p.isFeatured || visibleVariants.some((v) => v.isFeatured)),
           createdAt: p.createdAt || '',
           variants: visibleVariants.map((v) => ({
@@ -5021,6 +5101,7 @@ async function startServer() {
       },
       settings: {
         ...settings,
+        hideOutOfStockProducts: Boolean(settings.hideOutOfStockProducts),
         customAlertSoundDataUrl: undefined,
         customAlertSoundName: undefined,
       },
@@ -6058,8 +6139,10 @@ async function startServer() {
           installmentPlans?: InstallmentPlan[];
           quotations?: Array<Record<string, unknown>>;
           loyaltyTxs?: Array<Record<string, unknown>>;
+          roleTemplates?: Array<Record<string, unknown>>;
           salesRepCommissionSchemes?: SalesRepCommissionScheme[];
           driverSettlements?: DriverSettlement[];
+          storeSettings?: Record<string, unknown>;
           conflicts?: ConflictRecord[];
         };
         const delMap = wrapper.deletedIds || {};
@@ -6142,13 +6225,100 @@ async function startServer() {
             }
             db.users = [...otherTenants, ...Array.from(userMap.values())];
           }
+          if (Array.isArray(patch.roleTemplates)) {
+            const delRtSet = new Set(delMap.roleTemplates || []);
+            const otherTenants = (db.roleTemplates || []).filter(
+              (rt) => rt.tenantId && String(rt.tenantId) !== tenantId && String(rt.tenantId) !== 'global'
+            );
+            const rtMap = new Map<string, Record<string, unknown>>();
+            for (const rt of db.roleTemplates || []) {
+              const rtTid = String(rt.tenantId || '');
+              const id = String(rt.id || '');
+              if ((!rtTid || rtTid === tenantId || rtTid === 'global') && id && !delRtSet.has(id)) {
+                rtMap.set(id, rt);
+              }
+            }
+            for (const rt of patch.roleTemplates) {
+              const id = String(rt.id || '');
+              if (id && !delRtSet.has(id)) {
+                rtMap.set(id, { ...rt, tenantId: rt.tenantId || tenantId });
+              }
+            }
+            db.roleTemplates = [...otherTenants, ...Array.from(rtMap.values())];
+          }
+          if (patch.storeSettings && typeof patch.storeSettings === 'object' && !Array.isArray(patch.storeSettings)) {
+            const record = patch.storeSettings as Record<string, unknown>;
+            const incomingRaw =
+              record[tenantId] && typeof record[tenantId] === 'object' && !Array.isArray(record[tenantId])
+                ? (record[tenantId] as Record<string, unknown>)
+                : record;
+            if (
+              record[tenantId] ||
+              'storeEnabled' in incomingRaw ||
+              'hideOutOfStockProducts' in incomingRaw ||
+              'storeTitle' in incomingRaw ||
+              'primaryColor' in incomingRaw
+            ) {
+              const rawAudio =
+                typeof incomingRaw.customAlertSoundDataUrl === 'string'
+                  ? incomingRaw.customAlertSoundDataUrl.trim()
+                  : '';
+              const safeAudio =
+                rawAudio &&
+                rawAudio.length <= 3_500_000 &&
+                /^data:audio\/[a-z0-9.+-]+;base64,/i.test(rawAudio)
+                  ? rawAudio
+                  : undefined;
+              const safeAudioName =
+                safeAudio && typeof incomingRaw.customAlertSoundName === 'string'
+                  ? incomingRaw.customAlertSoundName.trim().slice(0, 120)
+                  : undefined;
+              const currentTenantSettings = (db.storeSettings || {})[tenantId] || { ...DEFAULT_STORE_SETTINGS };
+              db.storeSettings = {
+                ...(db.storeSettings || {}),
+                [tenantId]: {
+                  ...DEFAULT_STORE_SETTINGS,
+                  ...currentTenantSettings,
+                  ...incomingRaw,
+                  hideOutOfStockProducts:
+                    'hideOutOfStockProducts' in incomingRaw
+                      ? Boolean(incomingRaw.hideOutOfStockProducts)
+                      : Boolean(currentTenantSettings.hideOutOfStockProducts),
+                  ...('customAlertSoundDataUrl' in incomingRaw
+                    ? { customAlertSoundDataUrl: safeAudio, customAlertSoundName: safeAudioName }
+                    : {}),
+                },
+              };
+            }
+          }
         }
 
         if (Array.isArray(patch.categories)) db.categories = mergeByIdForTenant(db.categories, patch.categories, delMap.categories);
         if (Array.isArray(patch.units)) db.units = mergeByIdForTenant(db.units, patch.units, delMap.units);
         if (Array.isArray(patch.products)) db.products = mergeByIdForTenant(db.products, patch.products, delMap.products);
         if (Array.isArray(patch.salesReps)) db.salesReps = mergeByIdForTenant(db.salesReps || [], patch.salesReps, delMap.salesReps);
+        if (Array.isArray(patch.salesRepCommissionSchemes)) {
+          db.salesRepCommissionSchemes = mergeByIdForTenant(
+            db.salesRepCommissionSchemes || [],
+            patch.salesRepCommissionSchemes,
+            delMap.salesRepCommissionSchemes
+          );
+        }
         if (Array.isArray(patch.customers)) db.customers = mergeByIdForTenant(db.customers, patch.customers, delMap.customers);
+        if (Array.isArray(patch.quotations)) {
+          db.quotations = mergeByIdForTenant(
+            (db.quotations || []) as Array<{ id: string; tenantId: string } & Record<string, unknown>>,
+            patch.quotations as Array<{ id: string; tenantId: string } & Record<string, unknown>>,
+            delMap.quotations
+          );
+        }
+        if (Array.isArray(patch.loyaltyTxs)) {
+          db.loyaltyTxs = mergeByIdForTenant(
+            (db.loyaltyTxs || []) as Array<{ id: string; tenantId: string } & Record<string, unknown>>,
+            patch.loyaltyTxs as Array<{ id: string; tenantId: string } & Record<string, unknown>>,
+            delMap.loyaltyTxs
+          );
+        }
         if (Array.isArray(patch.suppliers)) db.suppliers = mergeByIdForTenant(db.suppliers, patch.suppliers, delMap.suppliers);
         if (Array.isArray(patch.purchases)) db.purchases = mergeByIdForTenant(db.purchases, patch.purchases, delMap.purchases);
         if (Array.isArray(patch.purchaseOrders)) db.purchaseOrders = mergeByIdForTenant(db.purchaseOrders || [], patch.purchaseOrders, delMap.purchaseOrders);

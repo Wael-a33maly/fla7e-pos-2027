@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Edit3,
   Eye,
   LayoutGrid,
@@ -12,6 +13,7 @@ import {
 import { LabelTemplate } from '../../types/pos';
 import { LabelDataContext, resolveBarcodeValue, resolveElementText } from '../../services/printEngine';
 import { BarcodeSvg } from '../BarcodeSvg';
+import { computeLabelElementMetrics } from '../../utils/print';
 
 type TemplateSortKey = 'default_first' | 'name_asc' | 'updated_desc';
 
@@ -80,6 +82,8 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
   const [newHeight, setNewHeight] = useState(30);
   const [newCols, setNewCols] = useState(1);
   const [newRows, setNewRows] = useState(1);
+  const [newGapX, setNewGapX] = useState(2);
+  const [newGapY, setNewGapY] = useState(2);
   const [newDpi, setNewDpi] = useState<203 | 300>(203);
   const [newIsDefault, setNewIsDefault] = useState(false);
   const [createError, setCreateError] = useState('');
@@ -117,6 +121,8 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
     setNewHeight(30);
     setNewCols(1);
     setNewRows(1);
+    setNewGapX(2);
+    setNewGapY(2);
     setNewDpi(203);
     setNewIsDefault(templates.length === 0);
     setCreateError('');
@@ -130,12 +136,19 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
       setCreateError('يرجى إدخال اسم القالب.');
       return;
     }
-    const w = Math.max(20, Math.min(210, Number(newWidth) || 50));
-    const h = Math.max(15, Math.min(297, Number(newHeight) || 30));
+    const w = Math.max(10, Math.min(210, Number(newWidth) || 50));
+    const h = Math.max(10, Math.min(297, Number(newHeight) || 30));
     const cols = Math.max(1, Math.min(10, Number(newCols) || 1));
     const rows = Math.max(1, Math.min(20, Number(newRows) || 1));
+    const parsedGapX = Number(newGapX);
+    const parsedGapY = Number(newGapY);
+    const gapXMm = Number.isFinite(parsedGapX) ? Math.max(0, Math.min(20, parsedGapX)) : 2;
+    const gapYMm = Number.isFinite(parsedGapY) ? Math.max(0, Math.min(20, parsedGapY)) : 2;
     const now = new Date().toISOString();
     const tplId = `tpl_${Date.now().toString(36)}`;
+    const isSmall = w < 20 || h < 15;
+    const padX = isSmall ? 1 : 2;
+    const boxW = Math.max(6, w - padX * 2);
 
     const tpl: LabelTemplate = {
       id: tplId,
@@ -145,64 +158,100 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
       heightMm: h,
       columns: cols,
       rows,
-      gapXMm: 2,
-      gapYMm: 2,
+      gapXMm,
+      gapYMm,
       dpi: newDpi,
       isDefault: newIsDefault || templates.length === 0,
       branchId: 'all',
       categoryId: 'all',
       updatedAt: now,
-      elements: [
-        {
-          id: `el_${Date.now().toString(36)}_1`,
-          type: 'dynamic_field',
-          label: 'اسم المنتج',
-          dynamicField: 'product_name',
-          xMm: 2,
-          yMm: 2,
-          wMm: Math.max(14, w - 4),
-          hMm: 6,
-          fontFamily: 'Cairo',
-          fontSizePt: 9,
-          fontWeight: 'bold',
-          color: '#0F172A',
-          align: 'right',
-          rotation: 0,
-        },
-        {
-          id: `el_${Date.now().toString(36)}_2`,
-          type: 'dynamic_field',
-          label: 'السعر',
-          dynamicField: 'price',
-          xMm: 2,
-          yMm: Math.max(8, Math.round(h * 0.28)),
-          wMm: Math.max(14, w - 4),
-          hMm: 6,
-          fontFamily: 'IBM Plex Mono',
-          fontSizePt: 10,
-          fontWeight: 'bold',
-          color: '#0F766E',
-          align: 'center',
-          rotation: 0,
-        },
-        {
-          id: `el_${Date.now().toString(36)}_3`,
-          type: 'barcode',
-          label: 'باركود',
-          dynamicField: 'barcode',
-          barcodeFormat: 'CODE128',
-          xMm: 3,
-          yMm: Math.max(13, Math.round(h * 0.5)),
-          wMm: Math.max(14, w - 6),
-          hMm: Math.max(8, Math.round(h * 0.42)),
-          fontFamily: 'IBM Plex Mono',
-          fontSizePt: 8,
-          fontWeight: 'normal',
-          color: '#0F172A',
-          align: 'center',
-          rotation: 0,
-        },
-      ],
+      elements: isSmall
+        ? [
+            {
+              id: `el_${Date.now().toString(36)}_1`,
+              type: 'dynamic_field',
+              label: 'اسم المنتج',
+              dynamicField: 'product_name',
+              xMm: padX,
+              yMm: 1,
+              wMm: boxW,
+              hMm: Math.max(2.5, Math.round(h * 0.3 * 10) / 10),
+              fontFamily: 'Cairo',
+              fontSizePt: 5,
+              fontWeight: 'bold',
+              color: '#0F172A',
+              align: 'center',
+              rotation: 0,
+            },
+            {
+              id: `el_${Date.now().toString(36)}_3`,
+              type: 'barcode',
+              label: 'باركود',
+              dynamicField: 'barcode',
+              barcodeFormat: 'CODE128',
+              xMm: padX,
+              yMm: Math.max(4, Math.round(h * 0.35 * 10) / 10),
+              wMm: boxW,
+              hMm: Math.max(4, h - Math.max(4, Math.round(h * 0.35 * 10) / 10) - 1),
+              fontFamily: 'IBM Plex Mono',
+              fontSizePt: 5,
+              fontWeight: 'normal',
+              color: '#0F172A',
+              align: 'center',
+              rotation: 0,
+            },
+          ]
+        : [
+            {
+              id: `el_${Date.now().toString(36)}_1`,
+              type: 'dynamic_field',
+              label: 'اسم المنتج',
+              dynamicField: 'product_name',
+              xMm: 2,
+              yMm: 2,
+              wMm: Math.max(14, w - 4),
+              hMm: 6,
+              fontFamily: 'Cairo',
+              fontSizePt: 9,
+              fontWeight: 'bold',
+              color: '#0F172A',
+              align: 'right',
+              rotation: 0,
+            },
+            {
+              id: `el_${Date.now().toString(36)}_2`,
+              type: 'dynamic_field',
+              label: 'السعر',
+              dynamicField: 'price',
+              xMm: 2,
+              yMm: Math.max(8, Math.round(h * 0.28)),
+              wMm: Math.max(14, w - 4),
+              hMm: 6,
+              fontFamily: 'IBM Plex Mono',
+              fontSizePt: 10,
+              fontWeight: 'bold',
+              color: '#0F766E',
+              align: 'center',
+              rotation: 0,
+            },
+            {
+              id: `el_${Date.now().toString(36)}_3`,
+              type: 'barcode',
+              label: 'باركود',
+              dynamicField: 'barcode',
+              barcodeFormat: 'CODE128',
+              xMm: 3,
+              yMm: Math.max(13, Math.round(h * 0.5)),
+              wMm: Math.max(14, w - 6),
+              hMm: Math.max(8, Math.round(h * 0.42)),
+              fontFamily: 'IBM Plex Mono',
+              fontSizePt: 8,
+              fontWeight: 'normal',
+              color: '#0F172A',
+              align: 'center',
+              rotation: 0,
+            },
+          ],
     };
 
     onCreateTemplate(tpl);
@@ -461,9 +510,7 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
 
             <div className="p-6 bg-slate-100 dark:bg-slate-950 flex flex-col items-center justify-center gap-3 min-h-[260px] overflow-auto">
               {previewContext ? (() => {
-                const baseScale = 7;
                 const scale = Math.min(7.5, Math.max(4.5, 380 / Math.max(previewTemplate.widthMm, previewTemplate.heightMm * 1.4)));
-                const ratio = scale / baseScale;
                 return (
                   <>
                     <div
@@ -476,17 +523,18 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
                     >
                       {previewTemplate.elements.map((el) => {
                         const textVal = resolveElementText(el, previewContext);
+                        const metrics = computeLabelElementMetrics(el, scale);
                         return (
                           <div
                             key={el.id}
                             style={{
                               position: 'absolute',
-                              left: `${el.xMm * scale}px`,
-                              top: `${el.yMm * scale}px`,
-                              width: `${el.wMm * scale}px`,
-                              height: `${el.hMm * scale}px`,
+                              left: `${metrics.xPx}px`,
+                              top: `${metrics.yPx}px`,
+                              width: `${metrics.boxWidthPx}px`,
+                              height: `${metrics.boxHeightPx}px`,
                               fontFamily: el.fontFamily,
-                              fontSize: `${Math.max(7, el.fontSizePt * 1.45 * ratio)}px`,
+                              fontSize: `${metrics.fontSizePx}px`,
                               fontWeight: el.fontWeight,
                               color: el.color,
                               textAlign: el.align,
@@ -502,9 +550,12 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
                                 <BarcodeSvg
                                   value={resolveBarcodeValue(el, previewContext)}
                                   format={el.type === 'qr' ? 'QR' : el.barcodeFormat || 'CODE128'}
-                                  height={Math.max(16, el.hMm * scale - 14 * ratio)}
-                                  width={Math.max(0.8, 1.2 * ratio)}
-                                  fontSize={Math.max(6, Math.round(el.fontSizePt * ratio))}
+                                  height={metrics.barcodeHeightPx}
+                                  width={metrics.barcodeModuleWidthPx}
+                                  boxWidthPx={metrics.boxWidthPx}
+                                  boxHeightPx={metrics.boxHeightPx}
+                                  dpi={previewTemplate.dpi}
+                                  fontSize={metrics.barcodeCaptionFontPx}
                                   fontFamily={el.fontFamily}
                                   fontWeight={el.fontWeight}
                                 />
@@ -600,7 +651,7 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
                   {newName.trim() || 'اسم القالب غير محدد بعد'}
                 </div>
                 <div className="text-[11px] font-mono-tabular font-bold text-teal-800 dark:text-teal-300">
-                  المقاس: {Math.max(20, Math.min(210, Number(newWidth) || 50))} × {Math.max(15, Math.min(297, Number(newHeight) || 30))} مم · {newDpi} DPI
+                  المقاس: {Math.max(10, Math.min(210, Number(newWidth) || 50))} × {Math.max(10, Math.min(297, Number(newHeight) || 30))} مم · {newDpi} DPI
                   {newCols > 1 || newRows > 1 ? ` · (${newCols}×${newRows})` : ''}
                 </div>
               </div>
@@ -662,7 +713,7 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
                 <label className="block mb-1 text-slate-500">عرض (مم)</label>
                 <input
                   type="number"
-                  min={20}
+                  min={10}
                   max={210}
                   value={newWidth}
                   onChange={(e) => setNewWidth(Number(e.target.value))}
@@ -673,7 +724,7 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
                 <label className="block mb-1 text-slate-500">ارتفاع (مم)</label>
                 <input
                   type="number"
-                  min={15}
+                  min={10}
                   max={297}
                   value={newHeight}
                   onChange={(e) => setNewHeight(Number(e.target.value))}
@@ -703,6 +754,60 @@ export const SavedLabelTemplatesPanel: React.FC<SavedLabelTemplatesPanelProps> =
                 </select>
               </div>
             </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block mb-1 text-slate-500">صفوف</label>
+                <input
+                  type="number"
+                  aria-label="صفوف"
+                  min={1}
+                  max={20}
+                  value={newRows}
+                  onChange={(e) => setNewRows(Number(e.target.value))}
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 text-slate-500">فراغ X (مم)</label>
+                <input
+                  type="number"
+                  aria-label="فراغ X (مم)"
+                  min={0}
+                  max={20}
+                  step={0.5}
+                  value={newGapX}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setNewGapX(Number.isFinite(v) ? Math.max(0, Math.min(20, v)) : 0);
+                  }}
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 text-slate-500">فراغ Y (مم)</label>
+                <input
+                  type="number"
+                  aria-label="فراغ Y (مم)"
+                  min={0}
+                  max={20}
+                  step={0.5}
+                  value={newGapY}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setNewGapY(Number.isFinite(v) ? Math.max(0, Math.min(20, v)) : 0);
+                  }}
+                  className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5 tabular-nums"
+                />
+              </div>
+            </div>
+
+            {((Number(newWidth) || 50) < 20 || (Number(newHeight) || 30) < 15) && (
+              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex items-center gap-2 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>تنبيه: المقاس أصغر من 20×15 مم — الباركود الصغير جداً قد لا يُمسح جيداً بقارئ الباركود.</span>
+              </div>
+            )}
 
             <label className="flex items-center gap-2 cursor-pointer select-none pt-1">
               <input

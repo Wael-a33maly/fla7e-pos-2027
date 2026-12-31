@@ -1989,6 +1989,38 @@ export const StoreAdminView: React.FC = () => {
               <label className="flex items-center gap-2"><input type="checkbox" checked={settingsDraft.soundAlertEnabled} onChange={(e) => setSettingsDraft({ ...settingsDraft, soundAlertEnabled: e.target.checked })} /><span>تنبيه صوتي متواصل للطلبات الجديدة حتى قبولها</span></label>
             </div>
 
+            <div className="mt-3 flex items-center justify-between gap-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 p-3.5">
+              <div className="space-y-0.5 min-w-0">
+                <label htmlFor="store-hide-oos-toggle" className="text-xs font-extrabold text-slate-900 dark:text-white cursor-pointer block">
+                  إخفاء المنتجات غير المتوفرة في المخزون
+                </label>
+                <p className="text-[11px] text-slate-500">
+                  عند التفعيل، لا تظهر في المتجر الإلكتروني (/store) إلا المنتجات التي تتوفر كميتها في مخزون الفرع (&gt; 0). إذا كان للمنتج تباينات، يظهر طالما أن أحد تبايناته متوفر. لا يؤثر على شاشة البيع POS أو المخزون أو التقارير.
+                </p>
+              </div>
+              <button
+                id="store-hide-oos-toggle"
+                type="button"
+                role="switch"
+                aria-checked={Boolean(settingsDraft.hideOutOfStockProducts)}
+                onClick={() =>
+                  setSettingsDraft((prev) => ({
+                    ...prev,
+                    hideOutOfStockProducts: !prev.hideOutOfStockProducts,
+                  }))
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-teal-500 focus:ring-offset-1 ${
+                  settingsDraft.hideOutOfStockProducts ? 'bg-teal-700' : 'bg-slate-300 dark:bg-slate-600'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                    settingsDraft.hideOutOfStockProducts ? '-translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+
             <div className="mt-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 p-3.5 space-y-2.5">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>

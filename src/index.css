@@ -908,12 +908,34 @@
     page-break-after: auto !important;
   }
 
+  #a33maly-print-root .label-roll-multi-row {
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    justify-content: flex-start !important;
+    align-items: flex-start !important;
+    column-gap: var(--label-gap-x, 2mm) !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    break-after: page !important;
+    page-break-after: always !important;
+  }
+
+  #a33maly-print-root .label-roll-multi-row:last-child {
+    break-after: auto !important;
+    page-break-after: auto !important;
+  }
+
   #a33maly-print-root .label-grid-print-container {
     display: flex !important;
     flex-wrap: wrap !important;
     justify-content: flex-start !important;
     align-content: flex-start !important;
-    gap: 2mm !important;
+    column-gap: var(--label-gap-x, 2mm) !important;
+    row-gap: var(--label-gap-y, 2mm) !important;
     padding: 0 !important;
     margin: 0 !important;
     overflow: visible !important;

@@ -3043,6 +3043,16 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         createdAt,
       };
 
+      const prevProducts = products;
+      const prevShifts = shifts;
+      const prevInvoices = invoices;
+      const prevCustomers = customers;
+      const prevProductBatches = productBatches;
+      const prevSerialRecords = serialRecords;
+      const updatedCustomerPrev = fullInvoice.customerId
+        ? prevCustomers.find((c) => c.id === fullInvoice.customerId)
+        : undefined;
+
       // Update inventory locally (warehouse-scoped + synced branch total) & check low/negative stock
       const nextProducts = products.map((prod) => {
         const matchingItems = fullInvoice.items.filter((it) => it.productId === prod.id);
@@ -3212,6 +3222,35 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         await refreshSyncQueue(currentTenant.id);
         notifyToast('warning', `تم إصدار الفاتورة ${fullInvoice.invoiceNumber} دون اتصال وأُضيفت لطابور المزامنة.`);
       } else {
+        const rollbackOptimisticSale = async () => {
+          setProducts(prevProducts);
+          setShifts(prevShifts);
+          setInvoices(prevInvoices);
+          if (fullInvoice.customerId) {
+            setCustomers(prevCustomers);
+            if (updatedCustomerPrev) {
+              await offlineDb.customers.put(updatedCustomerPrev).catch(() => {});
+            }
+          }
+          if (batchDeltas.size > 0) {
+            setProductBatches(prevProductBatches);
+            writeStorageJson(buildScopedStorageKey('product_batches_v1', currentTenant.id), prevProductBatches);
+            await offlineDb.productBatches.bulkPut(prevProductBatches).catch(() => {});
+          }
+          if (serialUpdates.size > 0) {
+            setSerialRecords(prevSerialRecords);
+            writeStorageJson(buildScopedStorageKey('serial_records_v1', currentTenant.id), prevSerialRecords);
+            await offlineDb.serialRecords.bulkPut(prevSerialRecords).catch(() => {});
+          }
+          await offlineDb.invoices.delete(fullInvoice.id).catch(() => {});
+          const touchedIds = new Set(fullInvoice.items.map((it) => it.productId));
+          const touchedPrevProducts = prevProducts.filter((p) => touchedIds.has(p.id));
+          if (touchedPrevProducts.length > 0) {
+            await offlineDb.products.bulkPut(touchedPrevProducts).catch(() => {});
+          }
+          await offlineDb.shifts.put(targetShift).catch(() => {});
+        };
+
         try {
           const saleHeaders = getAuthHeaders({
             'Content-Type': 'application/json',
@@ -3228,14 +3267,16 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               forceRemoteLogout(errJson.activeDeviceLabel);
               return fullInvoice;
             }
+            await rollbackOptimisticSale();
             notifyToast('error', errJson?.message || 'انتهت الجلسة، يرجى تسجيل الدخول.');
-            return fullInvoice;
+            return null;
           }
           if (!saleRes.ok) {
             if (saleRes.status >= 400 && saleRes.status < 500) {
               const errJson = await saleRes.json().catch(() => ({}));
+              await rollbackOptimisticSale();
               notifyToast('error', errJson?.message || `تعذر اعتماد الفاتورة (${saleRes.status}).`);
-              return fullInvoice;
+              return null;
             }
             throw new Error(`HTTP ${saleRes.status}`);
           }

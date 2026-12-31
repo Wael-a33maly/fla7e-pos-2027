@@ -4,14 +4,12 @@ import { usePos } from '../../context/PosContext';
 import { LabelDataContext, resolveBarcodeValue, resolveElementText } from '../../services/printEngine';
 import { LabelTemplate, PurchaseInvoice } from '../../types/pos';
 import { BarcodeSvg } from '../BarcodeSvg';
-import { printDocument } from '../../utils/print';
+import { computeLabelElementMetrics, CSS_PX_PER_MM, printDocument } from '../../utils/print';
 
 interface PurchaseLabelsPrintModalProps {
   purchase: PurchaseInvoice;
   onClose: () => void;
 }
-
-const SCALE_PX_PER_MM = 7;
 
 /**
  * Automatically expands and prepares thermal barcode labels strictly for the
@@ -35,7 +33,7 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
     [labelTemplates]
   );
   const [selectedTemplateId, setSelectedTemplateId] = useState(defaultTemplate?.id || '');
-  const [printLayoutMode, setPrintLayoutMode] = useState<'roll' | 'a4_grid'>('roll');
+  const [printLayoutMode, setPrintLayoutMode] = useState<'roll' | 'roll_multi' | 'a4_grid'>('roll');
   const labelsPrintRef = useRef<HTMLDivElement | null>(null);
   const autoPrintedRef = useRef(false);
 
@@ -93,14 +91,32 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
     [products, purchase.items]
   );
 
+  const buildPrintOpts = () => {
+    const cols = Math.max(1, Number(activeTemplate?.columns || 1));
+    const gapX = Math.max(0, Number(activeTemplate?.gapXMm ?? 2));
+    const gapY = Math.max(0, Number(activeTemplate?.gapYMm ?? 2));
+    const isSingleRoll = printLayoutMode === 'roll';
+    const isMultiRoll = printLayoutMode === 'roll_multi' && cols > 1;
+    const pageSize = activeTemplate
+      ? isSingleRoll
+        ? `${activeTemplate.widthMm}mm ${activeTemplate.heightMm}mm`
+        : isMultiRoll
+        ? `${cols * activeTemplate.widthMm + (cols - 1) * gapX}mm ${activeTemplate.heightMm}mm`
+        : 'A4 portrait'
+      : 'A4 portrait';
+    return {
+      target: labelsPrintRef.current,
+      pageSize,
+      pageMargin: isSingleRoll || isMultiRoll ? '0mm' : '8mm',
+      gapXMm: gapX,
+      gapYMm: gapY,
+      columns: isMultiRoll ? cols : undefined,
+    };
+  };
+
   const triggerLabelsPrint = () => {
     if (!activeTemplate || expandedLabels.length === 0) return;
-    const isRoll = printLayoutMode === 'roll';
-    printDocument(`ملصقات فاتورة المشتريات ${purchase.referenceNo}`, {
-      target: labelsPrintRef.current,
-      pageSize: isRoll ? `${activeTemplate.widthMm}mm ${activeTemplate.heightMm}mm` : 'A4 portrait',
-      pageMargin: isRoll ? '0mm' : '8mm',
-    });
+    printDocument(`ملصقات فاتورة المشتريات ${purchase.referenceNo}`, buildPrintOpts());
   };
 
   // Automatically trigger browser print dialog once labels are mounted for this purchase invoice
@@ -109,14 +125,11 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
     if (!activeTemplate || expandedLabels.length === 0) return;
     autoPrintedRef.current = true;
     const timer = window.setTimeout(() => {
-      printDocument(`ملصقات فاتورة المشتريات ${purchase.referenceNo}`, {
-        target: labelsPrintRef.current,
-        pageSize: `${activeTemplate.widthMm}mm ${activeTemplate.heightMm}mm`,
-        pageMargin: '0mm',
-      });
+      printDocument(`ملصقات فاتورة المشتريات ${purchase.referenceNo}`, buildPrintOpts());
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [activeTemplate, expandedLabels.length, purchase.referenceNo]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTemplate, expandedLabels.length, printLayoutMode, purchase.referenceNo]);
 
   const handleReprint = () => {
     if (expandedLabels.length === 0) {
@@ -139,6 +152,7 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
               </div>
               <div className="text-[11px] text-slate-500">
                 تتم طباعة الأصناف الموجودة في الفاتورة فقط وبنفس أعدادها تلقائياً ({expandedLabels.length} ملصق)
+                {activeTemplate ? ` · فجوة: ${activeTemplate.gapXMm}×${activeTemplate.gapYMm} مم` : ''}
               </div>
             </div>
           </div>
@@ -156,6 +170,19 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
               >
                 رول عمودي
               </button>
+              {activeTemplate && activeTemplate.columns > 1 && (
+                <button
+                  type="button"
+                  onClick={() => setPrintLayoutMode('roll_multi')}
+                  className={`px-2.5 py-1.5 ${
+                    printLayoutMode === 'roll_multi'
+                      ? 'bg-teal-700 text-white'
+                      : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  رول {activeTemplate.columns} أعمدة
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setPrintLayoutMode('a4_grid')}
@@ -232,21 +259,33 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
             <div
               ref={labelsPrintRef}
               data-label-layout={printLayoutMode}
+              style={
+                printLayoutMode === 'a4_grid' || (printLayoutMode === 'roll_multi' && activeTemplate.columns > 1)
+                  ? ({
+                      '--label-gap-x': `${Math.max(0, Number(activeTemplate.gapXMm ?? 2))}mm`,
+                      '--label-gap-y': `${Math.max(0, Number(activeTemplate.gapYMm ?? 2))}mm`,
+                      ...(printLayoutMode === 'a4_grid'
+                        ? {
+                            columnGap: `${Math.max(0, Number(activeTemplate.gapXMm ?? 2))}mm`,
+                            rowGap: `${Math.max(0, Number(activeTemplate.gapYMm ?? 2))}mm`,
+                          }
+                        : { rowGap: '12px' }),
+                    } as unknown as React.CSSProperties)
+                  : undefined
+              }
               className={
-                printLayoutMode === 'roll'
+                printLayoutMode === 'roll' || printLayoutMode === 'roll_multi'
                   ? 'label-roll-print-container flex flex-col items-center gap-3 print:block print:gap-0'
-                  : 'label-grid-print-container flex flex-wrap gap-3 justify-center print:justify-start print:gap-1.5'
+                  : 'label-grid-print-container flex flex-wrap justify-center print:justify-start'
               }
             >
-              {expandedLabels.map(({ key, ctx }) => {
-                const pxPerMm = 96 / 25.4;
-                const ratio = pxPerMm / SCALE_PX_PER_MM;
-                return (
+              {(() => {
+                const renderCard = (key: string, ctx: LabelDataContext, isSingleRoll: boolean) => (
                   <div
                     key={key}
                     dir="rtl"
                     className={`relative bg-white text-slate-900 border border-slate-300 overflow-hidden shrink-0 print:border-0 ${
-                      printLayoutMode === 'roll' ? 'label-roll-print-item mx-auto' : 'label-grid-print-item'
+                      isSingleRoll ? 'label-roll-print-item mx-auto' : 'label-grid-print-item'
                     }`}
                     style={{
                       width: `${activeTemplate.widthMm}mm`,
@@ -255,6 +294,7 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
                   >
                     {activeTemplate.elements.map((el) => {
                       const textVal = resolveElementText(el, ctx);
+                      const metrics = computeLabelElementMetrics(el, CSS_PX_PER_MM);
                       return (
                         <div
                           key={el.id}
@@ -265,7 +305,7 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
                             width: `${el.wMm}mm`,
                             height: `${el.hMm}mm`,
                             fontFamily: el.fontFamily,
-                            fontSize: `${Math.max(7, el.fontSizePt * 1.45 * ratio)}px`,
+                            fontSize: `${el.fontSizePt}pt`,
                             fontWeight: el.fontWeight,
                             color: el.color,
                             textAlign: el.align,
@@ -281,9 +321,12 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
                               <BarcodeSvg
                                 value={resolveBarcodeValue(el, ctx)}
                                 format={el.type === 'qr' ? 'QR' : el.barcodeFormat || 'CODE128'}
-                                height={Math.max(14, el.hMm * pxPerMm - 10)}
-                                width={Math.max(0.8, 1.2 * ratio)}
-                                fontSize={Math.max(6, Math.round(el.fontSizePt * ratio))}
+                                height={metrics.barcodeHeightPx}
+                                width={metrics.barcodeModuleWidthPx}
+                                boxWidthPx={metrics.boxWidthPx}
+                                boxHeightPx={metrics.boxHeightPx}
+                                dpi={activeTemplate.dpi}
+                                fontSize={metrics.barcodeCaptionFontPx}
                                 fontFamily={el.fontFamily}
                                 fontWeight={el.fontWeight}
                               />
@@ -300,7 +343,29 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
                     })}
                   </div>
                 );
-              })}
+
+                if (printLayoutMode === 'roll_multi' && activeTemplate.columns > 1) {
+                  const cols = Math.max(2, activeTemplate.columns);
+                  const gapX = Math.max(0, Number(activeTemplate.gapXMm ?? 2));
+                  const rows: typeof expandedLabels[] = [];
+                  for (let i = 0; i < expandedLabels.length; i += cols) {
+                    rows.push(expandedLabels.slice(i, i + cols));
+                  }
+                  return rows.map((row, rIdx) => (
+                    <div
+                      key={`m_${rIdx}`}
+                      className="label-roll-multi-row flex items-start justify-start print:shadow-none"
+                      style={{ columnGap: `${gapX}mm` }}
+                    >
+                      {row.map(({ key, ctx }) => renderCard(key, ctx, false))}
+                    </div>
+                  ));
+                }
+
+                return expandedLabels.map(({ key, ctx }) =>
+                  renderCard(key, ctx, printLayoutMode === 'roll')
+                );
+              })()}
             </div>
           )}
         </div>

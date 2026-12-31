@@ -32,6 +32,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   allowGuestCheckout: true,
   allowDelivery: true,
   allowPickup: true,
+  hideOutOfStockProducts: false,
   minOrderAmount: 0,
   freeDeliveryThreshold: 25,
   cartDiscountPercent: 0,

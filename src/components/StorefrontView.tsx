@@ -574,13 +574,22 @@ export const StorefrontView: React.FC = () => {
     return (data?.offers || []).filter((o) => o.showInStore && isOfferActiveNow(o, selectedBranch.id));
   }, [data?.offers, selectedBranch]);
 
+  const hideOutOfStockProducts = Boolean(data?.settings?.hideOutOfStockProducts);
+
   // Products available in selected branch
   const branchProducts = useMemo(() => {
     if (!selectedBranch) return [];
-    return (data?.products || []).filter(
-      (p) => p.branchIds.includes('all') || p.branchIds.includes(selectedBranch.id)
-    );
-  }, [data?.products, selectedBranch]);
+    return (data?.products || []).filter((p) => {
+      const inBranch = p.branchIds.includes('all') || p.branchIds.includes(selectedBranch.id);
+      if (!inBranch) return false;
+      if (hideOutOfStockProducts) {
+        return p.variants.some(
+          (v) => getVariantBranchStock(v as unknown as Parameters<typeof getVariantBranchStock>[0], selectedBranch.id) > 0
+        );
+      }
+      return true;
+    });
+  }, [data?.products, selectedBranch, hideOutOfStockProducts]);
 
   // Build category tree
   const { rootCategories, childrenByParentId } = useMemo(() => {

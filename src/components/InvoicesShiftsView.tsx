@@ -1953,7 +1953,14 @@ export const InvoicesShiftsView: React.FC = () => {
           shift={inspectShift.shift}
           mode={inspectShift.mode}
           onClose={() => setInspectShift(null)}
-          onShiftClosed={() => setInspectShift(null)}
+          onShiftClosed={(snapshot) => {
+            setInspectShift(null);
+            setZPrintPreview({
+              shift: snapshot,
+              mode: 'close',
+              closingCash: snapshot.closingCash ?? undefined,
+            });
+          }}
         />
       )}
 

@@ -82,6 +82,7 @@ import { computeMarginPercent } from '../utils/businessAnalytics';
 import { publishCustomerDisplay } from '../utils/customerDisplaySync';
 import { InvoicePrintDocument } from './InvoicePrintDocument';
 import { ZReportModal } from './ZReportModal';
+import { ZReportPrintPreviewModal } from './ZReportPrintPreviewModal';
 import { printDocument } from '../utils/print';
 import { CameraBarcodeModal } from './CameraBarcodeModal';
 import { evaluateSafeArithmetic, getNextSequentialInvoiceNumber } from '../utils/safeMath';
@@ -419,6 +420,7 @@ export const PosTerminalView: React.FC = () => {
   const [showQuickExpCat, setShowQuickExpCat] = useState(false);
   const [quickExpCatName, setQuickExpCatName] = useState('');
   const [inspectingShift, setInspectingShift] = useState<{ shift: Shift; mode: 'view' | 'close' } | null>(null);
+  const [closedShiftPrintPreview, setClosedShiftPrintPreview] = useState<Shift | null>(null);
 
   // Active shift for current user & branch
   const activeShift = useMemo(
@@ -431,10 +433,51 @@ export const PosTerminalView: React.FC = () => {
     [activeShift, expenses]
   );
 
-  // Never let a close-shift screen from a previous shift linger over a newly opened shift
+  const resetPosForFreshShift = () => {
+    setCart([]);
+    setAppliedOfferEntries([]);
+    setDiscountInput('');
+    setDiscountMode('amount');
+    setClearedCartSnapshot(null);
+    removeStorageKey(cartDraftKey);
+    setSelectedCustomerId('');
+    setSelectedSalesRepId('');
+    setPaymentAmounts({});
+    setCashTendered('');
+    setInvoiceCategory('cash');
+    setCreditDueDate('');
+    setInvoiceNotes('');
+    setInvoiceNotesEn('');
+    setZReportMode(null);
+    setInspectingShift(null);
+    setClosedShiftPrintPreview(null);
+    setShowCheckoutModal(false);
+    setShowCameraScanner(false);
+    setShowCalculator(false);
+    setShowRecentInvoices(false);
+    setShowHeldInvoices(false);
+    setShowReturnModal(false);
+    setShowAddCustomer(false);
+    setShowCustomerDisplay(false);
+    setReceiptInvoice(null);
+    setShowExpenseModal(false);
+    setShowInstallmentModal(false);
+    setCreatedInstallmentPlan(null);
+    setShowCategoriesModal(false);
+    setShowSalesRepModal(false);
+    setShowScalePanel(false);
+    setShowOnlineOrdersModal(false);
+    setShowMobileToolbar(false);
+    setPosMobilePane('products');
+  };
+
+  // Never let a close-shift screen or print preview from a previous shift linger over a newly opened shift
   useEffect(() => {
     setZReportMode(null);
     setInspectingShift(null);
+    if (activeShift?.id) {
+      setClosedShiftPrintPreview(null);
+    }
   }, [activeShift?.id]);
 
   useEffect(() => {
@@ -2035,7 +2078,10 @@ export const PosTerminalView: React.FC = () => {
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              await openShift(parseFloat(openingCashInput) || 0);
+              const opened = await openShift(parseFloat(openingCashInput) || 0);
+              if (opened) {
+                resetPosForFreshShift();
+              }
             }}
             className="space-y-4 text-right"
           >
@@ -2079,6 +2125,19 @@ export const PosTerminalView: React.FC = () => {
             shift={inspectingShift.shift}
             mode={inspectingShift.mode}
             onClose={() => setInspectingShift(null)}
+            onShiftClosed={(snapshot) => {
+              setInspectingShift(null);
+              setZReportMode(null);
+              setClosedShiftPrintPreview(snapshot);
+            }}
+          />
+        )}
+        {closedShiftPrintPreview && (
+          <ZReportPrintPreviewModal
+            shift={closedShiftPrintPreview}
+            mode="close"
+            closingCashOverride={closedShiftPrintPreview.closingCash ?? undefined}
+            onClose={() => setClosedShiftPrintPreview(null)}
           />
         )}
       </div>
@@ -4408,7 +4467,10 @@ export const PosTerminalView: React.FC = () => {
           shift={activeShift}
           mode={zReportMode}
           onClose={() => setZReportMode(null)}
-          onShiftClosed={() => setZReportMode(null)}
+          onShiftClosed={(snapshot) => {
+            resetPosForFreshShift();
+            setClosedShiftPrintPreview(snapshot);
+          }}
         />
       )}
 

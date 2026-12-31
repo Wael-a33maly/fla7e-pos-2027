@@ -1168,6 +1168,15 @@ const TREE_CATEGORIES: TreeCategoryGroup[] = [
             anyPermissions: ['settings.invoicing', 'settings.print_templates', 'settings.manage'],
           },
           {
+            id: 'set_invoice_numbering',
+            tab: 'settings',
+            subTab: 'invoice_numbering',
+            label: 'ترقيم الفواتير',
+            keywords: 'invoice numbering serial prefix start ترقيم فواتير تسلسل بادئة بداية',
+            icon: Hash,
+            anyPermissions: ['settings.invoicing', 'settings.manage'],
+          },
+          {
             id: 'set_pos_sales',
             tab: 'settings',
             subTab: 'pos_sales',

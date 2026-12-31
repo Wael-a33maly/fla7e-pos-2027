@@ -22,15 +22,16 @@ import {
   resolveEffectivePrintFormat,
   resolveInvoiceCategory,
 } from '../services/printTemplates';
-import { Invoice, InvoiceCategory, InvoicePrintFormat, Shift } from '../types/pos';
-import { InvoicePrintDocument } from './InvoicePrintDocument';
+import { Invoice, InvoiceCategory, Shift } from '../types/pos';
+import { InvoicePrintModal } from './InvoicePrintModal';
 import { ZReportModal } from './ZReportModal';
 import { ZReportPrintPreviewModal } from './ZReportPrintPreviewModal';
+import { ShiftCloseSyncGuardModal } from './ShiftCloseSyncGuardModal';
 import { EditOpenShiftInvoiceModal } from './invoices/EditOpenShiftInvoiceModal';
-import { PdfShareMenu } from './ui/PdfShareMenu';
-import { buildInvoiceShareText } from '../utils/shareDocument';
 import { formatDateEn, formatDateTimeEn, formatTimeEn } from '../utils/formatters';
 import { getShiftCloseBlockers } from '../utils/driverHelpers';
+import { getPendingSyncItems } from '../services/syncEngine';
+import { evaluateShiftCloseSyncGuard } from '../utils/syncUiHelpers';
 import { computeShiftZReportStats } from '../utils/zReportStats';
 import { printDocument } from '../utils/print';
 
@@ -60,6 +61,10 @@ export const InvoicesShiftsView: React.FC = () => {
     deleteOrVoidInvoice,
     collectInvoice,
     closeShift,
+    isOnline,
+    isSyncing,
+    triggerManualSync,
+    refreshSyncQueueState,
     notifyToast,
     activeSubTab,
     setActiveSubTab,
@@ -98,8 +103,6 @@ export const InvoicesShiftsView: React.FC = () => {
   const [confirmVoidId, setConfirmVoidId] = useState<string | null>(null);
   const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
-  const invoicePrintRef = useRef<HTMLDivElement>(null);
-  const [previewPrintFormat, setPreviewPrintFormat] = useState<InvoicePrintFormat>('thermal');
   const [zPrintPreview, setZPrintPreview] = useState<{ shift: Shift; mode: 'view' | 'close'; closingCash?: number } | null>(null);
   const [inspectShift, setInspectShift] = useState<{ shift: Shift; mode: 'view' | 'close' } | null>(null);
   const [collectingInvoice, setCollectingInvoice] = useState<Invoice | null>(null);
@@ -112,15 +115,13 @@ export const InvoicesShiftsView: React.FC = () => {
   const [selectedZShiftId, setSelectedZShiftId] = useState<string>('');
   const [zClosingCashInput, setZClosingCashInput] = useState('');
   const [zClosingBusy, setZClosingBusy] = useState(false);
-
-  useEffect(() => {
-    if (previewInvoice) {
-      const cat = resolveInvoiceCategory(previewInvoice);
-      setPreviewPrintFormat(
-        resolveEffectivePrintFormat(currentTenant.settings, cat, previewInvoice.printFormat)
-      );
-    }
-  }, [currentTenant.settings, previewInvoice]);
+  const [shiftSyncGuard, setShiftSyncGuard] = useState<{
+    open: boolean;
+    shift: Shift;
+    countedCash: number;
+    pendingCount: number;
+    error: string | null;
+  } | null>(null);
 
   const effectiveBranchFilter = isSuperAdmin ? branchFilter : currentBranch.id;
 
@@ -1596,8 +1597,21 @@ export const InvoicesShiftsView: React.FC = () => {
                   onSubmit={async (e) => {
                     e.preventDefault();
                     if (!closeBlockers.canClose) return;
-                    setZClosingBusy(true);
                     const countedCash = parseFloat(zClosingCashInput) || 0;
+                    await refreshSyncQueueState();
+                    const pendingItems = await getPendingSyncItems(currentTenant.id);
+                    const guard = evaluateShiftCloseSyncGuard(pendingItems);
+                    if (!guard.canClose) {
+                      setShiftSyncGuard({
+                        open: true,
+                        shift: selectedZShift,
+                        countedCash,
+                        pendingCount: guard.pendingCount,
+                        error: null,
+                      });
+                      return;
+                    }
+                    setZClosingBusy(true);
                     const closedOk = await closeShift(selectedZShift.id, countedCash);
                     setZClosingBusy(false);
                     if (closedOk) {
@@ -1718,100 +1732,53 @@ export const InvoicesShiftsView: React.FC = () => {
       )}
 
       {/* Invoice Preview Modal */}
-      {previewInvoice && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-4 print-modal-backdrop">
-          <div
-            className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full flex flex-col max-h-[92dvh] overflow-hidden print-modal-card ${
-              previewPrintFormat === 'a4' ? 'max-w-4xl' : 'max-w-md'
-            }`}
-          >
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 no-print">
-              <div className="flex items-center gap-2">
-                <h3 className="font-bold text-sm">معاينة الفاتورة {previewInvoice.invoiceNumber}</h3>
-                {isMandatoryA4Category(resolveInvoiceCategory(previewInvoice)) ? (
-                  <span className="text-[11px] font-bold text-amber-700 dark:text-amber-400">
-                    · A4 إجباري ({getInvoiceCategoryLabel(resolveInvoiceCategory(previewInvoice))})
-                  </span>
-                ) : (
-                  <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setPreviewPrintFormat('thermal')}
-                      className={`px-2.5 py-1 font-bold ${
-                        previewPrintFormat === 'thermal'
-                          ? 'bg-teal-700 text-white'
-                          : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      حرارية
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPreviewPrintFormat('a4')}
-                      className={`px-2.5 py-1 font-bold ${
-                        previewPrintFormat === 'a4'
-                          ? 'bg-teal-700 text-white'
-                          : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      A4
-                    </button>
-                  </div>
-                )}
-              </div>
-              <button type="button" onClick={() => setPreviewInvoice(null)}>
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-4 sm:p-5 bg-slate-100 dark:bg-slate-950 overflow-x-auto overflow-y-auto print-scroll-area print:bg-white print:p-0">
-              <div ref={invoicePrintRef}>
-                <InvoicePrintDocument
-                  invoice={previewInvoice}
-                  tenant={currentTenant}
-                  branch={branches.find((b) => b.id === previewInvoice.branchId)}
-                  customers={customers}
-                  salesReps={salesReps}
-                  overrideFormat={previewPrintFormat}
-                />
-              </div>
-            </div>
-            <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 no-print">
-              <button
-                type="button"
-                onClick={() =>
-                  printDocument(`فاتورة-${previewInvoice.invoiceNumber}`, {
-                    target: invoicePrintRef.current,
-                  })
-                }
-                className="flex-1 min-w-[140px] py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-teal-800"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>{previewPrintFormat === 'a4' ? 'طباعة الفاتورة (A4)' : 'إعادة طباعة الإيصال'}</span>
-              </button>
-              <PdfShareMenu
-                targetRef={invoicePrintRef}
-                filename={`invoice-${previewInvoice.invoiceNumber}`}
-                title={`${previewInvoice.type === 'return' ? 'مرتجع مبيعات' : 'فاتورة مبيعات'} ${previewInvoice.invoiceNumber}`}
-                shareText={buildInvoiceShareText({
-                  companyName: currentTenant.name,
-                  invoice: previewInvoice,
-                  formatMoney,
-                })}
-                phone={customers.find((c) => c.id === previewInvoice.customerId)?.phone}
-                format={previewPrintFormat === 'thermal' ? 'thermal' : 'a4'}
-                notify={notifyToast}
-              />
-              <button
-                type="button"
-                onClick={() => setPreviewInvoice(null)}
-                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
-              >
-                إغلاق
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <InvoicePrintModal
+        invoice={previewInvoice}
+        onClose={() => setPreviewInvoice(null)}
+      />
+
+      <ShiftCloseSyncGuardModal
+        open={Boolean(shiftSyncGuard?.open)}
+        pendingCount={shiftSyncGuard?.pendingCount ?? 0}
+        isSyncing={isSyncing}
+        isOnline={isOnline}
+        syncError={shiftSyncGuard?.error ?? null}
+        onCancel={() => setShiftSyncGuard(null)}
+        onSyncAndProceed={async () => {
+          if (!shiftSyncGuard) return;
+          const targetShift = shiftSyncGuard.shift;
+          const countedCash = shiftSyncGuard.countedCash;
+          const syncRes = await triggerManualSync({ bypassDebounce: true });
+          const remaining = await getPendingSyncItems(currentTenant.id);
+          const guard = evaluateShiftCloseSyncGuard(remaining);
+          if (!syncRes.ok || !guard.canClose) {
+            setShiftSyncGuard({
+              ...shiftSyncGuard,
+              pendingCount: guard.pendingCount || syncRes.pendingCount || 1,
+              error:
+                syncRes.errorMessage ||
+                'تعذر إتمام مزامنة العمليات المعلّقة. يرجى المحاولة مرة أخرى قبل إغلاق الوردية.',
+            });
+            return;
+          }
+          setShiftSyncGuard(null);
+          setZClosingBusy(true);
+          const closedOk = await closeShift(targetShift.id, countedCash);
+          setZClosingBusy(false);
+          if (closedOk) {
+            setZPrintPreview({
+              shift: {
+                ...targetShift,
+                status: 'closed',
+                closingCash: countedCash,
+                closedAt: new Date().toISOString(),
+              },
+              mode: 'close',
+              closingCash: countedCash,
+            });
+          }
+        }}
+      />
 
       {editingInvoice && (
         <EditOpenShiftInvoiceModal

@@ -15,7 +15,7 @@ import { usePos } from '../context/PosContext';
 import { Quotation, QuotationItem, QuotationStatus } from '../types/pos';
 import { getEffectiveTaxRate } from '../utils/accountingCore';
 import { getNextSequentialDocNumber } from '../utils/businessAnalytics';
-import { getNextSequentialInvoiceNumber } from '../utils/safeMath';
+import { buildConfiguredOrSequentialInvoiceNumber } from '../utils/safeMath';
 import { sanitizeWhatsAppDigits } from '../utils/storeHelpers';
 import {
   getVariantWarehouseStock,
@@ -354,10 +354,14 @@ export const QuotationsView: React.FC = () => {
       return;
     }
     const defaultPm = paymentMethods.find((p) => p.active) || paymentMethods[0];
-    const invoiceNumber = getNextSequentialInvoiceNumber(
-      currentBranch.code || 'MAIN',
-      invoices.map((i) => i.invoiceNumber)
-    );
+    const { invoiceNumber, isConfiguredRule } = buildConfiguredOrSequentialInvoiceNumber({
+      tenantSettings: currentTenant.settings,
+      type: 'sale',
+      invoiceCategory: 'cash',
+      branchPrefix: currentBranch.code || 'MAIN',
+      existingBranchNums: invoices.filter((i) => i.branchId === currentBranch.id).map((i) => i.invoiceNumber),
+      existingAllNums: invoices.map((i) => i.invoiceNumber),
+    });
     const created = await completeInvoice({
       branchId: currentBranch.id,
       warehouseId: quote.warehouseId || defaultWh?.id,
@@ -370,6 +374,7 @@ export const QuotationsView: React.FC = () => {
       salesRepId: quote.salesRepId || null,
       salesRepName: quote.salesRepName || null,
       invoiceNumber,
+      autoAssignNumber: isConfiguredRule,
       type: 'sale',
       status: 'completed',
       subtotal: quote.subtotal,

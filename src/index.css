@@ -997,10 +997,40 @@
     padding: 0 !important;
   }
 
-  .invoice-print-a4 {
+  .invoice-print-a4,
+  .invoice-print-letter,
+  .invoice-print-letter-dotmatrix {
     min-height: 0 !important;
     height: auto !important;
     overflow: visible !important;
+  }
+
+  .invoice-print-letter-dotmatrix {
+    max-width: 190mm !important;
+    width: 100% !important;
+    margin: 0 auto !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-family: 'Courier New', 'Lucida Console', monospace !important;
+    font-size: 10.5pt !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+  }
+
+  .invoice-print-letter-dotmatrix * {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    font-family: 'Courier New', 'Lucida Console', monospace !important;
+  }
+
+  .a33maly-print-copy-break {
+    break-after: page !important;
+    page-break-after: always !important;
+    height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
   }
 
   .installment-receipt-print-wrap {
@@ -1085,6 +1115,16 @@
     break-inside: avoid;
     page-break-inside: avoid;
   }
+}
+
+@page a4 {
+  size: A4 portrait;
+  margin: 10mm;
+}
+
+@page letter {
+  size: letter portrait;
+  margin: 10mm;
 }
 
 @page installment-receipt {

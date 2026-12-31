@@ -16,6 +16,8 @@ import {
   Expense,
   InstallmentPlan,
   Invoice,
+  InvoiceNumberingRule,
+  InvoiceNumberingType,
   ProductBatch,
   PurchaseOrder,
   SalesRepCommissionScheme,
@@ -30,6 +32,19 @@ import {
   User,
   UserAuthMode,
 } from './src/types/pos';
+import {
+  compareNumericStrings,
+  computeLastUsedNumericForType,
+  computeNextCandidateNumber,
+  extractDigitsMatchingRule,
+  formatInvoiceNumberWithRule,
+  getInvoiceNumberingRuleFromSettings,
+  INVOICE_NUMBERING_TYPES,
+  incrementNumericString,
+  normalizeNumericDigits,
+  resolveInvoiceTypeForNumbering,
+  sanitizeInvoiceNumberingRule,
+} from './src/utils/invoiceNumbering';
 import { classifyPaymentMethodType, mergeChartOfAccounts } from './src/utils/accountingEngine';
 import {
   DEFAULT_STORE_SETTINGS,
@@ -51,6 +66,7 @@ import {
 import {
   MysqlChartAccountRow,
   MysqlStoreSnapshot,
+  allocateNextInvoiceNumberMysql,
   generateMysqlSchemaSql,
   getMysqlTableCount,
   loadStateFromMysql,
@@ -197,6 +213,7 @@ interface PersistedStore extends AppSeedBundle {
   conflicts: ConflictRecord[];
   activeSessions: Record<string, ActiveUserSession>;
   stateRevisions?: Record<string, number>;
+  invoiceNumberSequences?: Record<string, Record<string, { lastNumber: string; updatedAt: string }>>;
 }
 
 function resolveUserAuthMode(u: ServerUser): UserAuthMode {
@@ -444,6 +461,7 @@ function createCleanProductionStore(companyName = 'A33maly'): PersistedStore {
     storeOrders: [],
     processedIdempotencyKeys: {},
     activeSessions: {},
+    invoiceNumberSequences: {},
   };
 }
 
@@ -646,6 +664,10 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
       parsed.driverSettlements = [];
       storeDirty = true;
     }
+    if (!parsed.invoiceNumberSequences || typeof parsed.invoiceNumberSequences !== 'object' || Array.isArray(parsed.invoiceNumberSequences)) {
+      parsed.invoiceNumberSequences = {};
+      storeDirty = true;
+    }
   }
   if (Array.isArray(parsed.purchases)) {
     parsed.purchases = parsed.purchases.map((p) => {
@@ -817,6 +839,7 @@ function buildMysqlSnapshot(
     serialRecords: store.serialRecords || [],
     processedIdempotencyKeys: store.processedIdempotencyKeys || {},
     activeSessions: store.activeSessions || {},
+    invoiceNumberSequences: store.invoiceNumberSequences || {},
     installLockJson: extra?.installLockJson,
     adminPasswordSha256: extra?.adminPasswordSha256,
   };
@@ -2230,6 +2253,7 @@ async function startServer() {
           createdAt: c.createdAt,
         })),
       storeOrders: (db.storeOrders || []).filter((o) => o.tenantId === tenantId),
+      invoiceNumberSequences: db.invoiceNumberSequences?.[tenantId] || {},
     };
     const serialized = JSON.stringify(data);
     const checksum = crypto.createHash('sha256').update(serialized).digest('hex');
@@ -3670,6 +3694,23 @@ async function startServer() {
           ...(d.storeSettings as Record<string, unknown>),
         },
       };
+    }
+    if (d.invoiceNumberSequences && typeof d.invoiceNumberSequences === 'object' && !Array.isArray(d.invoiceNumberSequences)) {
+      db.invoiceNumberSequences = db.invoiceNumberSequences || {};
+      const cleanMap: Record<string, { lastNumber: string; updatedAt: string }> = {};
+      for (const [k, v] of Object.entries(d.invoiceNumberSequences as Record<string, unknown>)) {
+        if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const rec = v as { lastNumber?: unknown; updatedAt?: unknown };
+          if (typeof rec.lastNumber === 'string' && /^\d+$/.test(rec.lastNumber)) {
+            cleanMap[k] = {
+              lastNumber: rec.lastNumber,
+              updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+            };
+          }
+        }
+      }
+      db.invoiceNumberSequences[tenantId] = cleanMap;
     }
 
     // Safely preserve existing PIN & password hashes & ensure active admin caller never locks themselves out
@@ -5776,8 +5817,280 @@ async function startServer() {
     });
   });
 
+  // =========================================================================
+  // INVOICE NUMBERING SETTINGS & ATOMIC SEQUENCE GENERATOR (P5-1)
+  // =========================================================================
+  const invoiceNumberLocks = new Map<string, Promise<unknown>>();
+  const ALLOWED_NUMBERING_TYPES = new Set<InvoiceNumberingType>(
+    INVOICE_NUMBERING_TYPES.map((m) => m.type)
+  );
+
+  async function runWithInvoiceNumberLock<T>(
+    tenantId: string,
+    numberingType: InvoiceNumberingType,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const lockKey = `${tenantId}:${numberingType}`;
+    const prev = invoiceNumberLocks.get(lockKey) || Promise.resolve();
+    const nextPromise = prev.then(
+      () => fn(),
+      () => fn()
+    );
+    invoiceNumberLocks.set(lockKey, nextPromise);
+    try {
+      return await nextPromise;
+    } finally {
+      if (invoiceNumberLocks.get(lockKey) === nextPromise) {
+        invoiceNumberLocks.delete(lockKey);
+      }
+    }
+  }
+
+  function buildTenantNumberingRulesSnapshot(tenantId: string) {
+    const tenant = db.tenants.find((t) => t.id === tenantId);
+    const storeCfg = db.storeSettings?.[tenantId];
+    const rules = {} as Record<InvoiceNumberingType, InvoiceNumberingRule>;
+    const sequences: Record<string, string> = {};
+    const tenantSeqs = db.invoiceNumberSequences?.[tenantId] || {};
+    const tenantInvoices = db.invoices.filter((i) => i.tenantId === tenantId);
+    const tenantPurchases = db.purchases.filter((p) => p.tenantId === tenantId);
+
+    for (const meta of INVOICE_NUMBERING_TYPES) {
+      const { rule } = getInvoiceNumberingRuleFromSettings(meta.type, tenant?.settings, storeCfg);
+      rules[meta.type] = rule;
+      const lastUsed = computeLastUsedNumericForType({
+        type: meta.type,
+        rule,
+        sequenceLastNumber: tenantSeqs[meta.type]?.lastNumber,
+        invoices: tenantInvoices,
+        purchases: tenantPurchases,
+      });
+      if (lastUsed !== null) {
+        sequences[meta.type] = lastUsed;
+      }
+    }
+    return { rules, sequences };
+  }
+
+  async function allocateNextInvoiceNumberAtomic(
+    tenantId: string,
+    numberingType: InvoiceNumberingType,
+    options?: { dryRun?: boolean }
+  ): Promise<{ digits: string; invoiceNumber: string; rule: InvoiceNumberingRule }> {
+    return runWithInvoiceNumberLock(tenantId, numberingType, async () => {
+      const tenant = db.tenants.find((t) => t.id === tenantId);
+      const storeCfg = db.storeSettings?.[tenantId];
+      const { rule } = getInvoiceNumberingRuleFromSettings(numberingType, tenant?.settings, storeCfg);
+      const isPurchase = numberingType === 'purchase' || numberingType === 'purchase_return';
+
+      const existingNumbers = new Set<string>(
+        isPurchase
+          ? db.purchases.filter((p) => p.tenantId === tenantId).map((p) => p.referenceNo)
+          : db.invoices.filter((i) => i.tenantId === tenantId).map((i) => i.invoiceNumber)
+      );
+
+      db.invoiceNumberSequences = db.invoiceNumberSequences || {};
+      db.invoiceNumberSequences[tenantId] = db.invoiceNumberSequences[tenantId] || {};
+      const storedLast = db.invoiceNumberSequences[tenantId][numberingType]?.lastNumber;
+
+      const lastUsed = computeLastUsedNumericForType({
+        type: numberingType,
+        rule,
+        sequenceLastNumber: storedLast,
+        invoices: isPurchase ? [] : db.invoices.filter((i) => i.tenantId === tenantId),
+        purchases: isPurchase ? db.purchases.filter((p) => p.tenantId === tenantId) : [],
+      });
+
+      const dbCfg = readFullDbConfig();
+      if (!options?.dryRun && dbCfg.driver === 'mysql' && dbCfg.database && dbCfg.username) {
+        try {
+          const startDigits = normalizeNumericDigits(rule.start, '1');
+          const resMysql = await allocateNextInvoiceNumberMysql(dbCfg, {
+            tenantId,
+            invoiceType: numberingType,
+            startDigits,
+            prefix: rule.prefix,
+            suffix: rule.suffix,
+            padding: rule.padding,
+            compareDigits: compareNumericStrings,
+            incrementDigits: incrementNumericString,
+            formatNumber: (digits) => formatInvoiceNumberWithRule(digits, rule),
+          });
+          // Also guard against in-memory records created between MySQL flush ticks
+          let digits = resMysql.digits;
+          let formatted = resMysql.formatted;
+          while (existingNumbers.has(formatted)) {
+            digits = incrementNumericString(digits);
+            formatted = formatInvoiceNumberWithRule(digits, rule);
+          }
+          db.invoiceNumberSequences[tenantId][numberingType] = {
+            lastNumber: digits,
+            updatedAt: resMysql.updatedAt,
+          };
+          return { digits, invoiceNumber: formatted, rule };
+        } catch {
+          // Fall back gracefully to serialized in-memory + file persistence
+        }
+      }
+
+      const candidate = computeNextCandidateNumber({
+        rule,
+        lastNumber: lastUsed,
+        existingNumbers,
+      });
+
+      if (!options?.dryRun) {
+        db.invoiceNumberSequences[tenantId][numberingType] = {
+          lastNumber: candidate.digits,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+
+      return { digits: candidate.digits, invoiceNumber: candidate.formatted, rule };
+    });
+  }
+
+  app.get('/api/v1/settings/invoice-numbering', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const snap = buildTenantNumberingRulesSnapshot(tenantId);
+    res.json({ success: true, ...snap });
+  });
+
+  app.put('/api/v1/settings/invoice-numbering', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, [
+      'super_admin',
+      'tenant_admin',
+      'branch_manager',
+    ]);
+    if (!caller) return;
+    if (
+      caller.role !== 'super_admin' &&
+      caller.role !== 'tenant_admin' &&
+      Array.isArray(caller.customPermissions) &&
+      !caller.customPermissions.includes('settings.invoicing') &&
+      !caller.customPermissions.includes('settings.manage')
+    ) {
+      res.status(403).json({
+        success: false,
+        message: 'ليس لديك صلاحية تعديل إعدادات ترقيم الفواتير.',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      rules?: Record<string, Partial<InvoiceNumberingRule>>;
+      invoiceNumbering?: Record<string, Partial<InvoiceNumberingRule>>;
+    };
+    const rawRules = body.rules || body.invoiceNumbering || body;
+    if (!rawRules || typeof rawRules !== 'object' || Array.isArray(rawRules)) {
+      res.status(422).json({ success: false, message: 'صيغة قواعد الترقيم غير صالحة.' });
+      return;
+    }
+
+    const tenantIdx = db.tenants.findIndex((t) => t.id === tenantId);
+    if (tenantIdx === -1) {
+      res.status(404).json({ success: false, message: 'المنشأة غير موجودة.' });
+      return;
+    }
+
+    const prevMap = db.tenants[tenantIdx].settings?.invoiceNumbering || {};
+    const nextMap = {} as Record<InvoiceNumberingType, InvoiceNumberingRule>;
+
+    for (const meta of INVOICE_NUMBERING_TYPES) {
+      const incoming = (rawRules as Record<string, Partial<InvoiceNumberingRule> | undefined>)[meta.type];
+      if (incoming && typeof incoming === 'object') {
+        if (incoming.start !== undefined && !/^\d+$/.test(String(incoming.start).trim())) {
+          res.status(422).json({
+            success: false,
+            message: `رقم البداية لنوع (${meta.labelAr}) يجب أن يتكون من أرقام فقط بدون أحرف أو مسافات.`,
+          });
+          return;
+        }
+        nextMap[meta.type] = sanitizeInvoiceNumberingRule(incoming);
+      } else {
+        nextMap[meta.type] = sanitizeInvoiceNumberingRule(prevMap[meta.type]);
+      }
+    }
+
+    db.tenants[tenantIdx] = {
+      ...db.tenants[tenantIdx],
+      settings: {
+        ...db.tenants[tenantIdx].settings,
+        invoiceNumbering: nextMap,
+      },
+    };
+
+    const existingStoreSettings = db.storeSettings?.[tenantId] || { ...DEFAULT_STORE_SETTINGS };
+    db.storeSettings = {
+      ...(db.storeSettings || {}),
+      [tenantId]: {
+        ...existingStoreSettings,
+        invoiceNumbering: nextMap,
+      },
+    };
+
+    appendServerAuditLog(
+      tenantId,
+      'settings.invoice_numbering.updated',
+      'settings',
+      tenantId,
+      caller.id,
+      caller.name,
+      undefined,
+      'تحديث قواعد ترقيم الفواتير (يسري على الفواتير الجديدة فقط).'
+    );
+    const nextRev = bumpTenantRevision(tenantId);
+    saveStore();
+    broadcastTenantEvent(tenantId, 'state.updated', {
+      revision: nextRev,
+      keys: ['tenants', 'storeSettings'],
+      actorId: caller.id,
+    });
+
+    const snap = buildTenantNumberingRulesSnapshot(tenantId);
+    res.json({ success: true, revision: nextRev, ...snap });
+  });
+
+  app.post('/api/v1/invoice-numbers/next', rateLimiter, resolveTenant, async (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      type?: string;
+      invoiceCategory?: string;
+      dryRun?: boolean;
+    };
+    const requestedTypeRaw = String(body.type || '').trim();
+    const numberingType: InvoiceNumberingType = ALLOWED_NUMBERING_TYPES.has(
+      requestedTypeRaw as InvoiceNumberingType
+    )
+      ? (requestedTypeRaw as InvoiceNumberingType)
+      : resolveInvoiceTypeForNumbering({
+          type: body.type,
+          invoiceCategory: body.invoiceCategory,
+        });
+
+    const allocated = await allocateNextInvoiceNumberAtomic(tenantId, numberingType, {
+      dryRun: Boolean(body.dryRun),
+    });
+    if (!body.dryRun) {
+      saveStore();
+    }
+    res.json({
+      success: true,
+      type: numberingType,
+      digits: allocated.digits,
+      invoiceNumber: allocated.invoiceNumber,
+      rule: allocated.rule,
+    });
+  });
+
   // External RESTful API v1: Sales with Idempotency-Key & Atomic Shift/Stock/Customer Updates
-  app.post('/api/v1/sales', rateLimiter, resolveTenant, (req, res) => {
+  app.post('/api/v1/sales', rateLimiter, resolveTenant, async (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const callerUser = requireVerifiedSession(req, res, tenantId);
     if (!callerUser) return;
@@ -5794,7 +6107,8 @@ async function startServer() {
       return;
     }
 
-    const invoice = req.body as Invoice;
+    const bodyPayload = req.body as Invoice & { autoAssignNumber?: boolean };
+    const invoice = bodyPayload as Invoice;
     if (!invoice || !invoice.shiftId || !Array.isArray(invoice.items) || invoice.items.length === 0) {
       res.status(422).json({ success: false, message: 'بيانات الفاتورة أو الأصناف غير مكتملة.' });
       return;
@@ -5870,7 +6184,56 @@ async function startServer() {
     const tenant = db.tenants.find((t) => t.id === tenantId);
     const allowNegativeStock = Boolean(tenant?.settings?.allowNegativeStock);
 
-    const savedInvoice: Invoice = { ...invoice, tenantId, syncStatus: 'synced' };
+    // P5-1: Atomic sequential invoice numbering assignment when requested or needed
+    const numberingType = resolveInvoiceTypeForNumbering({
+      type: invoice.type,
+      invoiceCategory: invoice.invoiceCategory,
+    });
+    const { rule: activeRule, isExplicitlyConfigured } = getInvoiceNumberingRuleFromSettings(
+      numberingType,
+      tenant?.settings,
+      db.storeSettings?.[tenantId]
+    );
+    const rawIncomingNum = String(invoice.invoiceNumber || '').trim();
+    const hasCollision =
+      rawIncomingNum.length > 0 &&
+      db.invoices.some((i) => i.tenantId === tenantId && i.invoiceNumber === rawIncomingNum);
+    const shouldAutoAssign =
+      Boolean(bodyPayload.autoAssignNumber) ||
+      !rawIncomingNum ||
+      rawIncomingNum.toUpperCase() === 'AUTO' ||
+      hasCollision;
+
+    let finalInvoiceNumber = rawIncomingNum;
+    if (shouldAutoAssign) {
+      const allocated = await allocateNextInvoiceNumberAtomic(tenantId, numberingType);
+      finalInvoiceNumber = allocated.invoiceNumber;
+    } else if (isExplicitlyConfigured) {
+      const extracted = extractDigitsMatchingRule(rawIncomingNum, activeRule);
+      if (extracted) {
+        await runWithInvoiceNumberLock(tenantId, numberingType, async () => {
+          db.invoiceNumberSequences = db.invoiceNumberSequences || {};
+          db.invoiceNumberSequences[tenantId] = db.invoiceNumberSequences[tenantId] || {};
+          const prevLast = db.invoiceNumberSequences[tenantId][numberingType]?.lastNumber;
+          if (!prevLast || compareNumericStrings(extracted, prevLast) > 0) {
+            db.invoiceNumberSequences[tenantId][numberingType] = {
+              lastNumber: extracted,
+              updatedAt: new Date().toISOString(),
+            };
+          }
+        });
+      }
+    }
+
+    const { autoAssignNumber: _dropAuto, ...cleanInvoiceBody } = bodyPayload;
+    const savedInvoice: Invoice = {
+      ...cleanInvoiceBody,
+      id: cleanInvoiceBody.id || `inv_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      uuid: cleanInvoiceBody.uuid || crypto.randomUUID(),
+      invoiceNumber: finalInvoiceNumber,
+      tenantId,
+      syncStatus: 'synced',
+    };
     if (savedInvoice.parentInvoiceId && savedInvoice.type === 'sale') {
       db.invoices = db.invoices.filter((x) => x.id !== savedInvoice.parentInvoiceId);
     }

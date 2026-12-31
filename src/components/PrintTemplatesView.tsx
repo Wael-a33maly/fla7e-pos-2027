@@ -528,6 +528,227 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
             </select>
           </div>
         </div>
+
+        {/* P5-2 Default Invoice Paper, Copies & Logo Settings */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
+          <div>
+            <label className="block mb-1 text-slate-500 font-semibold">نوع الورق الافتراضي للفواتير</label>
+            <select
+              data-testid="default-invoice-paper-select"
+              value={
+                settingsForm.defaultInvoicePaper ||
+                (settingsForm.defaultPrintFormat === 'a4'
+                  ? currentPaperSize === 'letter'
+                    ? 'letter'
+                    : 'a4'
+                  : 'thermal')
+              }
+              onChange={(e) => {
+                const next = e.target.value as 'thermal' | 'a4' | 'letter';
+                onChangeSettings({
+                  ...settingsForm,
+                  defaultInvoicePaper: next,
+                  defaultPrintFormat: next === 'thermal' ? 'thermal' : 'a4',
+                  paperSize: next === 'letter' ? 'letter' : next === 'a4' ? 'a4' : settingsForm.paperSize,
+                });
+              }}
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
+            >
+              <option value="thermal">إيصال حراري (Thermal {settingsForm.receiptWidth})</option>
+              <option value="a4">ورق رسمي A4 (210 × 297 mm)</option>
+              <option value="letter">ورق أمريكي Letter (8.5 × 11 in)</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block mb-1 text-slate-500 font-semibold">عدد النسخ الافتراضي للطباعة</label>
+            <input
+              type="number"
+              min={1}
+              max={10}
+              data-testid="default-invoice-copies-input"
+              value={settingsForm.invoicePrintCopies ?? 1}
+              onChange={(e) =>
+                onChangeSettings({
+                  ...settingsForm,
+                  invoicePrintCopies: Math.max(1, Math.min(10, Number(e.target.value) || 1)),
+                })
+              }
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold tabular-nums"
+            />
+          </div>
+
+          <div className="flex items-end">
+            <label className="w-full flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 cursor-pointer font-semibold text-slate-700 dark:text-slate-200">
+              <span>إظهار شعار الشركة في A4 / Letter</span>
+              <input
+                type="checkbox"
+                data-testid="default-invoice-logo-checkbox"
+                checked={settingsForm.invoicePrintLogo ?? true}
+                onChange={(e) =>
+                  onChangeSettings({
+                    ...settingsForm,
+                    invoicePrintLogo: e.target.checked,
+                  })
+                }
+                className="w-4 h-4 accent-teal-700"
+              />
+            </label>
+          </div>
+        </div>
+
+        {/* P5-3 Printers Registry & Dot-Matrix Selection */}
+        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-bold text-slate-800 dark:text-slate-200">
+                تعريف الطابعات ونوع الطابعة النشطة (حرارية / ليزر A4 / Letter / نقطية Dot-Matrix)
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                عند تحديد طابعة نقطية (Dot-Matrix) مع مقاس Letter يتم تفعيل القالب الخطي أحادي اللون بدون ظلال أو خلفيات تلقائياً.
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="add-printer-profile-btn"
+              onClick={() => {
+                const currentPrinters = settingsForm.printers || {};
+                const id = `prt_${Date.now()}`;
+                onChangeSettings({
+                  ...settingsForm,
+                  activePrinterId: id,
+                  printers: {
+                    ...currentPrinters,
+                    [id]: {
+                      id,
+                      name: `طابعة ${Object.keys(currentPrinters).length + 1}`,
+                      type: 'dot_matrix',
+                      paperSize: 'letter',
+                      isDefault: Object.keys(currentPrinters).length === 0,
+                    },
+                  },
+                });
+              }}
+              className="px-3 py-1.5 rounded-lg border border-teal-600/40 bg-teal-50/70 dark:bg-teal-950/30 text-teal-800 dark:text-teal-300 font-bold hover:bg-teal-100/70"
+            >
+              + إضافة طابعة
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {Object.values(
+              settingsForm.printers && Object.keys(settingsForm.printers).length > 0
+                ? settingsForm.printers
+                : {
+                    prt_default: {
+                      id: 'prt_default',
+                      name: 'الطابعة الرئيسية',
+                      type:
+                        settingsForm.defaultInvoicePaper === 'letter'
+                          ? 'letter'
+                          : settingsForm.defaultInvoicePaper === 'a4' ||
+                            settingsForm.defaultPrintFormat === 'a4'
+                          ? 'a4'
+                          : 'thermal',
+                      isDefault: true,
+                    },
+                  }
+            ).map((prt) => {
+              const isSelectedPrinter =
+                (settingsForm.activePrinterId || 'prt_default') === prt.id || Boolean(prt.isDefault);
+              return (
+                <div
+                  key={prt.id}
+                  data-testid={`printer-card-${prt.id}`}
+                  className={`rounded-xl border p-3 flex flex-wrap items-center gap-2 ${
+                    isSelectedPrinter
+                      ? 'border-teal-600 bg-teal-50/40 dark:bg-teal-950/20'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40'
+                  }`}
+                >
+                  <input
+                    type="text"
+                    value={prt.name}
+                    onChange={(e) => {
+                      const prev = settingsForm.printers || { [prt.id]: prt };
+                      onChangeSettings({
+                        ...settingsForm,
+                        printers: {
+                          ...prev,
+                          [prt.id]: { ...prt, name: e.target.value },
+                        },
+                      });
+                    }}
+                    className="flex-1 min-w-[120px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-semibold"
+                    placeholder="اسم الطابعة"
+                  />
+                  <select
+                    data-testid={`printer-type-${prt.id}`}
+                    value={prt.type}
+                    onChange={(e) => {
+                      const nextType = e.target.value as 'thermal' | 'a4' | 'letter' | 'dot_matrix';
+                      const prev = settingsForm.printers || { [prt.id]: prt };
+                      onChangeSettings({
+                        ...settingsForm,
+                        activePrinterId: prt.id,
+                        printers: {
+                          ...prev,
+                          [prt.id]: {
+                            ...prt,
+                            type: nextType,
+                            paperSize:
+                              nextType === 'dot_matrix' || nextType === 'letter'
+                                ? 'letter'
+                                : nextType === 'a4'
+                                ? 'a4'
+                                : prt.paperSize,
+                            isDefault: true,
+                          },
+                        },
+                        ...(nextType === 'dot_matrix'
+                          ? {
+                              defaultInvoicePaper: 'letter',
+                              defaultPrintFormat: 'a4',
+                              paperSize: 'letter',
+                            }
+                          : {}),
+                      });
+                    }}
+                    className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 font-semibold"
+                  >
+                    <option value="thermal">حرارية (Thermal)</option>
+                    <option value="a4">ليزر / عادية (A4)</option>
+                    <option value="letter">أمريكي (Letter)</option>
+                    <option value="dot_matrix">طابعة نقطية (Dot-Matrix)</option>
+                  </select>
+                  <button
+                    type="button"
+                    data-testid={`printer-activate-${prt.id}`}
+                    onClick={() => {
+                      const prev = settingsForm.printers || { [prt.id]: prt };
+                      const nextMap = { ...prev };
+                      for (const k of Object.keys(nextMap)) {
+                        nextMap[k] = { ...nextMap[k], isDefault: k === prt.id };
+                      }
+                      onChangeSettings({
+                        ...settingsForm,
+                        activePrinterId: prt.id,
+                        printers: nextMap,
+                      });
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg font-bold ${
+                      isSelectedPrinter
+                        ? 'bg-teal-700 text-white'
+                        : 'border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {isSelectedPrinter ? 'نشطة' : 'تفعيل'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </div>
 
       {/* 5 Invoice Type Template Selector Cards */}

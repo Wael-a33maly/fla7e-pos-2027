@@ -1,6 +1,12 @@
 import { offlineDb } from '../db/dexieDb';
 import { ConflictRecord, Invoice, Shift, SyncQueueItem } from '../types/pos';
 
+function notifySyncQueueChanged() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('mizan:sync-queue-changed'));
+  }
+}
+
 export async function enqueueOfflineOperation(item: Omit<SyncQueueItem, 'id' | 'attempts' | 'status'>) {
   const existingCount = await offlineDb.syncQueue.where('uuid').equals(item.uuid).count();
   if (existingCount > 0) {
@@ -11,6 +17,7 @@ export async function enqueueOfflineOperation(item: Omit<SyncQueueItem, 'id' | '
     status: 'pending',
     attempts: 0,
   });
+  notifySyncQueueChanged();
 }
 
 export async function getPendingSyncItems(tenantId: string): Promise<SyncQueueItem[]> {

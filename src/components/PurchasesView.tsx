@@ -36,6 +36,8 @@ import { ProductScanInput, ProductScanOption } from './ui/ProductScanInput';
 import { SearchableOption, SearchablePicker } from './ui/SearchablePicker';
 import { PdfShareMenu } from './ui/PdfShareMenu';
 import { buildPurchaseShareText } from '../utils/shareDocument';
+import { buildConfiguredOrSequentialInvoiceNumber } from '../utils/safeMath';
+import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
 
 type DraftItem = PurchaseInvoice['items'][number] & {
   barcode?: string;
@@ -48,15 +50,10 @@ interface SearchableVariantOption {
   stockInBranch: number;
 }
 
-const generateRefNo = (type: 'purchase' | 'purchase_return') =>
-  `${type === 'purchase' ? 'PUR' : 'PR'}-${Math.floor(10000 + Math.random() * 90000)}`;
-
 const getTodayIso = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
-
-import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
 
 export const PurchasesView: React.FC = () => {
   const {
@@ -90,6 +87,15 @@ export const PurchasesView: React.FC = () => {
 
   // Sub-tabs under المشتريات (strictly separated Purchase vs. Return)
   const [activeViewTab, setActiveViewTab] = useState<'create' | 'return' | 'history' | 'orders'>('create');
+
+  const generateRefNo = (docType: 'purchase' | 'purchase_return') =>
+    buildConfiguredOrSequentialInvoiceNumber({
+      tenantSettings: currentTenant.settings,
+      type: docType,
+      branchPrefix: currentBranch.code || 'MAIN',
+      existingBranchNums: purchases.filter((p) => p.branchId === currentBranch.id).map((p) => p.referenceNo),
+      existingAllNums: purchases.map((p) => p.referenceNo),
+    }).invoiceNumber;
 
   // Create / Edit / Return Purchase Form State
   const [editingPurchase, setEditingPurchase] = useState<PurchaseInvoice | null>(null);

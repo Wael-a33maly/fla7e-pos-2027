@@ -10,6 +10,7 @@ import {
 import { DEFAULT_ROLE_TEMPLATES, ROLE_PERMISSIONS, hasPermission } from '../services/permissions';
 import { enqueueOfflineOperation, getPendingSyncItems, processSyncQueue } from '../services/syncEngine';
 import { mergeInvoicePrintTemplates, resolveInvoiceCategory } from '../services/printTemplates';
+import { evaluateShiftCloseSyncGuard, SYNC_MANUAL_DEBOUNCE_MS } from '../utils/syncUiHelpers';
 import { classifyPaymentMethodType, mergeChartOfAccounts } from '../utils/accountingEngine';
 import {
   canUserAccessAccountSecurity,
@@ -27,7 +28,8 @@ import {
   roundMoney,
 } from '../utils/installmentsEngine';
 import { buildScopedStorageKey, readStorageJson, writeStorageJson } from '../utils/storage';
-import { getNextSequentialInvoiceNumber } from '../utils/safeMath';
+import { buildConfiguredOrSequentialInvoiceNumber, getNextSequentialInvoiceNumber } from '../utils/safeMath';
+import { getInvoiceNumberingRuleFromSettings, resolveInvoiceTypeForNumbering } from '../utils/invoiceNumbering';
 import { exportStyledExcelFromLegacyCsv, setExcelExportContext } from '../utils/excelExport';
 import {
   DEFAULT_STORE_SETTINGS,
@@ -223,7 +225,18 @@ interface PosContextValue {
   simulatedOffline: boolean;
   setSimulatedOffline: (v: boolean) => void;
   isSyncing: boolean;
+  lastSyncAt: string | null;
+  lastSyncError: string | null;
+  refreshSyncQueueState: () => Promise<void>;
   syncNow: () => Promise<void>;
+  triggerManualSync: (options?: { bypassDebounce?: boolean }) => Promise<{
+    ok: boolean;
+    syncedCount: number;
+    pendingCount: number;
+    debounced?: boolean;
+    offline?: boolean;
+    errorMessage?: string;
+  }>;
   deviceId: string;
   swUpdateAvailable: boolean;
   applySwUpdate: () => void;
@@ -237,7 +250,7 @@ interface PosContextValue {
   formatMoney: (val: number) => string;
   openShift: (openingCash: number, branchIdOverride?: string) => Promise<Shift | null>;
   closeShift: (shiftId: string, closingCash: number) => Promise<boolean>;
-  completeInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt'> & { createdAt?: string }) => Promise<Invoice | null>;
+  completeInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt'> & { createdAt?: string; autoAssignNumber?: boolean }) => Promise<Invoice | null>;
   holdInvoice: (invoice: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt' | 'status'>) => void;
   resumeHeldInvoice: (invoiceId: string) => Invoice | null;
   updateInvoice: (
@@ -638,6 +651,8 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [simulatedOffline, setSimulatedOffline] = useState<boolean>(false);
   const { isOnline } = useOnlineStatus(simulatedOffline);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
+  const [lastSyncError, setLastSyncError] = useState<string | null>(null);
   const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
   const [deviceId] = useState(() => getOrCreateDeviceId());
 
@@ -682,6 +697,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const syncInFlightRef = useRef<boolean>(false);
   const syncFailureCountRef = useRef<number>(0);
   const nextAutoSyncAllowedAtRef = useRef<number>(0);
+  const lastManualSyncAtRef = useRef<number>(0);
   const prevOnlineForSyncRef = useRef<boolean>(isOnline);
   const [roleTemplates, setRoleTemplates] = useState<RoleTemplate[]>(() => {
     try {
@@ -1175,6 +1191,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setWebhooks(d.webhooks || []);
           setAuditLogs(d.auditLogs || []);
           setConflicts(d.conflicts || []);
+          setLastSyncAt((prev) => prev ?? new Date().toISOString());
           if (d.storeSettings) setStoreSettings({ ...DEFAULT_STORE_SETTINGS, ...d.storeSettings });
           if (Array.isArray(d.storeSlides)) setStoreSlides(d.storeSlides);
           if (Array.isArray(d.storeOffers)) setStoreOffers(d.storeOffers);
@@ -2528,24 +2545,55 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const executeSyncQueue = useCallback(
-    async (isManualTrigger: boolean) => {
+    async (
+      isManualTrigger: boolean
+    ): Promise<{
+      ok: boolean;
+      syncedCount: number;
+      pendingCount: number;
+      offline?: boolean;
+      errorMessage?: string;
+    }> => {
       if (!isOnline) {
         if (isManualTrigger) {
           notifyToast('warning', 'الاتصال غير متاح حالياً — ستتم المزامنة تلقائياً فور عودة الإنترنت.');
         }
-        return;
+        const remaining = currentTenant.id ? await getPendingSyncItems(currentTenant.id) : [];
+        return {
+          ok: false,
+          syncedCount: 0,
+          pendingCount: remaining.length,
+          offline: true,
+          errorMessage: 'الاتصال غير متاح حالياً — يرجى الاتصال بالإنترنت لإتمام المزامنة.',
+        };
       }
-      if (!currentTenant.id) return;
-      if (syncInFlightRef.current) return;
+      if (!currentTenant.id) {
+        return { ok: false, syncedCount: 0, pendingCount: 0, errorMessage: 'لا توجد شركة نشطة.' };
+      }
+      if (syncInFlightRef.current) {
+        const remaining = await getPendingSyncItems(currentTenant.id);
+        return {
+          ok: false,
+          syncedCount: 0,
+          pendingCount: remaining.length,
+          errorMessage: 'المزامنة قيد التنفيذ بالفعل.',
+        };
+      }
       syncInFlightRef.current = true;
       setIsSyncing(true);
       try {
         const res = await processSyncQueue(currentTenant.id, getAuthHeaders());
         await refreshSyncQueue(currentTenant.id);
+        const remaining = await getPendingSyncItems(currentTenant.id);
         if (res.sessionReplaced) {
           syncFailureCountRef.current = 0;
           forceRemoteLogout(res.activeDeviceLabel);
-          return;
+          return {
+            ok: false,
+            syncedCount: 0,
+            pendingCount: remaining.length,
+            errorMessage: 'تم استبدال الجلسة من جهاز آخر.',
+          };
         }
         if (res.conflicts.length > 0) {
           setConflicts(res.conflicts);
@@ -2562,35 +2610,108 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         if (res.errorMessage) {
           syncFailureCountRef.current += 1;
+          setLastSyncError(res.errorMessage);
           const backoffMs = Math.min(60_000, 5_000 * Math.pow(2, syncFailureCountRef.current - 1));
           nextAutoSyncAllowedAtRef.current = Date.now() + backoffMs;
           if (isManualTrigger || syncFailureCountRef.current === 1) {
             notifyToast('error', res.errorMessage);
             triggerNotification('sync.failed', 'فشل مزامنة العمليات', res.errorMessage, 'dashboard');
           }
-        } else {
-          syncFailureCountRef.current = 0;
-          nextAutoSyncAllowedAtRef.current = 0;
-          if (res.syncedCount > 0 || res.duplicateCount > 0 || res.conflicts.length > 0) {
-            if (res.syncedCount > 0) {
-              notifyToast('success', `تمت مزامنة ${res.syncedCount} عملية معلّقة مع الخادم بنجاح.`);
-            }
-            await hydrateTenant(currentTenant.id);
-          }
+          return {
+            ok: false,
+            syncedCount: res.syncedCount,
+            pendingCount: remaining.length,
+            errorMessage: res.errorMessage,
+          };
         }
+        syncFailureCountRef.current = 0;
+        nextAutoSyncAllowedAtRef.current = 0;
+        setLastSyncError(null);
+        setLastSyncAt(new Date().toISOString());
+        if (res.syncedCount > 0 || res.duplicateCount > 0 || res.conflicts.length > 0) {
+          if (res.syncedCount > 0) {
+            notifyToast('success', `تمت مزامنة ${res.syncedCount} عملية معلّقة مع الخادم بنجاح.`);
+          }
+          await hydrateTenant(currentTenant.id);
+        } else if (isManualTrigger) {
+          notifyToast('success', 'تمت المزامنة — السجل محدث بالكامل.');
+        }
+        return {
+          ok: remaining.length === 0,
+          syncedCount: res.syncedCount,
+          pendingCount: remaining.length,
+          errorMessage:
+            remaining.length > 0
+              ? `ما زالت توجد ${remaining.length} عملية لم تكتمل مزامنتها.`
+              : undefined,
+        };
       } finally {
         syncInFlightRef.current = false;
         setIsSyncing(false);
       }
     },
-    [currentTenant.id, forceRemoteLogout, getAuthHeaders, hydrateTenant, isOnline, notifyToast, refreshSyncQueue, triggerNotification]
+    [
+      currentTenant.id,
+      forceRemoteLogout,
+      getAuthHeaders,
+      hydrateTenant,
+      isOnline,
+      notifyToast,
+      refreshSyncQueue,
+      triggerNotification,
+    ]
+  );
+
+  const triggerManualSync = useCallback(
+    async (options?: { bypassDebounce?: boolean }) => {
+      const bypass = Boolean(options?.bypassDebounce);
+      const remainingBefore = currentTenant.id ? await getPendingSyncItems(currentTenant.id) : [];
+      if (syncInFlightRef.current) {
+        return {
+          ok: false,
+          syncedCount: 0,
+          pendingCount: remainingBefore.length,
+          debounced: true,
+        };
+      }
+      const elapsed = Date.now() - lastManualSyncAtRef.current;
+      if (!bypass && elapsed < SYNC_MANUAL_DEBOUNCE_MS) {
+        notifyToast('info', 'تمت محاولة المزامنة للتو — يرجى الانتظار 3 ثوانٍ قبل إعادة الطلب.');
+        return {
+          ok: false,
+          syncedCount: 0,
+          pendingCount: remainingBefore.length,
+          debounced: true,
+        };
+      }
+      lastManualSyncAtRef.current = Date.now();
+      syncFailureCountRef.current = 0;
+      nextAutoSyncAllowedAtRef.current = 0;
+      return executeSyncQueue(true);
+    },
+    [currentTenant.id, executeSyncQueue, notifyToast]
   );
 
   const syncNow = useCallback(async () => {
-    syncFailureCountRef.current = 0;
-    nextAutoSyncAllowedAtRef.current = 0;
-    await executeSyncQueue(true);
-  }, [executeSyncQueue]);
+    await triggerManualSync();
+  }, [triggerManualSync]);
+
+  const refreshSyncQueueState = useCallback(async () => {
+    await refreshSyncQueue(currentTenant.id);
+  }, [currentTenant.id, refreshSyncQueue]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onQueueChanged = () => {
+      void refreshSyncQueue(currentTenant.id);
+    };
+    window.addEventListener('mizan:sync-queue-changed', onQueueChanged);
+    window.addEventListener('focus', onQueueChanged);
+    return () => {
+      window.removeEventListener('mizan:sync-queue-changed', onQueueChanged);
+      window.removeEventListener('focus', onQueueChanged);
+    };
+  }, [currentTenant.id, refreshSyncQueue]);
 
   // Reset backoff immediately when connectivity transitions from offline -> online
   useEffect(() => {
@@ -2811,6 +2932,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return false;
       }
 
+      const pendingSync = await getPendingSyncItems(currentTenant.id);
+      const syncGuard = evaluateShiftCloseSyncGuard(pendingSync);
+      if (!syncGuard.canClose && syncGuard.blockingMessage) {
+        await refreshSyncQueue(currentTenant.id);
+        notifyToast('error', syncGuard.blockingMessage);
+        return false;
+      }
+
       // Enforce shift close blockers: unpaid online orders & unsettled driver custody
       const blockers = getShiftCloseBlockers(
         target.branchId,
@@ -2939,8 +3068,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const completeInvoice = useCallback(
     async (
-      draft: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt'> & { createdAt?: string }
+      draftWithMeta: Omit<Invoice, 'id' | 'uuid' | 'tenantId' | 'deviceId' | 'createdOffline' | 'syncStatus' | 'createdAt'> & { createdAt?: string; autoAssignNumber?: boolean }
     ): Promise<Invoice | null> => {
+      const { autoAssignNumber: requestedAutoAssign, ...draft } = draftWithMeta;
       if (draft.type === 'return' && !can('pos.return')) {
         notifyToast('error', 'ليس لديك صلاحية إصدار فواتير مرتجع.');
         return null;
@@ -3252,6 +3382,17 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
 
         try {
+          const numType = resolveInvoiceTypeForNumbering({
+            type: fullInvoice.type,
+            invoiceCategory: fullInvoice.invoiceCategory,
+          });
+          const { isExplicitlyConfigured } = getInvoiceNumberingRuleFromSettings(
+            numType,
+            currentTenant.settings,
+            storeSettings
+          );
+          const autoAssignFlag =
+            typeof requestedAutoAssign === 'boolean' ? requestedAutoAssign : isExplicitlyConfigured;
           const saleHeaders = getAuthHeaders({
             'Content-Type': 'application/json',
             'Idempotency-Key': uuid,
@@ -3259,7 +3400,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const saleRes = await fetch('/api/v1/sales', {
             method: 'POST',
             headers: saleHeaders,
-            body: JSON.stringify(fullInvoice),
+            body: JSON.stringify({ ...fullInvoice, autoAssignNumber: autoAssignFlag }),
           });
           if (saleRes.status === 401) {
             const errJson = await saleRes.json().catch(() => ({}));
@@ -3279,6 +3420,29 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               return null;
             }
             throw new Error(`HTTP ${saleRes.status}`);
+          }
+          const saleJson = await saleRes.json().catch(() => null);
+          const serverInvoice = (saleJson?.data || null) as Invoice | null;
+          if (serverInvoice && serverInvoice.invoiceNumber && serverInvoice.invoiceNumber !== fullInvoice.invoiceNumber) {
+            const reconciled: Invoice = { ...fullInvoice, ...serverInvoice, syncStatus: 'synced' };
+            setInvoices((prev) => prev.map((x) => (x.id === fullInvoice.id ? reconciled : x)));
+            setShifts((prev) =>
+              prev.map((s) =>
+                s.id === targetShift.id
+                  ? {
+                      ...s,
+                      events: s.events.map((ev) =>
+                        ev.id === `ev_${uuid}`
+                          ? { ...ev, description: `${reconciled.type === 'return' ? 'مرتجع' : 'فاتورة'} ${reconciled.invoiceNumber}` }
+                          : ev
+                      ),
+                    }
+                  : s
+              )
+            );
+            await offlineDb.invoices.put(reconciled).catch(() => {});
+            notifyToast('success', `تم إكمال الفاتورة ${reconciled.invoiceNumber} بنجاح.`);
+            return reconciled;
           }
           notifyToast('success', `تم إكمال الفاتورة ${fullInvoice.invoiceNumber} بنجاح.`);
         } catch {
@@ -3304,7 +3468,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return fullInvoice;
     },
-    [can, currentBranch.id, currentBranch.name, currentTenant.id, currentTenant.settings.allowNegativeStock, currentTenant.settings.offlineSingleInvoiceNumber, currentUser.id, currentUser.name, customers, deviceId, forceRemoteLogout, formatMoney, getAuthHeaders, invoices, isOnline, isSuperAdmin, notifyToast, paymentMethods, productBatches, products, refreshSyncQueue, serialRecords, shifts, triggerNotification, warehouses]
+    [can, currentBranch.id, currentBranch.name, currentTenant.id, currentTenant.settings, currentUser.id, currentUser.name, customers, deviceId, forceRemoteLogout, formatMoney, getAuthHeaders, invoices, isOnline, isSuperAdmin, notifyToast, paymentMethods, productBatches, products, refreshSyncQueue, serialRecords, shifts, storeSettings, triggerNotification, warehouses]
   );
 
   const holdInvoice = useCallback(
@@ -5191,7 +5355,16 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         .filter((i) => i.branchId === branchObj.id)
         .flatMap((i) => [i.invoiceNumber, i.offlineInvoiceNumber || ''])
         .filter(Boolean);
-      const invoiceNumber = getNextSequentialInvoiceNumber(branchPrefix, existingBranchNums, false);
+      const { invoiceNumber } = buildConfiguredOrSequentialInvoiceNumber({
+        tenantSettings: currentTenant.settings,
+        storeSettings,
+        type: 'sale',
+        invoiceCategory: 'credit',
+        branchPrefix,
+        existingBranchNums,
+        existingAllNums: invoices.map((i) => i.invoiceNumber),
+        isOfflineDual: false,
+      });
 
       const creditMethod = paymentMethods.find((m) => m.type === 'credit');
       const nonCreditMethods = paymentMethods.filter((m) => m.active && m.type !== 'credit');
@@ -9465,7 +9638,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       simulatedOffline,
       setSimulatedOffline,
       isSyncing,
+      lastSyncAt,
+      lastSyncError,
+      refreshSyncQueueState,
       syncNow,
+      triggerManualSync,
       deviceId,
       swUpdateAvailable,
       applySwUpdate,
@@ -9644,7 +9821,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isOnline,
       simulatedOffline,
       isSyncing,
+      lastSyncAt,
+      lastSyncError,
+      refreshSyncQueueState,
       syncNow,
+      triggerManualSync,
       deviceId,
       swUpdateAvailable,
       applySwUpdate,

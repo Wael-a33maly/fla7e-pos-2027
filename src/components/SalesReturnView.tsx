@@ -32,6 +32,8 @@ import {
   isInvoiceInClosedShift,
 } from '../utils/partyLedgerHelpers';
 import { formatDateEn, formatTimeEn } from '../utils/formatters';
+import { getInvoiceNumberingRuleFromSettings } from '../utils/invoiceNumbering';
+import { buildConfiguredOrSequentialInvoiceNumber } from '../utils/safeMath';
 import { printDocument } from '../utils/print';
 import {
   buildInvoiceShareText,
@@ -110,8 +112,18 @@ export const SalesReturnView: React.FC = () => {
     setActiveSubTab(next);
   };
 
-  // Next sequential return number
+  // Next sequential return number (respects configured return numbering or legacy RET-branch-YYMM-XXXX)
+  const returnRuleConfig = getInvoiceNumberingRuleFromSettings('return', currentTenant.settings);
   const generateReturnNo = (dateStr: string) => {
+    if (returnRuleConfig.isExplicitlyConfigured) {
+      return buildConfiguredOrSequentialInvoiceNumber({
+        tenantSettings: currentTenant.settings,
+        type: 'return',
+        branchPrefix: currentBranch.code || 'BR',
+        existingBranchNums: invoices.filter((i) => i.branchId === currentBranch.id).map((i) => i.invoiceNumber),
+        existingAllNums: invoices.map((i) => i.invoiceNumber),
+      }).invoiceNumber;
+    }
     const yy = dateStr.slice(2, 4) || '26';
     const mm = dateStr.slice(5, 7) || '01';
     const prefix = `RET-${currentBranch.code || 'BR'}-${yy}${mm}-`;
@@ -718,6 +730,7 @@ export const SalesReturnView: React.FC = () => {
         salesRepId: resolvedSalesRep.id,
         salesRepName: resolvedSalesRep.name,
         invoiceNumber: returnNumber.trim() || generateReturnNo(returnDate),
+        autoAssignNumber: returnRuleConfig.isExplicitlyConfigured && returnNumber.trim() === generateReturnNo(returnDate),
         type: 'return',
         invoiceCategory: resolvedCategory,
         printFormat: resolvedCategory === 'credit' || resolvedCategory === 'cash_under_collection' ? 'a4' : undefined,

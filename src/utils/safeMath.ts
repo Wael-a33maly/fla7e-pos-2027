@@ -97,6 +97,82 @@ export function getNextSequentialInvoiceNumber(
   return `${mode}-${cleanPrefix}-${maxSeq + 1}`;
 }
 
+import type { InvoiceNumberingType, StoreSettings, TenantSettings } from '../types/pos';
+import {
+  computeLastUsedNumericForType,
+  computeNextCandidateNumber,
+  getInvoiceNumberingRuleFromSettings,
+  resolveInvoiceTypeForNumbering,
+} from './invoiceNumbering';
+
+export function buildConfiguredOrSequentialInvoiceNumber(params: {
+  tenantSettings?: Partial<TenantSettings> | null;
+  storeSettings?: Partial<StoreSettings> | null;
+  type?: 'sale' | 'return' | 'purchase' | 'purchase_return';
+  invoiceCategory?: string;
+  numberingType?: InvoiceNumberingType;
+  branchPrefix: string;
+  existingBranchNums: string[];
+  existingAllNums?: string[];
+  isOfflineDual?: boolean;
+}): { invoiceNumber: string; isConfiguredRule: boolean } {
+  const numType =
+    params.numberingType ||
+    resolveInvoiceTypeForNumbering({
+      type: params.type,
+      invoiceCategory: params.invoiceCategory,
+    });
+  const { rule, isExplicitlyConfigured } = getInvoiceNumberingRuleFromSettings(
+    numType,
+    params.tenantSettings,
+    params.storeSettings
+  );
+
+  if (isExplicitlyConfigured && !params.isOfflineDual) {
+    const allNums = params.existingAllNums || params.existingBranchNums;
+    const lastUsed = computeLastUsedNumericForType({
+      type: numType,
+      rule,
+      invoices: allNums.map((n) => ({
+        invoiceNumber: n,
+        type: params.type || 'sale',
+        invoiceCategory: params.invoiceCategory,
+      })),
+      purchases: allNums.map((n) => ({
+        referenceNo: n,
+        type: params.type || 'purchase',
+      })),
+    });
+    const next = computeNextCandidateNumber({
+      rule,
+      lastNumber: lastUsed,
+      existingNumbers: allNums,
+    });
+    return { invoiceNumber: next.formatted, isConfiguredRule: true };
+  }
+
+  if (numType === 'purchase' || numType === 'purchase_return') {
+    const prefix = numType === 'purchase' ? 'PUR-' : 'PR-';
+    let maxSeq = 10000;
+    for (const num of params.existingAllNums || params.existingBranchNums) {
+      if (num.startsWith(prefix)) {
+        const tail = Number.parseInt(num.slice(prefix.length).replace(/\D/g, ''), 10);
+        if (Number.isFinite(tail) && tail > maxSeq) maxSeq = tail;
+      }
+    }
+    return { invoiceNumber: `${prefix}${maxSeq + 1}`, isConfiguredRule: false };
+  }
+
+  return {
+    invoiceNumber: getNextSequentialInvoiceNumber(
+      params.branchPrefix,
+      params.existingBranchNums,
+      Boolean(params.isOfflineDual)
+    ),
+    isConfiguredRule: false,
+  };
+}
+
 /**
  * Computes percentage change between current and previous metric value safely.
  * Returns null when previous is 0 and current is 0.

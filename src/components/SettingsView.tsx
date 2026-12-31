@@ -7,6 +7,7 @@ import {
   DatabaseBackup,
   Download,
   FileText,
+  Hash,
   History,
   ImagePlus,
   KeyRound,
@@ -30,10 +31,11 @@ import { formatDateTimeEn } from '../utils/formatters';
 import { SetupWizardView } from './SetupWizardView';
 import { AutoBackupPanel } from './settings/AutoBackupPanel';
 import { AppearanceSettingsPanel } from './settings/AppearanceSettingsPanel';
+import { InvoiceNumberingSettingsPanel } from './settings/InvoiceNumberingSettingsPanel';
 import { SelectiveResetPanel } from './settings/SelectiveResetPanel';
 import { PrintTemplatesStudioPanel } from './PrintTemplatesView';
 
-type SettingsTabKey = 'company' | 'appearance' | 'printing' | 'pos_sales' | 'hosting' | 'security' | 'reset';
+type SettingsTabKey = 'company' | 'appearance' | 'printing' | 'invoice_numbering' | 'pos_sales' | 'hosting' | 'security' | 'reset';
 
 function resizeLogoToSquarePng(file: File, size = 512): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -97,6 +99,7 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
     { key: 'company', label: 'بيانات الشركة والشعار', icon: Building2, allowed: canCompany },
     { key: 'appearance', label: 'المظهر والثيم', icon: Palette, allowed: canCompany || canInvoicing || canPayments || isSuperAdmin },
     { key: 'printing', label: 'الفواتير وقوالب الطباعة والهوامش', icon: Printer, allowed: canInvoicing },
+    { key: 'invoice_numbering', label: 'ترقيم الفواتير', icon: Hash, allowed: canInvoicing },
     { key: 'pos_sales', label: 'المبيعات وطرق الدفع', icon: CreditCard, allowed: canPayments },
     { key: 'hosting', label: 'حزمة الاستضافة وقاعدة البيانات', icon: PackageCheck, allowed: canHosting },
     { key: 'security', label: 'الأمان والجلسات', icon: ShieldCheck, allowed: canSecurity },
@@ -107,7 +110,7 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
 
   const [activeTab, setActiveTab] = useState<SettingsTabKey>(() => {
     if (forcedTab) return forcedTab;
-    if (activeSubTab && ['company', 'appearance', 'printing', 'pos_sales', 'hosting', 'security', 'reset'].includes(activeSubTab)) {
+    if (activeSubTab && ['company', 'appearance', 'printing', 'invoice_numbering', 'pos_sales', 'hosting', 'security', 'reset'].includes(activeSubTab)) {
       return activeSubTab as SettingsTabKey;
     }
     return visibleTabs[0]?.key || 'company';
@@ -118,7 +121,7 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
       setActiveTab(forcedTab);
       return;
     }
-    if (activeSubTab && ['company', 'appearance', 'printing', 'pos_sales', 'hosting', 'security', 'reset'].includes(activeSubTab)) {
+    if (activeSubTab && ['company', 'appearance', 'printing', 'invoice_numbering', 'pos_sales', 'hosting', 'security', 'reset'].includes(activeSubTab)) {
       setActiveTab(activeSubTab as SettingsTabKey);
     }
   }, [activeSubTab, forcedTab]);
@@ -660,6 +663,9 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
           onSaveAll={() => handleSaveCompanyAndSettings()}
         />
       )}
+
+      {/* TAB 2B: Unlimited Invoice Numbering Settings */}
+      {activeTab === 'invoice_numbering' && <InvoiceNumberingSettingsPanel />}
 
       {/* TAB 3: POS, Sales & Payment Methods */}
       {activeTab === 'pos_sales' && (

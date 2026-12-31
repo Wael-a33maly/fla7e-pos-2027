@@ -79,6 +79,8 @@ export interface PrintDocumentOptions {
   gapYMm?: number;
   /** Optional label columns count. */
   columns?: number;
+  /** Optional number of copies to print cleanly separated by page breaks. */
+  copies?: number;
   /** Optional callback fired once printing finishes (or fallback elapses). */
   onAfterPrint?: () => void;
 }
@@ -91,6 +93,52 @@ let activeCleanup: (() => void) | null = null;
 
 export const computePrintCleanupFallbackMs = (itemCount = 0): number =>
   Math.max(5000, Math.min(30000, 5000 + Math.max(0, itemCount) * 40));
+
+function prepareClonedPrintNode(
+  source: HTMLElement,
+  options?: PrintDocumentOptions
+): HTMLElement {
+  const clone = source.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll('style').forEach((s) => s.remove());
+  clone.style.setProperty('page', 'auto', 'important');
+  clone.querySelectorAll<HTMLElement>('[style*="page:"]').forEach((el) => {
+    el.style.setProperty('page', 'auto', 'important');
+  });
+  if (clone.classList.contains('invoice-print-thermal')) {
+    clone.classList.add('a33maly-isolated-thermal');
+  }
+  if (
+    clone.classList.contains('invoice-print-a4') ||
+    clone.classList.contains('invoice-print-letter') ||
+    clone.classList.contains('invoice-print-letter-dotmatrix')
+  ) {
+    clone.classList.add('a33maly-isolated-sheet');
+  }
+  clone.querySelectorAll('.invoice-print-thermal').forEach((el) => {
+    el.classList.add('a33maly-isolated-thermal');
+  });
+  clone
+    .querySelectorAll('.invoice-print-a4, .invoice-print-letter, .invoice-print-letter-dotmatrix')
+    .forEach((el) => {
+      el.classList.add('a33maly-isolated-sheet');
+    });
+
+  if (typeof options?.gapXMm === 'number' && Number.isFinite(options.gapXMm)) {
+    const gx = `${Math.max(0, options.gapXMm)}mm`;
+    clone.style.setProperty('--label-gap-x', gx);
+    clone.querySelectorAll<HTMLElement>('.label-grid-print-container, .label-roll-multi-row').forEach((el) => {
+      el.style.setProperty('--label-gap-x', gx);
+    });
+  }
+  if (typeof options?.gapYMm === 'number' && Number.isFinite(options.gapYMm)) {
+    const gy = `${Math.max(0, options.gapYMm)}mm`;
+    clone.style.setProperty('--label-gap-y', gy);
+    clone.querySelectorAll<HTMLElement>('.label-grid-print-container, .label-roll-multi-row').forEach((el) => {
+      el.style.setProperty('--label-gap-y', gy);
+    });
+  }
+  return clone;
+}
 
 export function printDocument(title?: string, options?: PrintDocumentOptions): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -116,48 +164,20 @@ export function printDocument(title?: string, options?: PrintDocumentOptions): v
     printRoot.id = PRINT_ROOT_ID;
     printRoot.setAttribute('aria-hidden', 'true');
 
-    const clone = options.target.cloneNode(true) as HTMLElement;
-    estimatedItemCount = clone.querySelectorAll(
-      '.label-roll-print-item, .label-grid-print-item, .installment-receipt-card'
-    ).length;
-    // Remove scoped inline `<style>` tags inside cloned invoice components so they
-    // don't fight with the authoritative isolated `@page` rule below.
-    clone.querySelectorAll('style').forEach((s) => s.remove());
-    // Strip named `page:` declarations so Chromium respects our exact `@page` box
-    clone.style.setProperty('page', 'auto', 'important');
-    clone.querySelectorAll<HTMLElement>('[style*="page:"]').forEach((el) => {
-      el.style.setProperty('page', 'auto', 'important');
-    });
-    // Ensure thermal/sheet/label classes don't cling to a stale named page
-    if (clone.classList.contains('invoice-print-thermal')) {
-      clone.classList.add('a33maly-isolated-thermal');
-    }
-    if (clone.classList.contains('invoice-print-a4')) {
-      clone.classList.add('a33maly-isolated-sheet');
-    }
-    clone.querySelectorAll('.invoice-print-thermal').forEach((el) => {
-      el.classList.add('a33maly-isolated-thermal');
-    });
-    clone.querySelectorAll('.invoice-print-a4').forEach((el) => {
-      el.classList.add('a33maly-isolated-sheet');
-    });
-
-    if (typeof options.gapXMm === 'number' && Number.isFinite(options.gapXMm)) {
-      const gx = `${Math.max(0, options.gapXMm)}mm`;
-      clone.style.setProperty('--label-gap-x', gx);
-      clone.querySelectorAll<HTMLElement>('.label-grid-print-container, .label-roll-multi-row').forEach((el) => {
-        el.style.setProperty('--label-gap-x', gx);
-      });
-    }
-    if (typeof options.gapYMm === 'number' && Number.isFinite(options.gapYMm)) {
-      const gy = `${Math.max(0, options.gapYMm)}mm`;
-      clone.style.setProperty('--label-gap-y', gy);
-      clone.querySelectorAll<HTMLElement>('.label-grid-print-container, .label-roll-multi-row').forEach((el) => {
-        el.style.setProperty('--label-gap-y', gy);
-      });
+    const copyCount = Math.max(1, Math.min(10, Math.round(options.copies ?? 1)));
+    for (let copyIdx = 0; copyIdx < copyCount; copyIdx += 1) {
+      const clone = prepareClonedPrintNode(options.target, options);
+      estimatedItemCount += clone.querySelectorAll(
+        '.label-roll-print-item, .label-grid-print-item, .installment-receipt-card'
+      ).length;
+      printRoot.appendChild(clone);
+      if (copyIdx < copyCount - 1) {
+        const br = document.createElement('div');
+        br.className = 'a33maly-print-copy-break';
+        printRoot.appendChild(br);
+      }
     }
 
-    printRoot.appendChild(clone);
     document.body.appendChild(printRoot);
     document.body.classList.add(ISOLATED_BODY_CLASS);
 

@@ -43,7 +43,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
     setSimulatedOffline,
     syncQueueItems,
     isSyncing,
-    syncNow,
+    triggerManualSync,
     notifications,
     markNotificationRead,
     markAllNotificationsRead,
@@ -182,7 +182,9 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
           {/* Pending Sync Queue */}
           {syncQueueItems.length > 0 && (
             <button
-              onClick={syncNow}
+              onClick={() => {
+                void triggerManualSync();
+              }}
               disabled={isSyncing}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 tabular-nums"
             >

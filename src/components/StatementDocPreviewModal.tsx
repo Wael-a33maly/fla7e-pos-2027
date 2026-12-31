@@ -27,6 +27,11 @@ import {
 } from '../utils/shareDocument';
 import { BarcodeSvg } from './BarcodeSvg';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
+import {
+  getRememberedInvoicePaper,
+  setRememberedInvoicePaper,
+} from '../utils/invoicePrintA4';
+import type { DefaultInvoicePaperOption } from '../types/pos';
 import { InvoicePrintDocument } from './InvoicePrintDocument';
 import { PdfShareMenu } from './ui/PdfShareMenu';
 
@@ -55,10 +60,15 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
     notifyToast,
   } = usePos();
 
-  const [printFormatOverride, setPrintFormatOverride] = useState<InvoicePrintFormat | undefined>(undefined);
+  const [paperChoice, setPaperChoice] = useState<DefaultInvoicePaperOption>(() =>
+    getRememberedInvoicePaper(currentTenant.id, 'a4')
+  );
   const docPrintRef = useRef<HTMLDivElement>(null);
 
   if (!target) return null;
+
+  const printFormatOverride: InvoicePrintFormat =
+    paperChoice === 'thermal' ? 'thermal' : 'a4';
 
   const branchNameFor = (branchId?: string) =>
     branches.find((b) => b.id === branchId)?.name || '';
@@ -164,9 +174,12 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
               <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden">
                 <button
                   type="button"
-                  onClick={() => setPrintFormatOverride('a4')}
+                  onClick={() => {
+                    setPaperChoice('a4');
+                    setRememberedInvoicePaper(currentTenant.id, 'a4');
+                  }}
                   className={`px-2.5 py-1.5 font-semibold ${
-                    printFormatOverride === 'a4'
+                    paperChoice === 'a4'
                       ? 'bg-teal-700 text-white'
                       : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
                   }`}
@@ -175,9 +188,26 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPrintFormatOverride('thermal')}
+                  onClick={() => {
+                    setPaperChoice('letter');
+                    setRememberedInvoicePaper(currentTenant.id, 'letter');
+                  }}
                   className={`px-2.5 py-1.5 font-semibold ${
-                    printFormatOverride === 'thermal'
+                    paperChoice === 'letter'
+                      ? 'bg-teal-700 text-white'
+                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Letter
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPaperChoice('thermal');
+                    setRememberedInvoicePaper(currentTenant.id, 'thermal');
+                  }}
+                  className={`px-2.5 py-1.5 font-semibold ${
+                    paperChoice === 'thermal'
                       ? 'bg-teal-700 text-white'
                       : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
                   }`}
@@ -267,6 +297,7 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
               customers={customers}
               salesReps={salesReps}
               overrideFormat={printFormatOverride}
+              overridePaperSize={paperChoice === 'letter' ? 'letter' : 'a4'}
             />
           )}
 

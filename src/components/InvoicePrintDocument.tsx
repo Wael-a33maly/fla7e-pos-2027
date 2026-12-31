@@ -30,6 +30,8 @@ interface InvoicePrintDocumentProps {
   salesReps?: SalesRep[];
   customerBalance?: number;
   overrideFormat?: InvoicePrintFormat;
+  overridePaperSize?: 'a4' | 'letter';
+  dotMatrix?: boolean;
   overrideTemplate?: InvoicePrintTemplateDesign;
   showMarginGuides?: boolean;
 }
@@ -42,6 +44,8 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
   salesReps,
   customerBalance: customerBalanceProp,
   overrideFormat,
+  overridePaperSize,
+  dotMatrix = false,
   overrideTemplate,
   showMarginGuides = false,
 }) => {
@@ -63,7 +67,14 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
   const isThermal = tpl.paperType === 'thermal' || effectiveFormat === 'thermal';
   const receiptWidth = tenant.settings.receiptWidth === '58mm' ? '58mm' : '80mm';
   const is58mm = isThermal && receiptWidth === '58mm';
-  const paperSize = tenant.settings.paperSize === 'letter' ? 'letter' : 'A4';
+  const paperSize =
+    overridePaperSize === 'letter'
+      ? 'letter'
+      : overridePaperSize === 'a4'
+      ? 'A4'
+      : tenant.settings.paperSize === 'letter'
+      ? 'letter'
+      : 'A4';
   const isLetter = paperSize === 'letter';
 
   const accent = tpl.accentColor || '#0f2942';
@@ -207,7 +218,8 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
           size: ${paperSize} portrait;
           margin: ${effMargins.top}mm ${effMargins.right}mm ${effMargins.bottom}mm ${effMargins.left}mm;
         }
-        .invoice-print-a4 {
+        .invoice-print-a4,
+        .invoice-print-letter {
           page: invoice-sheet-page;
           width: 100% !important;
           max-width: none !important;
@@ -688,6 +700,150 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
   }
 
   // =========================================================================
+  // 1B. DOT-MATRIX LETTER PRINTER RENDERER (Monochrome #000/#fff, Fixed Tables, <= 190mm)
+  // =========================================================================
+  if (!isThermal && isLetter && dotMatrix) {
+    const docStatusLabel = isReturn
+      ? 'مرتجع مبيعات'
+      : category === 'credit'
+      ? 'فاتورة مبيعات آجلة (ذمة عميل)'
+      : category === 'cash_under_collection'
+      ? 'فاتورة نقدية تحت التحصيل'
+      : 'فاتورة مبيعات نقدية (مدفوع)';
+
+    return (
+      <div
+        dir="rtl"
+        data-invoice-paper="letter"
+        data-dot-matrix="true"
+        data-eff-margins={JSON.stringify(effMargins)}
+        className="invoice-print-letter-dotmatrix mx-auto bg-white text-black p-2"
+        style={{
+          fontFamily: '"Courier New", "Lucida Console", monospace',
+          fontSize: '10.5pt',
+          lineHeight: 1.35,
+          maxWidth: '190mm',
+          width: '188mm',
+          backgroundColor: '#ffffff',
+          color: '#000000',
+          boxSizing: 'border-box',
+        }}
+      >
+        <style>{`@media print { @page dotmatrix-letter { size: letter portrait; margin: 10mm; } .invoice-print-letter-dotmatrix { page: dotmatrix-letter; max-width: 190mm !important; width: 100% !important; margin: 0 auto !important; } }`}</style>
+        <table className="w-full border-collapse mb-1.5" style={{ tableLayout: 'fixed' }}>
+          <tbody>
+            <tr>
+              <td className="border border-black px-1.5 py-1 text-right font-bold" style={{ width: '65%' }}>
+                {tenant.name}
+                {branch?.name ? ` - فرع: ${branch.name}` : ''}
+              </td>
+              <td className="border border-black px-1.5 py-1 text-left" dir="ltr" style={{ width: '35%' }}>
+                {branch?.phone || tenant.settings.companyPhone || ''}
+                {tenant.settings.companyTaxNumber ? ` | VAT: ${tenant.settings.companyTaxNumber}` : ''}
+              </td>
+            </tr>
+            <tr>
+              <td className="border border-black px-1.5 py-1 text-right font-bold">{docStatusLabel}</td>
+              <td className="border border-black px-1.5 py-1 text-left font-bold" dir="ltr">
+                # {invoice.invoiceNumber} · {invoice.invoiceDate || formatDateTimeEn(invoice.createdAt)}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <table className="w-full border-collapse mb-1.5" style={{ tableLayout: 'fixed' }}>
+          <tbody>
+            <tr>
+              <td className="border border-black px-1.5 py-1" style={{ width: '45%' }}>
+                <strong>العميل:</strong> {invoice.customerName || 'عميل نقدي'}
+              </td>
+              <td className="border border-black px-1.5 py-1" style={{ width: '30%' }}>
+                <strong>هاتف:</strong> <span dir="ltr">{customerPhone}</span>
+              </td>
+              <td className="border border-black px-1.5 py-1" style={{ width: '25%' }}>
+                <strong>الكاشير:</strong> {invoice.userName}
+              </td>
+            </tr>
+            {category === 'credit' ? (
+              <tr>
+                <td className="border border-black px-1.5 py-1"><strong>الحالة:</strong> آجل مستحق</td>
+                <td className="border border-black px-1.5 py-1"><strong>الاستحقاق:</strong> {invoice.dueDate || '—'}</td>
+                <td className="border border-black px-1.5 py-1"><strong>المتبقي:</strong> {fmtMoney(remainingAmount)}</td>
+              </tr>
+            ) : category === 'cash_under_collection' ? (
+              <tr>
+                <td className="border border-black px-1.5 py-1"><strong>المحصّل:</strong> {fmtMoney(collectedAmount)} / {fmtMoney(remainingAmount)}</td>
+                <td className="border border-black px-1.5 py-1"><strong>المحصّل/المندوب:</strong> {salesRepDisplay}</td>
+                <td className="border border-black px-1.5 py-1"><strong>توقيع المستلم:</strong> ________</td>
+              </tr>
+            ) : (
+              <tr>
+                <td colSpan={3} className="border border-black px-1.5 py-1">
+                  <strong>السداد:</strong> مدفوع ({paymentMethodDisplay})
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+
+        <table className="w-full border-collapse mb-1.5 invoice-print-table" style={{ tableLayout: 'fixed' }}>
+          <thead>
+            <tr>
+              <th className="border border-black px-1.5 py-1 text-center" style={{ width: '7%' }}>#</th>
+              <th className="border border-black px-1.5 py-1 text-right" style={{ width: '45%' }}>الصنف</th>
+              <th className="border border-black px-1.5 py-1 text-center" style={{ width: '12%' }}>الوحدة</th>
+              <th className="border border-black px-1.5 py-1 text-center" style={{ width: '10%' }}>الكمية</th>
+              <th className="border border-black px-1.5 py-1 text-left" style={{ width: '13%' }}>السعر</th>
+              <th className="border border-black px-1.5 py-1 text-left" style={{ width: '13%' }}>الإجمالي</th>
+            </tr>
+          </thead>
+          <tbody>
+            {invoice.items.map((it, idx) => (
+              <tr key={idx}>
+                <td className="border border-black px-1.5 py-1 text-center">{idx + 1}</td>
+                <td className="border border-black px-1.5 py-1 text-right">
+                  {it.productName}
+                  {it.variantName ? ` (${it.variantName})` : ''}
+                </td>
+                <td className="border border-black px-1.5 py-1 text-center">{it.unitName || 'قطعة'}</td>
+                <td className="border border-black px-1.5 py-1 text-center">{it.qty}</td>
+                <td className="border border-black px-1.5 py-1 text-left">{fmtNum(it.unitPrice)}</td>
+                <td className="border border-black px-1.5 py-1 text-left font-bold">{fmtNum(it.lineTotal)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+
+        <table className="w-full border-collapse mb-1.5 invoice-keep-together" style={{ tableLayout: 'fixed' }}>
+          <tbody>
+            <tr>
+              <td className="border border-black px-1.5 py-1" style={{ width: '25%' }}>المجموع: {fmtNum(invoice.subtotal)}</td>
+              <td className="border border-black px-1.5 py-1" style={{ width: '25%' }}>الخصم: {fmtNum(invoice.discount)}</td>
+              <td className="border border-black px-1.5 py-1" style={{ width: '25%' }}>الضريبة: {fmtNum(invoice.tax)}</td>
+              <td className="border border-black px-1.5 py-1 text-left font-bold" style={{ width: '25%' }}>
+                الصافي: {fmtMoney(invoice.netTotal)}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <table className="w-full border-collapse invoice-keep-together" style={{ tableLayout: 'fixed' }}>
+          <tbody>
+            <tr>
+              <td className="border border-black px-1.5 py-1 text-right" style={{ width: '65%' }}>
+                {tpl.footerText || tenant.settings.receiptFooter || 'شكراً لتعاملكم معنا'}
+              </td>
+              <td className="border border-black px-1.5 py-1 text-left" style={{ width: '35%' }}>
+                التوقيع: _________________
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
+  // =========================================================================
   // 2. EXECUTIVE A4 / LETTER CORPORATE INVOICE
   //    (Modeled strictly after FormalAccountStatement.tsx architecture)
   // =========================================================================
@@ -707,7 +863,7 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
       dir="rtl"
       data-invoice-paper={paperSize}
       data-eff-margins={JSON.stringify(effMargins)}
-      className={`invoice-print-a4 relative mx-auto w-full ${
+      className={`${isLetter ? 'invoice-print-letter' : 'invoice-print-a4'} relative mx-auto w-full ${
         isLetter
           ? 'max-w-[215.9mm] min-h-[279.4mm]'
           : 'max-w-[210mm] min-h-[297mm]'

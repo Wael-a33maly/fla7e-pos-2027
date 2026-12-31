@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Lock, Printer, X } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { getPendingSyncItems } from '../services/syncEngine';
 import { Shift } from '../types/pos';
 import { formatDateTimeEn, formatTimeEn } from '../utils/formatters';
 import { getShiftCloseBlockers } from '../utils/driverHelpers';
+import { evaluateShiftCloseSyncGuard } from '../utils/syncUiHelpers';
 import { computeShiftZReportStats } from '../utils/zReportStats';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
+import { ShiftCloseSyncGuardModal } from './ShiftCloseSyncGuardModal';
 import { ZReportPrintPreviewModal } from './ZReportPrintPreviewModal';
 
 interface ZReportModalProps {
@@ -16,13 +19,31 @@ interface ZReportModalProps {
 }
 
 export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose, onShiftClosed }) => {
-  const { currentTenant, branches, invoices, storeOrders, paymentMethods, expenses, formatMoney, closeShift } = usePos();
+  const {
+    currentTenant,
+    branches,
+    invoices,
+    storeOrders,
+    paymentMethods,
+    expenses,
+    formatMoney,
+    closeShift,
+    isOnline,
+    isSyncing,
+    triggerManualSync,
+    refreshSyncQueueState,
+  } = usePos();
   const [closingCashInput, setClosingCashInput] = useState(
     String(shift.expectedCash.toFixed(currentTenant.settings.decimals))
   );
   const [closingBusy, setClosingBusy] = useState(false);
   const [showPrintPreview, setShowPrintPreview] = useState(false);
   const [closedSnapshot, setClosedSnapshot] = useState<Shift | null>(null);
+  const [syncGuardState, setSyncGuardState] = useState<{
+    open: boolean;
+    pendingCount: number;
+    error: string | null;
+  } | null>(null);
 
   // Keep closing cash input synced whenever expectedCash changes (e.g. after recording POS shift expenses)
   useEffect(() => {
@@ -68,9 +89,7 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
     [currentTenant.settings.decimals, invoices, shift.branchId, shift.id, storeOrders]
   );
 
-  const handleConfirmClose = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!closeBlockers.canClose) return;
+  const executeShiftClose = async () => {
     setClosingBusy(true);
     const ok = await closeShift(shift.id, parsedClosingCash);
     setClosingBusy(false);
@@ -88,6 +107,41 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
         setShowPrintPreview(true);
       }
     }
+  };
+
+  const handleConfirmClose = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!closeBlockers.canClose) return;
+    await refreshSyncQueueState();
+    const pendingItems = await getPendingSyncItems(currentTenant.id);
+    const guard = evaluateShiftCloseSyncGuard(pendingItems);
+    if (!guard.canClose) {
+      setSyncGuardState({
+        open: true,
+        pendingCount: guard.pendingCount,
+        error: null,
+      });
+      return;
+    }
+    await executeShiftClose();
+  };
+
+  const handleGuardSyncAndProceed = async () => {
+    const syncRes = await triggerManualSync({ bypassDebounce: true });
+    const remaining = await getPendingSyncItems(currentTenant.id);
+    const guard = evaluateShiftCloseSyncGuard(remaining);
+    if (!syncRes.ok || !guard.canClose) {
+      setSyncGuardState({
+        open: true,
+        pendingCount: guard.pendingCount || syncRes.pendingCount || 1,
+        error:
+          syncRes.errorMessage ||
+          'تعذر إتمام مزامنة العمليات المعلّقة. يرجى المحاولة مرة أخرى قبل إغلاق الوردية.',
+      });
+      return;
+    }
+    setSyncGuardState(null);
+    await executeShiftClose();
   };
 
   return (
@@ -616,6 +670,16 @@ export const ZReportModal: React.FC<ZReportModalProps> = ({ shift, mode, onClose
           }}
         />
       )}
+
+      <ShiftCloseSyncGuardModal
+        open={Boolean(syncGuardState?.open)}
+        pendingCount={syncGuardState?.pendingCount ?? 0}
+        isSyncing={isSyncing}
+        isOnline={isOnline}
+        syncError={syncGuardState?.error ?? null}
+        onSyncAndProceed={handleGuardSyncAndProceed}
+        onCancel={() => setSyncGuardState(null)}
+      />
     </div>
   );
 };

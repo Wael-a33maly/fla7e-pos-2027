@@ -121,6 +121,38 @@ export type IsolationMode = 'shared_db' | 'separate_db';
 export type InvoiceSystemMode = 'thermal_only' | 'multi_invoice';
 export type InvoicePrintFormat = 'thermal' | 'a4';
 export type InvoicePaperSize = 'a4' | 'letter';
+export type DefaultInvoicePaperOption = 'thermal' | 'a4' | 'letter';
+export type InvoiceNumberingType =
+  | 'cash'
+  | 'credit'
+  | 'cash_collection'
+  | 'return'
+  | 'purchase'
+  | 'purchase_return';
+
+export interface InvoiceNumberingRule {
+  start: string;
+  prefix: string;
+  suffix: string;
+  padding: number;
+}
+
+export interface InvoiceNumberSequenceRecord {
+  lastNumber: string;
+  updatedAt: string;
+}
+
+export type PrinterDeviceType = 'thermal' | 'a4' | 'letter' | 'dot_matrix';
+
+export interface PrinterConfigEntry {
+  id: string;
+  name: string;
+  type: PrinterDeviceType;
+  paperSize?: InvoicePaperSize;
+  portOrIp?: string;
+  isDefault?: boolean;
+}
+
 export interface PrintPageMargins {
   top: number;
   right: number;
@@ -216,6 +248,12 @@ export interface TenantSettings {
   receiptWidth: '80mm' | '58mm';
   defaultPrintFormat?: InvoicePrintFormat;
   paperSize?: InvoicePaperSize;
+  defaultInvoicePaper?: DefaultInvoicePaperOption;
+  invoicePrintCopies?: number;
+  invoicePrintLogo?: boolean;
+  invoiceNumbering?: Partial<Record<InvoiceNumberingType, Partial<InvoiceNumberingRule>>>;
+  printers?: Record<string, PrinterConfigEntry>;
+  activePrinterId?: string;
   printMargins?: PrintPageMargins;
   invoiceSystemMode?: InvoiceSystemMode;
   invoicePrintTemplates?: Partial<Record<InvoicePrintTemplateKey, InvoicePrintTemplateDesign>>;
@@ -1120,6 +1158,12 @@ export interface StoreSettings {
   twitterUrl?: string;
   socialLinks?: StoreSocialLinks;
   enabledPaymentMethodIds?: string[];
+  invoiceNumbering?: Partial<Record<InvoiceNumberingType, Partial<InvoiceNumberingRule>>>;
+  defaultInvoicePaper?: DefaultInvoicePaperOption;
+  invoicePrintCopies?: number;
+  invoicePrintLogo?: boolean;
+  printers?: Record<string, PrinterConfigEntry>;
+  activePrinterId?: string;
   paymentMethods: {
     cod: boolean;
     cardOnDelivery: boolean;

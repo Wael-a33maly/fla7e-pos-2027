@@ -116,6 +116,7 @@ export interface MysqlStoreSnapshot {
   serialRecords?: SerialNumberRecord[];
   processedIdempotencyKeys: Record<string, { invoiceId: string; createdAt: string }>;
   activeSessions: Record<string, MysqlActiveSessionRow>;
+  invoiceNumberSequences?: Record<string, Record<string, { lastNumber: string; updatedAt: string }>>;
   installLockJson?: string;
   adminPasswordSha256?: string;
 }
@@ -451,10 +452,11 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       sales_rep_id VARCHAR(80) NULL,
       sales_rep_name VARCHAR(255) NULL,
       parent_invoice_id VARCHAR(80) NULL,
-      invoice_number VARCHAR(100) NOT NULL,
-      offline_invoice_number VARCHAR(100) NULL,
+      invoice_number VARCHAR(512) NOT NULL,
+      offline_invoice_number VARCHAR(512) NULL,
       type VARCHAR(32) NOT NULL,
       invoice_category VARCHAR(32) NULL,
+      numbering_type VARCHAR(32) NULL,
       print_format VARCHAR(16) NULL,
       collection_status VARCHAR(24) NULL,
       collected_amount DECIMAL(14,3) NULL,
@@ -484,7 +486,8 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       created_at VARCHAR(40) NOT NULL,
       INDEX idx_invoices_tenant_shift (tenant_id, shift_id),
       INDEX idx_invoices_tenant_branch_date (tenant_id, branch_id, created_at),
-      INDEX idx_invoices_branch_date (branch_id, created_at)
+      INDEX idx_invoices_branch_date (branch_id, created_at),
+      INDEX idx_invoices_tenant_num (tenant_id, numbering_type, invoice_number(128))
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
     `CREATE TABLE IF NOT EXISTS \`${p}purchases\` (
@@ -495,7 +498,7 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       warehouse_name VARCHAR(255) NULL,
       supplier_id VARCHAR(80) NOT NULL,
       supplier_name VARCHAR(255) NOT NULL,
-      reference_no VARCHAR(100) NOT NULL,
+      reference_no VARCHAR(512) NOT NULL,
       type VARCHAR(32) NOT NULL,
       total_amount DECIMAL(14,3) NOT NULL DEFAULT 0,
       paid_amount DECIMAL(14,3) NOT NULL DEFAULT 0,
@@ -504,7 +507,8 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       user_name VARCHAR(255) NOT NULL,
       created_at VARCHAR(40) NOT NULL,
       INDEX idx_purchases_tenant (tenant_id),
-      INDEX idx_purchases_supplier (supplier_id)
+      INDEX idx_purchases_supplier (supplier_id),
+      INDEX idx_purchases_tenant_ref (tenant_id, type, reference_no(128))
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
     `CREATE TABLE IF NOT EXISTS \`${p}warehouse_invoices\` (
@@ -516,7 +520,7 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       target_branch_id VARCHAR(80) NULL,
       target_warehouse_id VARCHAR(80) NULL,
       target_warehouse_name VARCHAR(255) NULL,
-      reference_no VARCHAR(100) NOT NULL,
+      reference_no VARCHAR(512) NOT NULL,
       type VARCHAR(40) NOT NULL,
       notes TEXT NULL,
       total_cost_impact DECIMAL(14,3) NOT NULL DEFAULT 0,
@@ -867,6 +871,14 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       INDEX idx_serial_records_tenant_variant (tenant_id, branch_id, variant_id, status),
       INDEX idx_serial_records_lookup (tenant_id, serial_number)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}invoice_number_sequences\` (
+      tenant_id VARCHAR(80) NOT NULL,
+      invoice_type VARCHAR(32) NOT NULL,
+      last_number VARCHAR(512) NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      PRIMARY KEY (tenant_id, invoice_type)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   ];
 }
 
@@ -907,6 +919,51 @@ async function ensureColumn(
   if (!Array.isArray(rows) || rows.length === 0) {
     await connOrPool.query(`ALTER TABLE \`${tableName}\` ADD COLUMN ${colDefinitionSql}`);
   }
+}
+
+async function ensureStringColumnMinWidth(
+  connOrPool: Connection | Pool | PoolConnection,
+  tableName: string,
+  colName: string,
+  minWidth: number,
+  nullable: boolean
+): Promise<void> {
+  if (!SAFE_IDENTIFIER_RE.test(tableName) || !SAFE_IDENTIFIER_RE.test(colName)) {
+    throw new Error(`Unsafe SQL identifier blocked: ${tableName}.${colName}`);
+  }
+  const [rows] = await connOrPool.query(`SHOW COLUMNS FROM \`${tableName}\` LIKE ?`, [colName]);
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const col = rows[0] as { Type?: string };
+  const typeLower = String(col.Type || '').toLowerCase();
+  const varcharMatch = /varchar\((\d+)\)/.exec(typeLower);
+  const currentWidth = varcharMatch ? Number(varcharMatch[1]) : 0;
+  const needsModify =
+    typeLower.includes('int') ||
+    typeLower.includes('decimal') ||
+    typeLower.includes('float') ||
+    typeLower.includes('double') ||
+    (varcharMatch && currentWidth < minWidth);
+  if (needsModify) {
+    await connOrPool.query(
+      `ALTER TABLE \`${tableName}\` MODIFY COLUMN \`${colName}\` VARCHAR(${minWidth}) ${nullable ? 'NULL' : 'NOT NULL'}`
+    );
+  }
+}
+
+async function ensureInvoiceNumberUniqueIndex(
+  connOrPool: Connection | Pool | PoolConnection,
+  p: string
+): Promise<void> {
+  const tableName = `${p}invoices`;
+  const [idxRows] = await connOrPool.query(`SHOW INDEX FROM \`${tableName}\` WHERE Key_name = 'uq_invoices_tenant_type_num'`);
+  if (Array.isArray(idxRows) && idxRows.length > 0) return;
+  const [dupRows] = await connOrPool.query(
+    `SELECT tenant_id FROM \`${tableName}\` WHERE numbering_type IS NOT NULL GROUP BY tenant_id, numbering_type, invoice_number HAVING COUNT(*) > 1 LIMIT 1`
+  );
+  if (Array.isArray(dupRows) && dupRows.length > 0) return;
+  await connOrPool.query(
+    `CREATE UNIQUE INDEX uq_invoices_tenant_type_num ON \`${tableName}\` (tenant_id, numbering_type, invoice_number(128))`
+  ).catch(() => {});
 }
 
 export async function ensureMysqlSchema(
@@ -1016,6 +1073,15 @@ export async function ensureMysqlSchema(
   await ensureColumn(connOrPool, `${p}store_delivery_zones`, 'governorate', 'governorate VARCHAR(120) NULL');
   await ensureColumn(connOrPool, `${p}store_delivery_zones`, 'district', 'district VARCHAR(120) NULL');
   await ensureColumn(connOrPool, `${p}store_delivery_zones`, 'village', 'village VARCHAR(120) NULL');
+
+  // P5-1: Non-destructive widening of invoice / purchase numbers to VARCHAR(512) + numbering_type index
+  await ensureColumn(connOrPool, `${p}invoices`, 'numbering_type', 'numbering_type VARCHAR(32) NULL');
+  await ensureStringColumnMinWidth(connOrPool, `${p}invoices`, 'invoice_number', 512, false);
+  await ensureStringColumnMinWidth(connOrPool, `${p}invoices`, 'offline_invoice_number', 512, true);
+  await ensureStringColumnMinWidth(connOrPool, `${p}purchases`, 'reference_no', 512, false);
+  await ensureStringColumnMinWidth(connOrPool, `${p}warehouse_invoices`, 'reference_no', 512, false);
+  await ensureStringColumnMinWidth(connOrPool, `${p}accounting_vouchers`, 'voucher_number', 512, false);
+  await ensureInvoiceNumberUniqueIndex(connOrPool, p);
 
   migratedSchemaPrefixes.add(cacheId);
 }
@@ -1163,6 +1229,7 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       purchaseOrderRows,
       productBatchRows,
       serialRecordRows,
+      invoiceSeqRows,
     ] = await Promise.all([
       queryRows('branches'),
       queryRows('warehouses'),
@@ -1204,6 +1271,7 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       queryRows('purchase_orders'),
       queryRows('product_batches'),
       queryRows('serial_records'),
+      queryRows('invoice_number_sequences'),
     ]);
 
     const coaByTenant = new Map<string, ChartAccountNode[]>();
@@ -1682,6 +1750,20 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       purchaseOrders: purchaseOrderRows.map((r) => safeParseJson(String(r.po_json || '{}'), {})),
       productBatches: productBatchRows.map((r) => safeParseJson(String(r.batch_json || '{}'), {})),
       serialRecords: serialRecordRows.map((r) => safeParseJson(String(r.serial_json || '{}'), {})),
+      invoiceNumberSequences: (() => {
+        const seqMap: Record<string, Record<string, { lastNumber: string; updatedAt: string }>> = {};
+        for (const r of invoiceSeqRows) {
+          const tId = String(r.tenant_id || '');
+          const iType = String(r.invoice_type || '');
+          if (!tId || !iType) continue;
+          if (!seqMap[tId]) seqMap[tId] = {};
+          seqMap[tId][iType] = {
+            lastNumber: String(r.last_number || '0'),
+            updatedAt: String(r.updated_at || ''),
+          };
+        }
+        return seqMap;
+      })(),
       processedIdempotencyKeys: idemRow ? safeParseJson(String(idemRow.payload), {}) : {},
       activeSessions,
     };
@@ -2134,6 +2216,7 @@ export async function saveStateToMysql(
         'offline_invoice_number',
         'type',
         'invoice_category',
+        'numbering_type',
         'print_format',
         'collection_status',
         'collected_amount',
@@ -2162,7 +2245,16 @@ export async function saveStateToMysql(
         'device_id',
         'created_at',
       ],
-      snapshot.invoices.map((inv) => [
+      snapshot.invoices.map((inv) => {
+        const invNumType =
+          inv.type === 'return'
+            ? 'return'
+            : inv.invoiceCategory === 'credit'
+            ? 'credit'
+            : inv.invoiceCategory === 'cash_under_collection'
+            ? 'cash_collection'
+            : 'cash';
+        return [
         inv.id,
         inv.uuid || inv.id,
         inv.tenantId,
@@ -2181,6 +2273,7 @@ export async function saveStateToMysql(
         inv.offlineInvoiceNumber ?? null,
         inv.type,
         inv.invoiceCategory ?? null,
+        invNumType,
         inv.printFormat ?? null,
         inv.collectionStatus ?? null,
         inv.collectedAmount ?? null,
@@ -2208,7 +2301,8 @@ export async function saveStateToMysql(
         inv.syncStatus || 'synced',
         inv.deviceId || '',
         inv.createdAt,
-      ]),
+      ];
+      }),
       [
         'uuid = VALUES(uuid)',
         'tenant_id = VALUES(tenant_id)',
@@ -2227,6 +2321,7 @@ export async function saveStateToMysql(
         'offline_invoice_number = VALUES(offline_invoice_number)',
         'type = VALUES(type)',
         'invoice_category = VALUES(invoice_category)',
+        'numbering_type = VALUES(numbering_type)',
         'print_format = VALUES(print_format)',
         'collection_status = VALUES(collection_status)',
         'collected_amount = VALUES(collected_amount)',
@@ -3220,7 +3315,100 @@ export async function saveStateToMysql(
       serialRecords.filter((sr) => Boolean(sr && sr.id)).map((sr) => String(sr.id))
     );
 
+    // 39. Invoice Number Sequences (per-tenant per-type unlimited sequence tracking)
+    const seqRowsToWrite: unknown[][] = [];
+    for (const [tId, typeMap] of Object.entries(snapshot.invoiceNumberSequences || {})) {
+      if (!tId || !typeMap || typeof typeMap !== 'object') continue;
+      for (const [iType, rec] of Object.entries(typeMap)) {
+        if (!iType || !rec || typeof rec !== 'object') continue;
+        seqRowsToWrite.push([tId, iType, String(rec.lastNumber || '0'), String(rec.updatedAt || nowIso)]);
+      }
+    }
+    if (seqRowsToWrite.length > 0) {
+      await upsertChunks(
+        conn,
+        `${p}invoice_number_sequences`,
+        ['tenant_id', 'invoice_type', 'last_number', 'updated_at'],
+        seqRowsToWrite,
+        ['last_number = VALUES(last_number)', 'updated_at = VALUES(updated_at)']
+      );
+    }
+
     await conn.commit();
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+export async function allocateNextInvoiceNumberMysql(
+  cfg: MysqlConnectionConfig,
+  params: {
+    tenantId: string;
+    invoiceType: string;
+    startDigits: string;
+    prefix: string;
+    suffix: string;
+    padding: number;
+    compareDigits: (a: string, b: string) => -1 | 0 | 1;
+    incrementDigits: (a: string) => string;
+    formatNumber: (digits: string) => string;
+  }
+): Promise<{ digits: string; formatted: string; updatedAt: string }> {
+  const p = sanitizePrefix(cfg.prefix);
+  const pool = await getMysqlPool(cfg);
+  const schemaKey = `${cfg.host}:${cfg.port}/${cfg.database}`;
+  await ensureMysqlSchema(pool, p, schemaKey);
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [rows] = await conn.query(
+      `SELECT last_number FROM \`${p}invoice_number_sequences\` WHERE tenant_id = ? AND invoice_type = ? FOR UPDATE`,
+      [params.tenantId, params.invoiceType]
+    );
+    const existingRow =
+      Array.isArray(rows) && rows.length > 0 ? (rows[0] as { last_number?: string }) : null;
+    const lastNum =
+      existingRow?.last_number && /^\d+$/.test(String(existingRow.last_number))
+        ? String(existingRow.last_number)
+        : null;
+
+    let candidateDigits =
+      !lastNum || params.compareDigits(params.startDigits, lastNum) > 0
+        ? params.startDigits
+        : params.incrementDigits(lastNum);
+    let formatted = params.formatNumber(candidateDigits);
+
+    const isPurchaseType =
+      params.invoiceType === 'purchase' || params.invoiceType === 'purchase_return';
+
+    for (let guard = 0; guard < 10000; guard += 1) {
+      const [dupRows] = isPurchaseType
+        ? await conn.query(
+            `SELECT id FROM \`${p}purchases\` WHERE tenant_id = ? AND type = ? AND reference_no = ? LIMIT 1`,
+            [params.tenantId, params.invoiceType, formatted]
+          )
+        : await conn.query(
+            `SELECT id FROM \`${p}invoices\` WHERE tenant_id = ? AND invoice_number = ? LIMIT 1`,
+            [params.tenantId, formatted]
+          );
+      if (!Array.isArray(dupRows) || dupRows.length === 0) break;
+      candidateDigits = params.incrementDigits(candidateDigits);
+      formatted = params.formatNumber(candidateDigits);
+    }
+
+    const updatedAt = new Date().toISOString();
+    await conn.query(
+      `INSERT INTO \`${p}invoice_number_sequences\` (tenant_id, invoice_type, last_number, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE last_number = VALUES(last_number), updated_at = VALUES(updated_at)`,
+      [params.tenantId, params.invoiceType, candidateDigits, updatedAt]
+    );
+    await conn.commit();
+    return { digits: candidateDigits, formatted, updatedAt };
   } catch (err) {
     await conn.rollback().catch(() => {});
     throw err;

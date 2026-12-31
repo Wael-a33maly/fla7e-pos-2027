@@ -31,7 +31,7 @@ import {
   resolveEffectivePrintFormat,
 } from '../services/printTemplates';
 import { formatDateEn, formatTimeEn } from '../utils/formatters';
-import { getNextSequentialInvoiceNumber } from '../utils/safeMath';
+import { buildConfiguredOrSequentialInvoiceNumber } from '../utils/safeMath';
 import { numberToArabicTafqeet } from '../utils/tafqeetAr';
 import {
   getVariantWarehouseStock,
@@ -282,7 +282,7 @@ export const SalesInvoiceView: React.FC = () => {
     }
   };
 
-  // Next sequential invoice number (matches POS exactly)
+  // Next sequential invoice number (respects invoiceNumbering settings or falls back to branch sequence)
   const nextInvoiceNumberPreview = useMemo(() => {
     const branchPrefix = (currentBranch.code || 'BR').split('-')[0];
     const isDualOffline =
@@ -291,12 +291,16 @@ export const SalesInvoiceView: React.FC = () => {
       .filter((i) => i.branchId === currentBranch.id)
       .flatMap((i) => [i.invoiceNumber, i.offlineInvoiceNumber || ''])
       .filter(Boolean);
-    return getNextSequentialInvoiceNumber(
+    return buildConfiguredOrSequentialInvoiceNumber({
+      tenantSettings: currentTenant.settings,
+      type: 'sale',
+      invoiceCategory,
       branchPrefix,
       existingBranchNums,
-      isDualOffline
-    );
-  }, [currentBranch.code, currentBranch.id, currentTenant.settings.offlineSingleInvoiceNumber, invoices, isOnline]);
+      existingAllNums: invoices.map((i) => i.invoiceNumber),
+      isOfflineDual: isDualOffline,
+    }).invoiceNumber;
+  }, [currentBranch.code, currentBranch.id, currentTenant.settings, invoiceCategory, invoices, isOnline]);
 
   // Product scan options
   const scanOptions: ProductScanOption[] = useMemo(() => {
@@ -623,11 +627,15 @@ export const SalesInvoiceView: React.FC = () => {
       .filter((i) => i.branchId === currentBranch.id)
       .flatMap((i) => [i.invoiceNumber, i.offlineInvoiceNumber || ''])
       .filter(Boolean);
-    const invNum = getNextSequentialInvoiceNumber(
+    const { invoiceNumber: invNum, isConfiguredRule } = buildConfiguredOrSequentialInvoiceNumber({
+      tenantSettings: currentTenant.settings,
+      type: 'sale',
+      invoiceCategory,
       branchPrefix,
       existingBranchNums,
-      isDualOffline
-    );
+      existingAllNums: invoices.map((i) => i.invoiceNumber),
+      isOfflineDual: isDualOffline,
+    });
 
     const paidNonCredit = payments
       .filter(
@@ -651,6 +659,7 @@ export const SalesInvoiceView: React.FC = () => {
         salesRepId: repObj?.id || effectiveRepId || undefined,
         salesRepName: repObj?.name || selectedCustomer?.salesRepName || undefined,
         invoiceNumber: invNum,
+        autoAssignNumber: isConfiguredRule,
         ...(isDualOffline ? { offlineInvoiceNumber: invNum } : {}),
         invoiceDate,
         type: 'sale',

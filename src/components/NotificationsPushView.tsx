@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
   CheckCheck,
   KeyRound,
+  RefreshCw,
   Search,
   Send,
   ShieldAlert,
@@ -12,6 +13,39 @@ import {
 import { usePos } from '../context/PosContext';
 import { NotificationEventType } from '../types/pos';
 import { formatDateTimeEn } from '../utils/formatters';
+
+interface ServerPushRule {
+  id: string;
+  eventKey: string;
+  label: string;
+  enabled: boolean;
+  targetRoles: string[];
+  targetBranches: string[];
+  conditions: Record<string, number | string | boolean>;
+  createdAt: string;
+}
+
+interface ServerPushLog {
+  id: string;
+  eventKey: string;
+  branchId: string | null;
+  sentAt: string;
+  error: string | null;
+  payload: Record<string, unknown>;
+}
+
+interface ServerPushAdminState {
+  vapid: { configured: boolean; publicKey: string; generatedAt: string | null };
+  rules: ServerPushRule[];
+  stats: {
+    totalSubscriptions: number;
+    activeSubscriptions: number;
+    revokedSubscriptions: number;
+    totalLogs: number;
+    enabledRules: number;
+  };
+  logs: ServerPushLog[];
+}
 
 type NotifFilter = 'all' | 'unread' | 'security' | 'sales' | 'warehouse';
 
@@ -24,6 +58,7 @@ function getNotificationCategory(type: NotificationEventType): Exclude<NotifFilt
 export const NotificationsPushView: React.FC = () => {
   const {
     currentTenant,
+    currentUser,
     currentBranch,
     isSuperAdmin,
     pushPermission,
@@ -49,6 +84,98 @@ export const NotificationsPushView: React.FC = () => {
   const [search, setSearch] = useState('');
   const [testTitle, setTestTitle] = useState('تنبيه تجريبي من النظام');
   const [testBody, setTestBody] = useState('تم التحقق من وصول الإشعارات الفورية بنجاح.');
+  const [adminPush, setAdminPush] = useState<ServerPushAdminState | null>(null);
+  const [vapidBusy, setVapidBusy] = useState(false);
+  const [vapidNotice, setVapidNotice] = useState<string>('');
+  const [showVapidConfirm, setShowVapidConfirm] = useState(false);
+
+  const authHeaders = useCallback((): Record<string, string> => {
+    const sid = localStorage.getItem('mizan_session_id') || '';
+    return {
+      'Content-Type': 'application/json',
+      'X-Tenant-ID': currentTenant.id,
+      ...(currentUser?.id && sid ? { 'X-User-ID': currentUser.id, 'X-Session-ID': sid } : {}),
+    };
+  }, [currentTenant.id, currentUser?.id]);
+
+  const loadAdminPush = useCallback(async () => {
+    if (!canManage) return;
+    try {
+      const res = await fetch('/api/v1/admin/push', { headers: authHeaders() });
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json?.success) {
+        setAdminPush({
+          vapid: json.vapid,
+          rules: json.rules || [],
+          stats: json.stats,
+          logs: json.logs || [],
+        });
+      }
+    } catch {
+      // ignore offline
+    }
+  }, [authHeaders, canManage]);
+
+  useEffect(() => {
+    void loadAdminPush();
+  }, [loadAdminPush]);
+
+  const handleGenerateVapid = async () => {
+    setVapidBusy(true);
+    setVapidNotice('');
+    try {
+      const res = await fetch('/api/v1/push/vapid/generate', {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        setVapidNotice(
+          `تم توليد مفاتيح VAPID جديدة بنجاح (تم إلغاء ${json.revokedSubscriptionsCount || 0} اشتراك سابق).`
+        );
+        setShowVapidConfirm(false);
+        await loadAdminPush();
+      } else {
+        setVapidNotice(json.message || 'تعذر توليد مفاتيح VAPID.');
+      }
+    } catch {
+      setVapidNotice('تعذر الاتصال بالخادم.');
+    } finally {
+      setVapidBusy(false);
+    }
+  };
+
+  const handleToggleServerRule = async (eventKey: string) => {
+    if (!adminPush) return;
+    const nextRules = adminPush.rules.map((r) =>
+      r.eventKey === eventKey ? { ...r, enabled: !r.enabled } : r
+    );
+    setAdminPush({ ...adminPush, rules: nextRules });
+    try {
+      await fetch('/api/v1/admin/push/rules', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({ rules: nextRules }),
+      });
+    } catch {
+      // keep optimistic state
+    }
+  };
+
+  const handleSendServerTestPush = async () => {
+    triggerNotification('app.update', testTitle, testBody, 'notifications');
+    try {
+      await fetch('/api/v1/push/test', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ title: testTitle, body: testBody, url: '/notifications' }),
+      });
+      await loadAdminPush();
+    } catch {
+      // offline fallback already triggered locally
+    }
+  };
 
   const scopedNotifications = useMemo(
     () =>
@@ -332,28 +459,85 @@ export const NotificationsPushView: React.FC = () => {
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
-              <div className="flex items-center gap-2 font-bold text-sm">
-                <KeyRound className="w-4 h-4 text-teal-700" />
-                <span>مفاتيح VAPID الخاصة بـ: {currentTenant.name}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-sm">
+                  <KeyRound className="w-4 h-4 text-teal-700" />
+                  <span>مفاتيح VAPID الخاصة بـ: {currentTenant.name}</span>
+                </div>
+                {isSuperAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setShowVapidConfirm((v) => !v)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-700 text-white text-[11px] font-bold hover:opacity-90"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>توليد VAPID</span>
+                  </button>
+                )}
               </div>
+              {showVapidConfirm && isSuperAdmin && (
+                <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2 text-amber-900 dark:text-amber-200">
+                  <p className="font-semibold">
+                    تحذير: توليد مفاتيح جديدة سيُبطل جميع اشتراكات الإشعارات الحالية ويتطلب إعادة الاشتراك من الأجهزة.
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={vapidBusy}
+                      onClick={() => void handleGenerateVapid()}
+                      className="px-3 py-1.5 rounded-lg bg-amber-700 text-white font-bold text-[11px] hover:bg-amber-800 disabled:opacity-50"
+                    >
+                      {vapidBusy ? 'جاري التوليد...' : 'تأكيد توليد المفاتيح'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowVapidConfirm(false)}
+                      className="px-3 py-1.5 rounded-lg border border-amber-400 text-[11px] font-semibold"
+                    >
+                      إلغاء
+                    </button>
+                  </div>
+                </div>
+              )}
+              {vapidNotice && (
+                <div className="rounded-lg bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 px-3 py-2 text-teal-800 dark:text-teal-200">
+                  {vapidNotice}
+                </div>
+              )}
               <div>
                 <label className="block text-slate-500 mb-1">VAPID Public Key</label>
                 <div
                   dir="ltr"
                   className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 font-mono-tabular text-[11px] break-all border border-slate-200 dark:border-slate-800"
                 >
-                  {currentTenant.vapidPublicKey}
+                  {adminPush?.vapid.publicKey || currentTenant.vapidPublicKey || 'لم يتم التوليد بعد'}
                 </div>
               </div>
               <div>
-                <label className="block text-slate-500 mb-1">VAPID Private Key (محفوظ مشفراً)</label>
+                <label className="block text-slate-500 mb-1">VAPID Private Key (محفوظ مشفراً AES-256-GCM)</label>
                 <div
                   dir="ltr"
                   className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 font-mono-tabular text-[11px] border border-slate-200 dark:border-slate-800"
                 >
-                  {currentTenant.vapidPrivateKeyMasked}
+                  {adminPush?.vapid.configured ? 'encrypted:aes-256-gcm:••••••••••••' : currentTenant.vapidPrivateKeyMasked}
                 </div>
               </div>
+              {adminPush?.stats && (
+                <div className="grid grid-cols-3 gap-2 pt-1 text-center tabular-nums">
+                  <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 p-2">
+                    <div className="text-[11px] text-slate-500">اشتراكات نشطة</div>
+                    <div className="text-sm font-bold">{adminPush.stats.activeSubscriptions}</div>
+                  </div>
+                  <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 p-2">
+                    <div className="text-[11px] text-slate-500">قواعد مفعّلة</div>
+                    <div className="text-sm font-bold">{adminPush.stats.enabledRules}</div>
+                  </div>
+                  <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 p-2">
+                    <div className="text-[11px] text-slate-500">سجل الإرسال</div>
+                    <div className="text-sm font-bold">{adminPush.stats.totalLogs}</div>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
@@ -371,14 +555,49 @@ export const NotificationsPushView: React.FC = () => {
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               />
               <button
-                onClick={() => triggerNotification('app.update', testTitle, testBody, 'notifications')}
+                onClick={() => void handleSendServerTestPush()}
                 className="w-full py-2.5 rounded-xl bg-slate-900 dark:bg-slate-700 text-white font-bold flex items-center justify-center gap-1.5"
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>إطلاق الإشعار الآن</span>
               </button>
+              {adminPush?.rules && adminPush.rules.length > 0 && (
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5 max-h-40 overflow-y-auto">
+                  <div className="font-bold text-[11px] text-slate-500">محرك قواعد الإشعارات على الخادم ({adminPush.rules.length})</div>
+                  {adminPush.rules.map((r) => (
+                    <label key={r.eventKey} className="flex items-center justify-between gap-2 py-1 cursor-pointer">
+                      <span className="truncate">{r.label}</span>
+                      <input
+                        type="checkbox"
+                        checked={r.enabled}
+                        onChange={() => void handleToggleServerRule(r.eventKey)}
+                        className="w-3.5 h-3.5 accent-teal-700"
+                      />
+                    </label>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
+
+          {adminPush && adminPush.logs.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden text-xs">
+              <div className="p-4 border-b border-slate-200 dark:border-slate-800 font-bold text-sm">
+                سجل إرسال الإشعارات الفورية (الخادم)
+              </div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-60 overflow-y-auto">
+                {adminPush.logs.slice(0, 15).map((l) => (
+                  <div key={l.id} className="px-4 py-2.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate">{String(l.payload?.title || l.eventKey)}</div>
+                      <div className="text-[11px] text-slate-400 font-mono-tabular">{l.eventKey}</div>
+                    </div>
+                    <div className="text-[11px] text-slate-400 tabular-nums shrink-0">{formatDateTimeEn(l.sentAt)}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </>
       )}
     </div>

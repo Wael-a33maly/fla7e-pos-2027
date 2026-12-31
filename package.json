@@ -19,7 +19,12 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:security": "node tests/security.mjs"
+    "test:security": "node tests/security.mjs",
+    "test:load": "node scripts/run-load-test.mjs all after",
+    "test:load:sales": "node scripts/run-load-test.mjs sales after",
+    "test:load:sync": "node scripts/run-load-test.mjs sync after",
+    "api:docs": "tsx scripts/generate-api-docs.mjs",
+    "vapid:generate": "node scripts/generate-vapid.mjs"
   },
   "dependencies": {
     "@zxing/browser": "^0.2.1",

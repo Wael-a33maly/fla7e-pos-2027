@@ -295,6 +295,7 @@ export interface TenantSettings {
   uiTheme?: UiThemeConfig;
   posFavoriteVariantIdsByBranch?: Record<string, string[]>;
   posShowQuickShortcuts?: boolean;
+  pwaInstallPromptEnabled?: boolean;
 }
 
 export type UiThemeStyle = 'ios27_glass' | 'sharp_erp';

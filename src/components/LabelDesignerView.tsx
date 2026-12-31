@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { downloadBarTenderFile } from '../utils/bartenderExport';
 import {
   generateEPL,
   generateEscPos,
@@ -786,6 +787,24 @@ export const LabelDesignerView: React.FC = () => {
                 </option>
               ))}
             </select>
+            <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px] font-bold">
+              <span className="px-2 py-2 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-l border-slate-200 dark:border-slate-700">
+                تصدير لـ BarTender
+              </span>
+              {(['csv', 'xml', 'json'] as const).map((fmt) => (
+                <button
+                  key={fmt}
+                  type="button"
+                  onClick={() => {
+                    const count = downloadBarTenderFile(fmt, products, categories, currentBranch.id);
+                    notifyToast('success', `تم تصدير ${count} ملصق بصيغة ${fmt.toUpperCase()} لبرنامج BarTender`);
+                  }}
+                  className="px-2.5 py-2 uppercase hover:bg-teal-50 dark:hover:bg-teal-950/40 text-teal-700 dark:text-teal-300 border-l last:border-l-0 border-slate-200 dark:border-slate-700"
+                >
+                  {fmt}
+                </button>
+              ))}
+            </div>
 
             {canDesignLabels && (
               <>

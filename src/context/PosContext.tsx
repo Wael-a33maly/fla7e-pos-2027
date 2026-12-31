@@ -11,6 +11,11 @@ import { DEFAULT_ROLE_TEMPLATES, ROLE_PERMISSIONS, hasPermission } from '../serv
 import { enqueueOfflineOperation, getPendingSyncItems, processSyncQueue } from '../services/syncEngine';
 import { mergeInvoicePrintTemplates, resolveInvoiceCategory } from '../services/printTemplates';
 import { evaluateShiftCloseSyncGuard, SYNC_MANUAL_DEBOUNCE_MS } from '../utils/syncUiHelpers';
+import {
+  SW_BG_SYNC_FLUSH_EVENT,
+  SW_NOTIFICATION_CLICK_EVENT,
+  SW_UPDATE_EVENT,
+} from '../services/pwaService';
 import { classifyPaymentMethodType, mergeChartOfAccounts } from '../utils/accountingEngine';
 import {
   canUserAccessAccountSecurity,
@@ -815,8 +820,19 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const toggleDarkMode = useCallback(() => setDarkMode((d) => !d), []);
 
-  // Listen for Service Worker updates if registered
+  // Listen for Service Worker updates & messaging events
   useEffect(() => {
+    const onUpdate = () => setSwUpdateAvailable(true);
+    const onNotifClick = (e: Event) => {
+      const link = String((e as CustomEvent<{ deepLink?: string }>).detail?.deepLink || '');
+      if (link.includes('notifications')) setActiveTab('notifications');
+      else if (link.includes('shifts') || link.includes('sales/invoice')) setActiveTab('invoices');
+      else if (link.includes('reports/stock')) setActiveTab('inventory_report');
+      else if (link.includes('purchases')) setActiveTab('purchases');
+      else if (link.includes('tab=pos')) setActiveTab('pos');
+    };
+    window.addEventListener(SW_UPDATE_EVENT, onUpdate);
+    window.addEventListener(SW_NOTIFICATION_CLICK_EVENT, onNotifClick);
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.getRegistration().then((reg) => {
         if (!reg) return;
@@ -831,7 +847,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       }).catch(() => {});
     }
-  }, []);
+    return () => {
+      window.removeEventListener(SW_UPDATE_EVENT, onUpdate);
+      window.removeEventListener(SW_NOTIFICATION_CLICK_EVENT, onNotifClick);
+    };
+  }, [setActiveTab]);
 
   const applySwUpdate = useCallback(() => {
     if ('serviceWorker' in navigator) {
@@ -2705,13 +2725,18 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const onQueueChanged = () => {
       void refreshSyncQueue(currentTenant.id);
     };
+    const onBgSyncFlush = () => {
+      void triggerManualSync({ bypassDebounce: true });
+    };
     window.addEventListener('mizan:sync-queue-changed', onQueueChanged);
     window.addEventListener('focus', onQueueChanged);
+    window.addEventListener(SW_BG_SYNC_FLUSH_EVENT, onBgSyncFlush);
     return () => {
       window.removeEventListener('mizan:sync-queue-changed', onQueueChanged);
       window.removeEventListener('focus', onQueueChanged);
+      window.removeEventListener(SW_BG_SYNC_FLUSH_EVENT, onBgSyncFlush);
     };
-  }, [currentTenant.id, refreshSyncQueue]);
+  }, [currentTenant.id, refreshSyncQueue, triggerManualSync]);
 
   // Reset backoff immediately when connectivity transitions from offline -> online
   useEffect(() => {

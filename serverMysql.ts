@@ -879,6 +879,87 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       updated_at VARCHAR(40) NOT NULL,
       PRIMARY KEY (tenant_id, invoice_type)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}app_settings\` (
+      tenant_id VARCHAR(80) NOT NULL,
+      setting_key VARCHAR(120) NOT NULL,
+      setting_value_enc LONGTEXT NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      PRIMARY KEY (tenant_id, setting_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}p6_push_subscriptions\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      user_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NULL,
+      endpoint VARCHAR(1024) NOT NULL,
+      p256dh VARCHAR(255) NOT NULL,
+      auth_secret VARCHAR(255) NOT NULL,
+      user_agent VARCHAR(255) NULL,
+      created_at VARCHAR(40) NOT NULL,
+      last_seen_at VARCHAR(40) NOT NULL,
+      revoked_at VARCHAR(40) NULL,
+      INDEX idx_p6_push_tenant_user (tenant_id, user_id, revoked_at),
+      INDEX idx_p6_push_tenant_branch (tenant_id, branch_id, revoked_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}p6_push_rules\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      event_key VARCHAR(64) NOT NULL,
+      label VARCHAR(160) NOT NULL,
+      enabled TINYINT(1) NOT NULL DEFAULT 1,
+      target_roles_json TEXT NOT NULL,
+      target_branches_json TEXT NOT NULL,
+      conditions_json TEXT NOT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      INDEX idx_p6_push_rules_event (event_key, enabled)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}notifications_log\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      tenant_id VARCHAR(80) NOT NULL,
+      user_id VARCHAR(80) NOT NULL,
+      branch_id VARCHAR(80) NULL,
+      event_key VARCHAR(64) NOT NULL,
+      payload_json LONGTEXT NOT NULL,
+      sent_at VARCHAR(40) NOT NULL,
+      error_text TEXT NULL,
+      INDEX idx_notif_log_tenant_branch_sent (tenant_id, branch_id, sent_at),
+      INDEX idx_notif_log_user_sent (user_id, sent_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}webhook_deliveries\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      webhook_id VARCHAR(80) NOT NULL,
+      tenant_id VARCHAR(80) NOT NULL,
+      event_key VARCHAR(64) NOT NULL,
+      payload_json LONGTEXT NOT NULL,
+      signature VARCHAR(255) NOT NULL,
+      attempt INT NOT NULL DEFAULT 1,
+      max_attempts INT NOT NULL DEFAULT 5,
+      status VARCHAR(24) NOT NULL DEFAULT 'pending',
+      next_retry_at VARCHAR(40) NULL,
+      http_status INT NULL,
+      last_error TEXT NULL,
+      created_at VARCHAR(40) NOT NULL,
+      updated_at VARCHAR(40) NOT NULL,
+      INDEX idx_wh_del_status_retry (status, next_retry_at),
+      INDEX idx_wh_del_tenant_created (tenant_id, created_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}webhook_dead_letters\` (
+      id VARCHAR(80) NOT NULL PRIMARY KEY,
+      delivery_id VARCHAR(80) NOT NULL,
+      webhook_id VARCHAR(80) NOT NULL,
+      tenant_id VARCHAR(80) NOT NULL,
+      event_key VARCHAR(64) NOT NULL,
+      payload_json LONGTEXT NOT NULL,
+      last_error TEXT NOT NULL,
+      attempts INT NOT NULL,
+      moved_at VARCHAR(40) NOT NULL,
+      INDEX idx_wh_dl_tenant_moved (tenant_id, moved_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
   ];
 }
 

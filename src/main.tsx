@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 import { applyUiThemeToDocument, readCachedUiTheme } from './utils/themeEngine';
+import { registerAppServiceWorker } from './services/pwaService';
 
 // Apply cached theme synchronously before first render to avoid any flash of unstyled colors
 const initialTheme = readCachedUiTheme();
@@ -18,5 +19,7 @@ const initialDark =
     : false;
 document.documentElement.classList.toggle('dark', initialDark);
 applyUiThemeToDocument(initialTheme, initialDark);
+
+void registerAppServiceWorker();
 
 createRoot(document.getElementById('root')!).render(<App />);

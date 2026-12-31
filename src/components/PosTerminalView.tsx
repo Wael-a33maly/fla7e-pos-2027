@@ -45,6 +45,7 @@ import { usePos } from '../context/PosContext';
 import { CascadingGeoPicker } from './ui/CascadingGeoPicker';
 import { PdfShareMenu } from './ui/PdfShareMenu';
 import { SyncStatusButton } from './SyncStatusButton';
+import { ConnectionIndicator } from './ConnectionIndicator';
 import { buildInvoiceShareText } from '../utils/shareDocument';
 import {
   getInvoiceCategoryLabel,
@@ -2410,7 +2411,8 @@ export const PosTerminalView: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <div className="hidden lg:block">
+            <div className="hidden lg:flex items-center gap-1.5">
+              <ConnectionIndicator />
               <SyncStatusButton />
             </div>
             <div className="hidden xl:flex items-center gap-3 text-xs text-slate-500 tabular-nums px-2">
@@ -2436,7 +2438,8 @@ export const PosTerminalView: React.FC = () => {
               <PosTooltip label={isFullscreen ? 'إنهاء الملء' : 'ملء الشاشة'} shortcut="Alt+F" align="left" />
             </button>
           </div>
-          <div className="lg:hidden shrink-0">
+          <div className="lg:hidden flex items-center gap-1 shrink-0">
+            <ConnectionIndicator compact />
             <SyncStatusButton compact />
           </div>
         </div>

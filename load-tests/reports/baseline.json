@@ -1,0 +1,73 @@
+{
+  "label": "baseline",
+  "mode": "all",
+  "runner": "node-fetch-benchmark (k6 binary not installed in container)",
+  "generatedAt": "2026-12-31T12:38:53.880Z",
+  "scenarios": [
+    {
+      "name": "products-list-cached",
+      "totalRequests": 80,
+      "concurrency": 10,
+      "avgMs": 18.15,
+      "p50Ms": 13.54,
+      "p95Ms": 54.74,
+      "p99Ms": 59.17,
+      "rps": 520.1,
+      "errors": 0,
+      "rateLimited": 0,
+      "errorRate": 0
+    },
+    {
+      "name": "products-search",
+      "totalRequests": 60,
+      "concurrency": 8,
+      "avgMs": 7,
+      "p50Ms": 7.11,
+      "p95Ms": 10.73,
+      "p99Ms": 13.26,
+      "rps": 1081.2,
+      "errors": 0,
+      "rateLimited": 0,
+      "errorRate": 0
+    },
+    {
+      "name": "bootstrap-public",
+      "totalRequests": 80,
+      "concurrency": 10,
+      "avgMs": 8.3,
+      "p50Ms": 7.95,
+      "p95Ms": 14.85,
+      "p99Ms": 16.2,
+      "rps": 1132.7,
+      "errors": 0,
+      "rateLimited": 0,
+      "errorRate": 0
+    },
+    {
+      "name": "sync-empty-batch",
+      "totalRequests": 10,
+      "concurrency": 4,
+      "avgMs": 13.41,
+      "p50Ms": 11.26,
+      "p95Ms": 20.25,
+      "p99Ms": 20.25,
+      "rps": 263.6,
+      "errors": 0,
+      "rateLimited": 0,
+      "errorRate": 0
+    },
+    {
+      "name": "ping-probe",
+      "totalRequests": 100,
+      "concurrency": 12,
+      "avgMs": 10.44,
+      "p50Ms": 10.27,
+      "p95Ms": 12.61,
+      "p99Ms": 15.55,
+      "rps": 1103.5,
+      "errors": 0,
+      "rateLimited": 0,
+      "errorRate": 0
+    }
+  ]
+}

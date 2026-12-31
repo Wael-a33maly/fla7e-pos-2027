@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
+## [P6] — 2026-12-31
+
+### P6-1 — PWA, Service Worker, Web Push (VAPID) & Background Sync
+- Added `public/manifest.webmanifest`, `public/offline.html`, vanilla JS `public/sw.js` (Cache-First, Network-First, SWR, push/actions/deep-links, `sync-state-patch`), `InstallPrompt`, `ConnectionIndicator`, and `src/services/pwaService.ts`.
+- Added `serverP6.ts` VAPID EC P-256 generator (AES-256-GCM encrypted private key at rest), 10-rule Notification Dispatcher, push subscription endpoints, `/api/v1/ping`, `/offline`, and CSP tightening (`worker-src 'self'`, FCM/Apple Push `connect-src`).
+- Added Super Admin VAPID rotation UI (with warning) and server rules/logs in `NotificationsPushView.tsx`.
+- Added `tests/p6_1.ts` (10/10 PASS).
+
+### P6-2 — Load Tests & Targeted Caching
+- Added k6 scenarios (`load-tests/*.js`) and Node.js benchmark runner (`scripts/run-load-test.mjs`) generating `baseline.json`, `after.json`, and `report.html`.
+- Added role-scoped 60s TTL read cache for `/api/v1/products` and `/api/v1/bootstrap/public` with automatic invalidation on writes.
+
+### P6-3 — Rate Limiting, HMAC Webhooks, OpenAPI 3.0.3 & Pruning
+- Added tiered rate limiters (`read` 300/m, `write` 60/m, `sync` 10/m) emitting `Retry-After` on `429` while preserving `login-session` limit (`20/m`).
+- Added HMAC-SHA256 signed Webhooks with SSRF guard, 10s timeout, backoff (`1m/5m/30m/2h/12h`), dead-letter queue, UI in `ApiWebhooksView.tsx`.
+- Added `/api/documentation` HTML viewer, updated `/api/v1/openapi.json` (OpenAPI 3.0.3), generated `docs/api/postman_collection.json`, and added 30-day idempotency/dead-letter pruning job + CLI script.
+- Added `tests/p6_3.ts` (8/8 PASS).
+
+### P6-4 — Dashboard Live Cards & SSE Stream
+- Added branch-scoped `GET /api/v1/dashboard/summary` and `GET /api/v1/dashboard/stream` (SSE).
+- Added `src/components/dashboard/LiveOperationsCards.tsx` inside `DashboardView.tsx` (open shifts, branch cards, period summary + CSV export, status cards, SSE with 10s polling fallback).
+- Added `tests/p6_4.ts` (4/4 PASS).
+
+### P6-5 — BarTender Export & Architecture Documentation
+- Added `src/utils/bartenderExport.ts` (CSV UTF-8 BOM, XML, JSON) and export buttons in `LabelDesignerView.tsx`.
+- Added architecture & API docs under `docs/architecture/` and `docs/api/README.md`.
+
 ## [P5] — 2026-12-31
 
 ### P5-1 — Unlimited Per-Tenant Per-Type Invoice Numbering

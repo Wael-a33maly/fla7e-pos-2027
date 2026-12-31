@@ -45,6 +45,7 @@ import { printDocument } from '../utils/print';
 import { computeTrendPercent } from '../utils/safeMath';
 import { buildScopedStorageKey, readStorageString, writeStorageString } from '../utils/storage';
 import { FONT_FAMILY_STACKS } from '../utils/themeEngine';
+import { LiveOperationsCards } from './dashboard/LiveOperationsCards';
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, Tooltip, Legend);
 
@@ -605,6 +606,8 @@ export const DashboardView: React.FC = () => {
           )}
         </div>
       </div>
+
+      <LiveOperationsCards />
 
       {/* Primary Executive KPI Cards (unified theme-aware tiles) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">

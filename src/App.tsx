@@ -10,6 +10,7 @@ import { readStorageString, writeStorageString } from './utils/storage';
 import { startContinuousOrderAlert } from './utils/storeHelpers';
 import { GlobalSearchableSelect } from './components/ui/GlobalSearchableSelect';
 import { FiscalYearSwitcherBar } from './components/accounting/FiscalYearSwitcherBar';
+import { InstallPrompt } from './components/InstallPrompt';
 
 // Route-level code splitting: keeps /store, /login, and initial workspace load fast
 const LoginModal = lazy(() =>
@@ -531,6 +532,7 @@ const WorkspaceShell: React.FC = () => {
           <GlobalCommandPalette open={commandOpen} onClose={() => setCommandOpen(false)} />
         </Suspense>
       )}
+      <InstallPrompt enabled={currentTenant.settings.pwaInstallPromptEnabled !== false} />
     </div>
   );
 };

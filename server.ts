@@ -73,6 +73,31 @@ import {
   saveStateToMysql,
   testMysqlConnection,
 } from './serverMysql';
+import {
+  DEFAULT_P6_PUSH_RULES,
+  NotificationLogEntity,
+  P6PushRuleEntity,
+  PushSubscriptionEntity,
+  VapidSettingsEntity,
+  WebhookConfigEntity,
+  WebhookDeadLetterEntity,
+  WebhookDeliveryEntity,
+  WEBHOOK_SUPPORTED_EVENTS,
+  buildOpenApiHtmlPage,
+  buildOpenApiSpec,
+  decryptSecret,
+  encryptSecret,
+  evaluatePushRuleMatch,
+  generateVapidKeyPair,
+  isSafeWebhookUrl,
+  pruneOldDeadLetters,
+  pruneOldIdempotencyKeys,
+  scheduleWebhookRetry,
+  signWebhookPayload,
+  ttlCacheGet,
+  ttlCacheInvalidatePrefix,
+  ttlCacheSet,
+} from './serverP6';
 
 dotenv.config();
 
@@ -214,6 +239,13 @@ interface PersistedStore extends AppSeedBundle {
   activeSessions: Record<string, ActiveUserSession>;
   stateRevisions?: Record<string, number>;
   invoiceNumberSequences?: Record<string, Record<string, { lastNumber: string; updatedAt: string }>>;
+  p6PushSubscriptions?: PushSubscriptionEntity[];
+  p6PushRules?: P6PushRuleEntity[];
+  p6NotificationsLog?: NotificationLogEntity[];
+  p6VapidSettings?: Record<string, VapidSettingsEntity>;
+  p6Webhooks?: WebhookConfigEntity[];
+  p6WebhookDeliveries?: WebhookDeliveryEntity[];
+  p6WebhookDeadLetters?: WebhookDeadLetterEntity[];
 }
 
 function resolveUserAuthMode(u: ServerUser): UserAuthMode {
@@ -593,6 +625,34 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
     parsed.serialRecords = [];
     storeDirty = true;
   }
+  if (!Array.isArray(parsed.p6PushSubscriptions)) {
+    parsed.p6PushSubscriptions = [];
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.p6PushRules) || parsed.p6PushRules.length === 0) {
+    parsed.p6PushRules = structuredClone(DEFAULT_P6_PUSH_RULES);
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.p6NotificationsLog)) {
+    parsed.p6NotificationsLog = [];
+    storeDirty = true;
+  }
+  if (!parsed.p6VapidSettings || typeof parsed.p6VapidSettings !== 'object' || Array.isArray(parsed.p6VapidSettings)) {
+    parsed.p6VapidSettings = {};
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.p6Webhooks)) {
+    parsed.p6Webhooks = [];
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.p6WebhookDeliveries)) {
+    parsed.p6WebhookDeliveries = [];
+    storeDirty = true;
+  }
+  if (!Array.isArray(parsed.p6WebhookDeadLetters)) {
+    parsed.p6WebhookDeadLetters = [];
+    storeDirty = true;
+  }
   const primaryTenant = parsed.tenants?.[0];
   if (primaryTenant) {
     if (!parsed.storeSettings || typeof parsed.storeSettings !== 'object') {
@@ -921,6 +981,8 @@ function flushMysqlSyncQueue() {
 }
 
 function saveStore(extra?: { installLockJson?: string; adminPasswordSha256?: string }) {
+  ttlCacheInvalidatePrefix('products:');
+  ttlCacheInvalidatePrefix('bootstrap_public:');
   const payloadJson = JSON.stringify(db, null, 2);
   try {
     if (!fs.existsSync(DATA_DIR)) {
@@ -1151,30 +1213,39 @@ function toSafeUserSummary(user: ServerUser) {
   };
 }
 
-function rateLimiter(req: Request, res: Response, next: NextFunction) {
-  const caller = getVerifiedCaller(req);
-  const key = caller.ok ? `user:${caller.user.id}` : `ip:${req.ip || 'anon'}`;
-  const now = Date.now();
-  const limit = 300;
-  let bucket = rateBuckets.get(key);
-  if (!bucket || bucket.resetAt < now) {
-    bucket = { count: 0, resetAt: now + 60_000 };
-  }
-  bucket.count += 1;
-  rateBuckets.set(key, bucket);
+function makeTieredRateLimiter(tier: string, limit: number) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const caller = getVerifiedCaller(req);
+    const key = caller.ok ? `${tier}:user:${caller.user.id}` : `${tier}:ip:${req.ip || 'anon'}`;
+    const now = Date.now();
+    let bucket = rateBuckets.get(key);
+    if (!bucket || bucket.resetAt < now) {
+      bucket = { count: 0, resetAt: now + 60_000 };
+    }
+    bucket.count += 1;
+    rateBuckets.set(key, bucket);
 
-  res.setHeader('X-RateLimit-Limit', String(limit));
-  res.setHeader('X-RateLimit-Remaining', String(Math.max(0, limit - bucket.count)));
-  if (bucket.count > limit) {
-    res.status(429).json({
-      success: false,
-      message: 'تم تجاوز الحد المسموح للطلبات في الدقيقة، يرجى الانتظار.',
-      code: 'RATE_LIMITED',
-    });
-    return;
-  }
-  next();
+    res.setHeader('X-RateLimit-Tier', tier);
+    res.setHeader('X-RateLimit-Limit', String(limit));
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, limit - bucket.count)));
+    if (bucket.count > limit) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        success: false,
+        message: 'تم تجاوز الحد المسموح للطلبات في الدقيقة، يرجى الانتظار.',
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: retryAfterSec,
+      });
+      return;
+    }
+    next();
+  };
 }
+
+const rateLimiter = makeTieredRateLimiter('read', 300);
+const writeRateLimiter = makeTieredRateLimiter('write', 60);
+const syncRateLimiter = makeTieredRateLimiter('sync', 10);
 
 function pinRateLimiter(req: Request, res: Response, next: NextFunction) {
   const key = `pin:${req.ip || 'anon'}`;
@@ -1336,8 +1407,8 @@ async function startServer() {
           imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
           mediaSrc: ["'self'", 'data:', 'blob:'],
           fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
-          connectSrc: ["'self'", 'https:', 'ws:', 'wss:'],
-          workerSrc: ["'self'", 'blob:'],
+          connectSrc: ["'self'", 'https://fcm.googleapis.com', 'https://*.push.apple.com', 'https:', 'ws:', 'wss:'],
+          workerSrc: ["'self'"],
           frameSrc: ["'self'"],
           objectSrc: ["'none'"],
           baseUri: ["'self'"],
@@ -1389,6 +1460,421 @@ async function startServer() {
 
   app.get('/api/v1/health/public', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.all('/api/v1/ping', (req, res) => {
+    if (req.method === 'HEAD' || req.method === 'GET') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(204).end();
+      return;
+    }
+    res.status(405).json({ success: false, message: 'Method Not Allowed' });
+  });
+
+  app.get('/offline', (_req, res) => {
+    const offlineHtml = path.resolve(__dirname, 'public', 'offline.html');
+    const distOfflineHtml = path.resolve(__dirname, 'dist', 'offline.html');
+    const target = fs.existsSync(offlineHtml) ? offlineHtml : distOfflineHtml;
+    if (fs.existsSync(target)) {
+      res.sendFile(target);
+      return;
+    }
+    res.status(503).type('html').send('<!doctype html><html lang="ar" dir="rtl"><body><h1>غير متصل بالإنترنت</h1></body></html>');
+  });
+
+  // =========================================================================
+  // P6-1: NOTIFICATION DISPATCHER, VAPID KEYS, WEB PUSH SUBSCRIPTIONS & LOGS
+  // =========================================================================
+  const dispatchP6Notification = (
+    tenantId: string,
+    eventKey: string,
+    payload: Record<string, unknown>,
+    options?: { targetUserId?: string; branchId?: string | null; force?: boolean }
+  ): { matchedUsers: number; logged: number } => {
+    if (!Array.isArray(db.p6PushRules) || db.p6PushRules.length === 0) {
+      db.p6PushRules = structuredClone(DEFAULT_P6_PUSH_RULES);
+    }
+    if (!Array.isArray(db.p6NotificationsLog)) db.p6NotificationsLog = [];
+    if (!Array.isArray(db.notifications)) db.notifications = [];
+
+    const eventBranchId =
+      options?.branchId !== undefined
+        ? options.branchId
+        : typeof payload.branchId === 'string'
+        ? payload.branchId
+        : null;
+
+    const matchingRules = options?.force
+      ? []
+      : db.p6PushRules.filter((r) => r.eventKey === eventKey && r.enabled);
+
+    const tenantUsers = db.users.filter((u) => u.tenantId === tenantId && u.active !== false);
+    const recipients = options?.targetUserId
+      ? tenantUsers.filter((u) => u.id === options.targetUserId)
+      : tenantUsers.filter((u) =>
+          matchingRules.some((r) => evaluatePushRuleMatch(r, { ...payload, branchId: eventBranchId }, u.role, u.branchId || null))
+        );
+
+    const nowIso = new Date().toISOString();
+    const title = String(payload.title || eventKey);
+    const body = String(payload.body || '');
+    const deepLink = String(payload.url || '/notifications');
+
+    let logged = 0;
+    for (const user of recipients) {
+      const logEntry: NotificationLogEntity = {
+        id: `nlog_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+        tenantId,
+        userId: user.id,
+        branchId: eventBranchId,
+        eventKey,
+        payload: { ...payload, title, body, url: deepLink },
+        sentAt: nowIso,
+        error: null,
+      };
+      db.p6NotificationsLog.unshift(logEntry);
+      logged += 1;
+
+      db.notifications.unshift({
+        id: `ntf_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+        tenantId,
+        branchId: eventBranchId || 'all',
+        type: (eventKey === 'security.suspicious_login'
+          ? 'security.alert'
+          : eventKey === 'stock.low'
+          ? 'stock.low'
+          : eventKey === 'purchase.created'
+          ? 'purchase.created'
+          : eventKey === 'app.update_available'
+          ? 'app.update'
+          : 'invoice.created') as typeof db.notifications[number]['type'],
+        title,
+        body,
+        deepLinkView: deepLink.startsWith('/sales')
+          ? 'invoices'
+          : deepLink.startsWith('/shifts')
+          ? 'invoices'
+          : deepLink.startsWith('/reports')
+          ? 'reports'
+          : deepLink.startsWith('/purchases')
+          ? 'purchases'
+          : 'notifications',
+        read: false,
+        createdAt: nowIso,
+      });
+    }
+
+    if (db.p6NotificationsLog.length > 500) {
+      db.p6NotificationsLog = db.p6NotificationsLog.slice(0, 500);
+    }
+    if (db.notifications.length > 500) {
+      db.notifications = db.notifications.slice(0, 500);
+    }
+    if (logged > 0) {
+      broadcastTenantEvent(tenantId, 'notification.created', {
+        eventKey,
+        branchId: eventBranchId,
+        count: logged,
+        ts: nowIso,
+      });
+    }
+    return { matchedUsers: recipients.length, logged };
+  };
+
+  app.get('/api/v1/push/vapid-public-key', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const entry = db.p6VapidSettings?.[tenantId];
+    const publicKey = entry?.publicKey || process.env.VAPID_PUBLIC_KEY || '';
+    res.json({
+      success: true,
+      configured: Boolean(publicKey),
+      publicKey,
+      generatedAt: entry?.generatedAt || null,
+    });
+  });
+
+  app.post('/api/v1/push/vapid/generate', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin']);
+    if (!caller) return;
+    const pair = generateVapidKeyPair();
+    const nowIso = new Date().toISOString();
+    if (!db.p6VapidSettings) db.p6VapidSettings = {};
+    db.p6VapidSettings[tenantId] = {
+      publicKey: pair.publicKey,
+      privateKeyEncrypted: encryptSecret(pair.privateKey),
+      generatedAt: nowIso,
+    };
+    const tenant = db.tenants.find((t) => t.id === tenantId);
+    if (tenant) {
+      tenant.vapidPublicKey = pair.publicKey;
+      tenant.vapidPrivateKeyMasked = `encrypted:aes-256-gcm:${pair.privateKey.slice(0, 6)}••••`;
+    }
+    // Rotating VAPID keys invalidates old subscriptions
+    let revokedCount = 0;
+    db.p6PushSubscriptions = (db.p6PushSubscriptions || []).map((s) => {
+      if (s.tenantId === tenantId && !s.revokedAt) {
+        revokedCount += 1;
+        return { ...s, revokedAt: nowIso };
+      }
+      return s;
+    });
+    appendServerAuditLog(
+      tenantId,
+      'push.vapid_rotated',
+      'vapid_settings',
+      tenantId,
+      caller.id,
+      caller.name,
+      undefined,
+      `تم توليد مفاتيح VAPID جديدة وإلغاء ${revokedCount} اشتراك سابق`
+    );
+    saveStore();
+    res.json({
+      success: true,
+      publicKey: pair.publicKey,
+      generatedAt: nowIso,
+      revokedSubscriptionsCount: revokedCount,
+    });
+  });
+
+  app.post('/api/v1/push/subscribe', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const body = (req.body || {}) as {
+      endpoint?: string;
+      keys?: { p256dh?: string; auth?: string };
+      p256dh?: string;
+      auth?: string;
+      branchId?: string | null;
+      userAgent?: string;
+    };
+    const endpoint = String(body.endpoint || '').trim();
+    const p256dh = String(body.keys?.p256dh || body.p256dh || '').trim();
+    const auth = String(body.keys?.auth || body.auth || '').trim();
+    if (!endpoint || (!/^https:\/\//i.test(endpoint) && !endpoint.startsWith('local://'))) {
+      res.status(422).json({ success: false, message: 'عنوان endpoint لاشتراك الإشعارات غير صالح.' });
+      return;
+    }
+    if (!p256dh || !auth) {
+      res.status(422).json({ success: false, message: 'مفاتيح التشفير p256dh و auth مطلوبة.' });
+      return;
+    }
+    if (!Array.isArray(db.p6PushSubscriptions)) db.p6PushSubscriptions = [];
+    const nowIso = new Date().toISOString();
+    const requestedBranchId =
+      caller.role === 'super_admin' || caller.role === 'tenant_admin'
+        ? (body.branchId || caller.branchId || null)
+        : (caller.branchId || null);
+
+    const existingIdx = db.p6PushSubscriptions.findIndex(
+      (s) => s.tenantId === tenantId && s.endpoint === endpoint
+    );
+    let record: PushSubscriptionEntity;
+    if (existingIdx >= 0) {
+      record = {
+        ...db.p6PushSubscriptions[existingIdx],
+        userId: caller.id,
+        userName: caller.name,
+        branchId: requestedBranchId,
+        p256dh,
+        auth,
+        userAgent: String(body.userAgent || req.headers['user-agent'] || '').slice(0, 200),
+        lastSeenAt: nowIso,
+        revokedAt: null,
+      };
+      db.p6PushSubscriptions[existingIdx] = record;
+    } else {
+      record = {
+        id: `psub_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+        tenantId,
+        userId: caller.id,
+        userName: caller.name,
+        branchId: requestedBranchId,
+        endpoint,
+        p256dh,
+        auth,
+        userAgent: String(body.userAgent || req.headers['user-agent'] || '').slice(0, 200),
+        createdAt: nowIso,
+        lastSeenAt: nowIso,
+        revokedAt: null,
+      };
+      db.p6PushSubscriptions.unshift(record);
+    }
+    saveStore();
+    res.status(201).json({
+      success: true,
+      data: {
+        id: record.id,
+        userId: record.userId,
+        branchId: record.branchId,
+        endpointMasked: `${record.endpoint.slice(0, 32)}...${record.endpoint.slice(-10)}`,
+        createdAt: record.createdAt,
+        lastSeenAt: record.lastSeenAt,
+      },
+    });
+  });
+
+  app.delete('/api/v1/push/unsubscribe', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const endpoint = String((req.body as { endpoint?: string })?.endpoint || req.query.endpoint || '').trim();
+    const subId = String((req.body as { id?: string })?.id || req.query.id || '').trim();
+    if (!endpoint && !subId) {
+      res.status(422).json({ success: false, message: 'يرجى تحديد endpoint أو معرّف الاشتراك.' });
+      return;
+    }
+    const isAdmin = caller.role === 'super_admin' || caller.role === 'tenant_admin';
+    const nowIso = new Date().toISOString();
+    let revoked = 0;
+    db.p6PushSubscriptions = (db.p6PushSubscriptions || []).map((s) => {
+      if (s.tenantId !== tenantId || s.revokedAt) return s;
+      const matches = (endpoint && s.endpoint === endpoint) || (subId && s.id === subId);
+      if (!matches) return s;
+      if (!isAdmin && s.userId !== caller.id) return s;
+      revoked += 1;
+      return { ...s, revokedAt: nowIso };
+    });
+    if (revoked > 0) saveStore();
+    res.json({ success: true, revokedCount: revoked });
+  });
+
+  app.post('/api/v1/push/test', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const body = (req.body || {}) as { title?: string; body?: string; url?: string };
+    const title = String(body.title || 'تنبيه تجريبي من النظام').slice(0, 140);
+    const msgBody = String(body.body || 'تم التحقق من قناة الإشعارات الفورية بنجاح.').slice(0, 300);
+    const url = String(body.url || '/notifications').slice(0, 200);
+    const activeSubs = (db.p6PushSubscriptions || []).filter(
+      (s) => s.tenantId === tenantId && s.userId === caller.id && !s.revokedAt
+    );
+    const dispatched = dispatchP6Notification(
+      tenantId,
+      'app.update_available',
+      { title, body: msgBody, url, isTest: true },
+      { targetUserId: caller.id, branchId: caller.branchId || null, force: true }
+    );
+    saveStore();
+    res.json({
+      success: true,
+      activeSubscriptions: activeSubs.length,
+      logged: dispatched.logged,
+      message: 'تم إرسال الإشعار التجريبي وتسجيله في السجل.',
+    });
+  });
+
+  app.get('/api/v1/admin/push', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, [
+      'super_admin',
+      'tenant_admin',
+      'branch_manager',
+    ]);
+    if (!caller) return;
+    const isGlobalAdmin = caller.role === 'super_admin' || caller.role === 'tenant_admin';
+    const subs = (db.p6PushSubscriptions || [])
+      .filter((s) => s.tenantId === tenantId && (isGlobalAdmin || s.branchId === caller.branchId))
+      .map((s) => ({
+        id: s.id,
+        userId: s.userId,
+        userName: s.userName,
+        branchId: s.branchId,
+        endpointMasked: `${s.endpoint.slice(0, 36)}...${s.endpoint.slice(-8)}`,
+        userAgent: s.userAgent,
+        createdAt: s.createdAt,
+        lastSeenAt: s.lastSeenAt,
+        revokedAt: s.revokedAt,
+      }));
+    const logs = (db.p6NotificationsLog || [])
+      .filter((l) => l.tenantId === tenantId && (isGlobalAdmin || !l.branchId || l.branchId === caller.branchId))
+      .slice(0, 50);
+    const vapid = db.p6VapidSettings?.[tenantId];
+    res.json({
+      success: true,
+      vapid: {
+        configured: Boolean(vapid?.publicKey),
+        publicKey: vapid?.publicKey || '',
+        generatedAt: vapid?.generatedAt || null,
+      },
+      rules: db.p6PushRules || DEFAULT_P6_PUSH_RULES,
+      subscriptions: subs,
+      stats: {
+        totalSubscriptions: subs.length,
+        activeSubscriptions: subs.filter((s) => !s.revokedAt).length,
+        revokedSubscriptions: subs.filter((s) => Boolean(s.revokedAt)).length,
+        totalLogs: logs.length,
+        enabledRules: (db.p6PushRules || []).filter((r) => r.enabled).length,
+      },
+      logs,
+    });
+  });
+
+  app.put('/api/v1/admin/push/rules', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const incoming = (req.body as { rules?: P6PushRuleEntity[] })?.rules;
+    if (!Array.isArray(incoming)) {
+      res.status(422).json({ success: false, message: 'قائمة قواعد الإشعارات غير صالحة.' });
+      return;
+    }
+    const sanitized: P6PushRuleEntity[] = incoming
+      .filter((r) => r && typeof r.eventKey === 'string' && r.eventKey.trim().length > 0)
+      .map((r) => ({
+        id: String(r.id || `pr_${r.eventKey.replace(/[^a-z0-9_]/gi, '_')}`),
+        eventKey: String(r.eventKey).trim().slice(0, 64),
+        label: String(r.label || r.eventKey).trim().slice(0, 140),
+        enabled: Boolean(r.enabled),
+        targetRoles: Array.isArray(r.targetRoles) ? r.targetRoles.map(String) : ['super_admin', 'tenant_admin'],
+        targetBranches: Array.isArray(r.targetBranches) && r.targetBranches.length > 0 ? r.targetBranches.map(String) : ['all'],
+        conditions: r.conditions && typeof r.conditions === 'object' ? r.conditions : {},
+        createdAt: String(r.createdAt || new Date().toISOString()),
+      }));
+    db.p6PushRules = sanitized;
+    saveStore();
+    res.json({ success: true, rules: db.p6PushRules });
+  });
+
+  app.get('/api/v1/notifications', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const isGlobalAdmin = caller.role === 'super_admin' || caller.role === 'tenant_admin';
+    const onlyUnread = String(req.query.unread || '') === '1' || String(req.query.unread || '') === 'true';
+    const items = (db.notifications || [])
+      .filter((n) => n.tenantId === tenantId)
+      .filter((n) => isGlobalAdmin || !n.branchId || n.branchId === 'all' || n.branchId === caller.branchId)
+      .filter((n) => !onlyUnread || !n.read)
+      .slice(0, 100);
+    const unreadCount = (db.notifications || []).filter(
+      (n) =>
+        n.tenantId === tenantId &&
+        !n.read &&
+        (isGlobalAdmin || !n.branchId || n.branchId === 'all' || n.branchId === caller.branchId)
+    ).length;
+    res.json({ success: true, data: items, unreadCount });
+  });
+
+  app.post('/api/v1/notifications/read-all', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const isGlobalAdmin = caller.role === 'super_admin' || caller.role === 'tenant_admin';
+    let updatedCount = 0;
+    db.notifications = (db.notifications || []).map((n) => {
+      if (n.tenantId !== tenantId || n.read) return n;
+      if (!isGlobalAdmin && n.branchId && n.branchId !== 'all' && n.branchId !== caller.branchId) return n;
+      updatedCount += 1;
+      return { ...n, read: true };
+    });
+    if (updatedCount > 0) saveStore();
+    res.json({ success: true, updatedCount });
   });
 
   app.get('/api/v1/db/health', rateLimiter, async (req, res) => {
@@ -1895,26 +2381,224 @@ async function startServer() {
   });
 
   app.get('/api/v1/openapi.json', (_req, res) => {
+    res.json(buildOpenApiSpec());
+  });
+
+  app.get('/api/documentation', (_req, res) => {
+    res.type('html').send(buildOpenApiHtmlPage());
+  });
+
+  // =========================================================================
+  // P6-3: HMAC-SIGNED WEBHOOKS, DELIVERIES, DEAD-LETTER QUEUE & PRUNING
+  // =========================================================================
+  const dispatchP6WebhookEvent = async (
+    tenantId: string,
+    eventKey: string,
+    eventPayload: Record<string, unknown>,
+    options?: { targetWebhookId?: string; skipNetwork?: boolean }
+  ): Promise<WebhookDeliveryEntity[]> => {
+    if (!Array.isArray(db.p6Webhooks)) db.p6Webhooks = [];
+    if (!Array.isArray(db.p6WebhookDeliveries)) db.p6WebhookDeliveries = [];
+    if (!Array.isArray(db.p6WebhookDeadLetters)) db.p6WebhookDeadLetters = [];
+
+    const targets = db.p6Webhooks.filter(
+      (w) =>
+        w.tenantId === tenantId &&
+        w.active &&
+        (options?.targetWebhookId ? w.id === options.targetWebhookId : w.events.includes(eventKey))
+    );
+    const created: WebhookDeliveryEntity[] = [];
+    for (const wh of targets) {
+      const nowIso = new Date().toISOString();
+      const bodyObj = { event: eventKey, tenantId, timestamp: nowIso, data: eventPayload };
+      const rawBody = JSON.stringify(bodyObj);
+      let secret = '';
+      try {
+        secret = decryptSecret(wh.secretEncrypted);
+      } catch {
+        secret = '';
+      }
+      const signature = secret ? signWebhookPayload(secret, Math.floor(Date.now() / 1000), rawBody) : '';
+      let delivery: WebhookDeliveryEntity = {
+        id: `whd_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+        webhookId: wh.id,
+        tenantId,
+        eventKey,
+        payload: bodyObj,
+        signature,
+        attempt: 1,
+        maxAttempts: 5,
+        status: 'pending',
+        nextRetryAt: null,
+        httpStatus: null,
+        lastError: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      if (options?.skipNetwork) {
+        delivery = { ...delivery, status: 'delivered', httpStatus: 200, updatedAt: nowIso };
+        wh.lastStatus = 200;
+        wh.lastDeliveredAt = nowIso;
+      } else {
+        const safeCheck = isSafeWebhookUrl(wh.url);
+        if (!safeCheck.ok) {
+          const retried = scheduleWebhookRetry(delivery, safeCheck.reason || 'Blocked URL');
+          delivery = retried.delivery;
+          if (retried.deadLetter) db.p6WebhookDeadLetters.unshift(retried.deadLetter);
+        } else {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 10_000);
+          try {
+            const resp = await fetch(wh.url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Webhook-Signature': signature,
+                'X-Webhook-Event': eventKey,
+              },
+              body: rawBody,
+              signal: ctrl.signal,
+            });
+            clearTimeout(timer);
+            delivery.httpStatus = resp.status;
+            wh.lastStatus = resp.status;
+            if (resp.ok) {
+              delivery.status = 'delivered';
+              wh.lastDeliveredAt = new Date().toISOString();
+            } else {
+              const retried = scheduleWebhookRetry(delivery, `HTTP ${resp.status}`);
+              delivery = retried.delivery;
+              if (retried.deadLetter) db.p6WebhookDeadLetters.unshift(retried.deadLetter);
+            }
+          } catch (err) {
+            clearTimeout(timer);
+            const retried = scheduleWebhookRetry(delivery, err instanceof Error ? err.message : 'Network error');
+            delivery = retried.delivery;
+            if (retried.deadLetter) db.p6WebhookDeadLetters.unshift(retried.deadLetter);
+          }
+        }
+      }
+      db.p6WebhookDeliveries.unshift(delivery);
+      created.push(delivery);
+    }
+    if (db.p6WebhookDeliveries.length > 500) {
+      db.p6WebhookDeliveries = db.p6WebhookDeliveries.slice(0, 500);
+    }
+    if (db.p6WebhookDeadLetters.length > 500) {
+      db.p6WebhookDeadLetters = db.p6WebhookDeadLetters.slice(0, 500);
+    }
+    return created;
+  };
+
+  app.get('/api/v1/webhooks', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const list = (db.p6Webhooks || [])
+      .filter((w) => w.tenantId === tenantId)
+      .map(({ secretEncrypted: _enc, ...safe }) => safe);
+    res.json({ success: true, data: list, supportedEvents: WEBHOOK_SUPPORTED_EVENTS });
+  });
+
+  app.post('/api/v1/webhooks', writeRateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const body = (req.body || {}) as { url?: string; events?: string[] };
+    const url = String(body.url || '').trim();
+    const safeCheck = isSafeWebhookUrl(url);
+    if (!safeCheck.ok) {
+      res.status(422).json({ success: false, message: safeCheck.reason || 'رابط Webhook غير صالح.' });
+      return;
+    }
+    const events = Array.isArray(body.events) && body.events.length > 0
+      ? body.events.map(String).filter((e) => (WEBHOOK_SUPPORTED_EVENTS as readonly string[]).includes(e))
+      : ['invoice.created', 'shift.closed'];
+    const rawSecret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
+    const webhook: WebhookConfigEntity = {
+      id: `wh_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+      tenantId,
+      url,
+      events,
+      secretEncrypted: encryptSecret(rawSecret),
+      secretPreview: `${rawSecret.slice(0, 10)}••••${rawSecret.slice(-4)}`,
+      active: true,
+      createdAt: new Date().toISOString(),
+      lastStatus: null,
+      lastDeliveredAt: null,
+    };
+    if (!Array.isArray(db.p6Webhooks)) db.p6Webhooks = [];
+    db.p6Webhooks.unshift(webhook);
+    saveStore();
+    const { secretEncrypted: _enc, ...safe } = webhook;
+    res.status(201).json({ success: true, data: safe, signingSecret: rawSecret });
+  });
+
+  app.delete('/api/v1/webhooks/:id', writeRateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const before = (db.p6Webhooks || []).length;
+    db.p6Webhooks = (db.p6Webhooks || []).filter((w) => !(w.tenantId === tenantId && w.id === req.params.id));
+    if (db.p6Webhooks.length === before) {
+      res.status(404).json({ success: false, message: 'الـ Webhook غير موجود.' });
+      return;
+    }
+    saveStore();
+    res.json({ success: true });
+  });
+
+  app.get('/api/v1/webhooks/deliveries', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const deliveries = (db.p6WebhookDeliveries || []).filter((d) => d.tenantId === tenantId).slice(0, 100);
+    const deadLetters = (db.p6WebhookDeadLetters || []).filter((d) => d.tenantId === tenantId).slice(0, 100);
+    res.json({ success: true, deliveries, deadLetters });
+  });
+
+  app.post('/api/v1/webhooks/test', writeRateLimiter, resolveTenant, async (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const body = (req.body || {}) as { webhookId?: string; eventKey?: string; simulateDryRun?: boolean };
+    const eventKey = String(body.eventKey || 'invoice.created');
+    const deliveries = await dispatchP6WebhookEvent(
+      tenantId,
+      eventKey,
+      { test: true, actorId: caller.id, ts: new Date().toISOString() },
+      { targetWebhookId: body.webhookId, skipNetwork: Boolean(body.simulateDryRun) }
+    );
+    saveStore();
+    res.json({ success: true, count: deliveries.length, deliveries });
+  });
+
+  app.post('/api/v1/admin/idempotency/prune', writeRateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const olderThanDays = Math.max(1, Math.min(365, Number((req.body as { olderThanDays?: number })?.olderThanDays || 30)));
+    const idemResult = pruneOldIdempotencyKeys(db.processedIdempotencyKeys, olderThanDays);
+    const dlResult = pruneOldDeadLetters(db.p6WebhookDeadLetters || [], olderThanDays);
+    db.p6WebhookDeadLetters = dlResult.kept;
+    if (idemResult.removedCount > 0 || dlResult.removedCount > 0) saveStore();
     res.json({
-      openapi: '3.0.3',
-      info: {
-        title: 'A33maly External & Sync API',
-        version: '1.0.0',
-        description: 'A33maly Multi-Branch POS RESTful API v1 (Idempotent Sync / ZPL Labels / Hosting Installer)',
-      },
-      servers: [{ url: '/api/v1' }],
-      paths: {
-        '/health': { get: { summary: 'فحص اتصال الخادم', responses: { '200': { description: 'OK' } } } },
-        '/bootstrap': { get: { summary: 'جلب بيانات الشركة المعزولة لبدء التشغيل والمزامنة', responses: { '200': { description: 'Tenant Bundle' } } } },
-        '/products': { get: { summary: 'استعراض وبحث المنتجات والتباينات', responses: { '200': { description: 'Products List' } } } },
-        '/shifts/open': { post: { summary: 'فتح وردية كاشير جديدة', responses: { '201': { description: 'Shift Opened' } } } },
-        '/shifts/{id}/close': { post: { summary: 'إغلاق الوردية (لا تعديل بعدها)', responses: { '200': { description: 'Shift Closed' } } } },
-        '/sales': { post: { summary: 'إنشاء فاتورة بيع مع Idempotency-Key', responses: { '201': { description: 'Invoice Created' } } } },
-        '/sync': { post: { summary: 'مزامنة طابور العمليات من وضع عدم الاتصال', responses: { '200': { description: 'Batch Sync Result' } } } },
-        '/labels/print-raw': { post: { summary: 'إرسال أوامر ZPL/EPL/TSPL مباشرة إلى طابعة الشبكة IP:9100', responses: { '200': { description: 'Dispatch Result' } } } },
-      },
+      success: true,
+      olderThanDays,
+      idempotency: idemResult,
+      deadLettersRemoved: dlResult.removedCount,
     });
   });
+
+  // Scheduled daily pruning job (runs every 24h, unref so it never blocks graceful shutdown)
+  setInterval(() => {
+    const r1 = pruneOldIdempotencyKeys(db.processedIdempotencyKeys, 30);
+    const r2 = pruneOldDeadLetters(db.p6WebhookDeadLetters || [], 30);
+    db.p6WebhookDeadLetters = r2.kept;
+    if (r1.removedCount > 0 || r2.removedCount > 0) {
+      saveStore();
+    }
+  }, 24 * 60 * 60 * 1000).unref();
 
   // Landlord endpoints
   app.get('/api/v1/tenants/public', rateLimiter, (_req, res) => {
@@ -2082,6 +2766,157 @@ async function startServer() {
       db.auditLogs = db.auditLogs.slice(0, 1000);
     }
   };
+
+  const buildDashboardSummary = (tenantId: string, callerRole: string, callerBranchId: string | null) => {
+    const isGlobalAdmin = callerRole === 'super_admin' || callerRole === 'tenant_admin';
+    const allowedBranches = db.branches.filter(
+      (b) => b.tenantId === tenantId && (isGlobalAdmin || b.id === callerBranchId)
+    );
+    const allowedBranchIds = new Set(allowedBranches.map((b) => b.id));
+    const scopedShifts = db.shifts.filter(
+      (s) => s.tenantId === tenantId && allowedBranchIds.has(s.branchId)
+    );
+    const scopedInvoices = db.invoices.filter(
+      (i) => i.tenantId === tenantId && allowedBranchIds.has(i.branchId) && i.status === 'completed'
+    );
+    const scopedExpenses = db.expenses.filter(
+      (e) => e.tenantId === tenantId && allowedBranchIds.has(e.branchId)
+    );
+
+    const now = new Date();
+    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfWeek = startOfDay - 6 * 86_400_000;
+    const startOfMonth = startOfDay - 29 * 86_400_000;
+
+    const sumInvoices = (invs: Invoice[]) =>
+      invs.reduce((acc, inv) => acc + (inv.type === 'return' ? -Number(inv.netTotal || 0) : Number(inv.netTotal || 0)), 0);
+    const sumExpenses = (exps: Expense[]) =>
+      exps.reduce((acc, exp) => acc + Number(exp.amount || 0), 0);
+
+    const openShifts = scopedShifts
+      .filter((s) => s.status === 'open')
+      .map((s) => {
+        const br = allowedBranches.find((b) => b.id === s.branchId);
+        return {
+          id: s.id,
+          branchId: s.branchId,
+          branchName: br?.name || s.branchId,
+          userName: s.userName || s.userId,
+          openedAt: s.openedAt,
+          openingCash: Number(s.openingCash || 0),
+          cashBalance: Number((Number(s.openingCash || 0) + Number(s.totalSales || 0) - Number(s.totalReturns || 0) - Number(s.totalExpenses || 0)).toFixed(3)),
+          totalSales: Number(s.totalSales || 0),
+          invoiceCount: Number(s.invoiceCount || 0),
+        };
+      });
+
+    const branchCards = allowedBranches.map((br) => {
+      const brDayInvs = scopedInvoices.filter((i) => i.branchId === br.id && Date.parse(i.createdAt) >= startOfDay);
+      const brDayExps = scopedExpenses.filter((e) => e.branchId === br.id && Date.parse(e.createdAt) >= startOfDay);
+      const daySales = Number(sumInvoices(brDayInvs).toFixed(3));
+      const dayExpenses = Number(sumExpenses(brDayExps).toFixed(3));
+      return {
+        branchId: br.id,
+        branchName: br.name,
+        hasOpenShift: openShifts.some((os) => os.branchId === br.id),
+        daySales,
+        dayExpenses,
+        net: Number((daySales - dayExpenses).toFixed(3)),
+      };
+    });
+
+    const summarizePeriod = (sinceMs: number) => {
+      const invs = scopedInvoices.filter((i) => Date.parse(i.createdAt) >= sinceMs);
+      const exps = scopedExpenses.filter((e) => Date.parse(e.createdAt) >= sinceMs);
+      const sales = Number(sumInvoices(invs).toFixed(3));
+      const expenses = Number(sumExpenses(exps).toFixed(3));
+      return {
+        invoiceCount: invs.length,
+        sales,
+        expenses,
+        net: Number((sales - expenses).toFixed(3)),
+      };
+    };
+
+    const unreadNotifications = (db.notifications || []).filter(
+      (n) =>
+        n.tenantId === tenantId &&
+        !n.read &&
+        (isGlobalAdmin || !n.branchId || n.branchId === 'all' || n.branchId === callerBranchId)
+    ).length;
+
+    const activePushSubs = (db.p6PushSubscriptions || []).filter(
+      (s) => s.tenantId === tenantId && !s.revokedAt && (isGlobalAdmin || s.branchId === callerBranchId)
+    ).length;
+
+    return {
+      generatedAt: new Date().toISOString(),
+      scope: isGlobalAdmin ? 'all_branches' : callerBranchId || 'branch',
+      openShifts,
+      branchCards,
+      shiftSummary: {
+        day: summarizePeriod(startOfDay),
+        week: summarizePeriod(startOfWeek),
+        month: summarizePeriod(startOfMonth),
+      },
+      status: {
+        unreadNotifications,
+        activePushSubscriptions: activePushSubs,
+        pendingConflicts: (db.conflicts || []).filter((c) => c.tenantId === tenantId && !c.resolved).length,
+      },
+    };
+  };
+
+  app.get('/api/v1/dashboard/summary', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    res.json({
+      success: true,
+      data: buildDashboardSummary(tenantId, caller.role, caller.branchId || null),
+    });
+  });
+
+  app.get('/api/v1/dashboard/stream', resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const uid = String(req.headers['x-user-id'] || req.query.userId || '').trim();
+    const sid = String(req.headers['x-session-id'] || req.query.sessionId || '').trim();
+    const active = uid ? db.activeSessions[uid] : undefined;
+    const user = uid ? db.users.find((u) => u.id === uid && u.tenantId === tenantId) : undefined;
+    if (
+      !uid ||
+      !sid ||
+      !user ||
+      user.active === false ||
+      !active ||
+      !timingSafeStringEqual(active.sessionId, sid) ||
+      (isSecurityHardeningEnabled() && isSessionExpired(active))
+    ) {
+      res.status(401).json({ success: false, code: 'AUTH_REQUIRED', message: 'يجب تسجيل الدخول للاشتراك في البث الحي.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const pushSnapshot = () => {
+      try {
+        const snap = buildDashboardSummary(tenantId, user.role, user.branchId || null);
+        res.write(`event: summary\ndata: ${JSON.stringify(snap)}\n\n`);
+      } catch {
+        // ignore closed socket
+      }
+    };
+
+    pushSnapshot();
+    const timer = setInterval(pushSnapshot, 10_000);
+    req.on('close', () => {
+      clearInterval(timer);
+    });
+  });
 
   app.get('/api/v1/events', resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
@@ -3761,12 +4596,19 @@ async function startServer() {
   // Public minimal branding-only bootstrap (safe before login)
   app.get('/api/v1/bootstrap/public', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const cacheKey = `bootstrap_public:${tenantId}`;
+    const cached = ttlCacheGet<{ success: boolean; data: Record<string, unknown> }>(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.json(cached);
+      return;
+    }
     const tenant = db.tenants.find((t) => t.id === tenantId);
     if (!tenant) {
       res.status(404).json({ success: false, message: 'الشركة غير موجودة.' });
       return;
     }
-    res.json({
+    const payload = {
       success: true,
       data: {
         tenantId: tenant.id,
@@ -3775,7 +4617,10 @@ async function startServer() {
         currency: tenant.settings?.currency || 'SAR',
         locale: 'ar-SA',
       },
-    });
+    };
+    ttlCacheSet(cacheKey, payload, 60_000);
+    res.setHeader('X-Cache', 'MISS');
+    res.json(payload);
   });
 
   // Tenant-scoped Bootstrap (requires verified session + role-based field filtering)
@@ -5788,6 +6633,13 @@ async function startServer() {
     const categoryId = String(req.query.category_id || '');
     const page = Math.max(1, Number(req.query.page || 1));
     const perPage = Math.min(100, Math.max(1, Number(req.query.per_page || 20)));
+    const cacheKey = `products:${tenantId}:${canSeeCost ? 'full' : 'safe'}:${categoryId}:${search}:${page}:${perPage}`;
+    const cached = ttlCacheGet<{ success: boolean; data: unknown[]; meta: Record<string, number> }>(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.json(cached);
+      return;
+    }
 
     let list = db.products.filter((p) => p.tenantId === tenantId);
     if (categoryId) list = list.filter((p) => p.categoryId === categoryId);
@@ -5810,11 +6662,14 @@ async function startServer() {
             return safeVariant;
           }),
         }));
-    res.json({
+    const payload = {
       success: true,
       data: items,
       meta: { page, perPage, total, totalPages: Math.ceil(total / perPage) },
-    });
+    };
+    ttlCacheSet(cacheKey, payload, 60_000);
+    res.setHeader('X-Cache', 'MISS');
+    res.json(payload);
   });
 
   // =========================================================================
@@ -6347,12 +7202,21 @@ async function startServer() {
     if (idemKey) {
       db.processedIdempotencyKeys[idemKey] = { invoiceId: savedInvoice.id, createdAt: new Date().toISOString() };
     }
+    if (savedInvoice.type === 'return') {
+      dispatchP6Notification(tenantId, 'invoice.return.created', {
+        title: `مرتجع مبيعات: ${savedInvoice.invoiceNumber}`,
+        body: `تم إصدار فاتورة مرتجع بقيمة ${savedInvoice.netTotal}`,
+        url: `/sales/invoice/${savedInvoice.id}`,
+        branchId: savedInvoice.branchId || null,
+        amount: savedInvoice.netTotal,
+      });
+    }
     saveStore();
     res.status(201).json({ success: true, data: savedInvoice });
   });
 
   // Offline Sync Queue Endpoint with Conflict Detection ("Server is Final Source of Truth")
-  app.post('/api/v1/sync', rateLimiter, resolveTenant, (req, res) => {
+  app.post('/api/v1/sync', syncRateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const callerUser = requireVerifiedSession(req, res, tenantId);
     if (!callerUser) return;
@@ -6936,6 +7800,15 @@ async function startServer() {
       }
     }
 
+    const conflictCount = results.filter((r) => r.status === 'conflict').length;
+    if (conflictCount > 0) {
+      dispatchP6Notification(tenantId, 'sync.failed', {
+        title: `تعارض أثناء المزامنة (${conflictCount})`,
+        body: `تم تسجيل ${conflictCount} تعارض أثناء مزامنة عمليات الأوفلاين.`,
+        url: '/notifications',
+        branchId: callerUser?.branchId || null,
+      });
+    }
     const nextRev = touchedState ? bumpTenantRevision(tenantId) : getTenantRevision(tenantId);
     saveStore();
     if (touchedState) {

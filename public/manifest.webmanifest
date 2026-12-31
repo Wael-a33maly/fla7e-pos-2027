@@ -1,0 +1,49 @@
+{
+  "id": "/",
+  "name": "A33maly | نظام نقاط البيع",
+  "short_name": "A33maly",
+  "description": "نظام نقاط بيع احترافي متعدد الفروع يعمل دون اتصال PWA مع مزامنة تلقائية وإشعارات فورية.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "dir": "rtl",
+  "lang": "ar",
+  "theme_color": "#0B4F4A",
+  "background_color": "#F8FAFC",
+  "orientation": "any",
+  "categories": ["business", "finance", "productivity"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "شاشة البيع",
+      "short_name": "POS",
+      "url": "/?tab=pos",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "الإشعارات",
+      "short_name": "تنبيهات",
+      "url": "/?tab=notifications",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192" }]
+    }
+  ]
+}

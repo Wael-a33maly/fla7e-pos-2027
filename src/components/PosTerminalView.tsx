@@ -83,6 +83,8 @@ import { StoreOrderDetailPrintModal } from './store/StoreOrderDetailPrintModal';
 import { computeMarginPercent } from '../utils/businessAnalytics';
 import { publishCustomerDisplay } from '../utils/customerDisplaySync';
 import { InvoicePrintModal } from './InvoicePrintModal';
+import { sanitizePrintPreferences } from '../utils/invoicePrintA4';
+import type { InvoicePrintModeOption } from '../types/pos';
 import { ZReportModal } from './ZReportModal';
 import { ZReportPrintPreviewModal } from './ZReportPrintPreviewModal';
 import { printDocument } from '../utils/print';
@@ -417,6 +419,7 @@ export const PosTerminalView: React.FC = () => {
   const [newCustSalesRepId, setNewCustSalesRepId] = useState('');
   const [showCustomerDisplay, setShowCustomerDisplay] = useState(false);
   const [receiptInvoice, setReceiptInvoice] = useState<Invoice | null>(null);
+  const [posQuickPrintOverride, setPosQuickPrintOverride] = useState<InvoicePrintModeOption | 'default'>('default');
   const posReceiptPrintRef = useRef<HTMLDivElement>(null);
   const [showExpenseModal, setShowExpenseModal] = useState(false);
   const [posExpCat, setPosExpCat] = useState(expenseCategories[0] || 'مستلزمات تشغيل');
@@ -2236,28 +2239,65 @@ export const PosTerminalView: React.FC = () => {
               <PosTooltip label="آخر الفواتير" shortcut="F6" />
             </button>
 
-            <button
-              type="button"
-              onClick={handleReprintLastInvoice}
-              disabled={!latestReprintableInvoice}
-              title={
-                latestReprintableInvoice
-                  ? `إعادة طباعة آخر فاتورة: ${latestReprintableInvoice.invoiceNumber} — ${formatMoney(latestReprintableInvoice.netTotal)}${latestChangeDue > 0 ? ` · الباقي: ${formatMoney(latestChangeDue)}` : ''} (Alt+P)`
-                  : 'إعادة طباعة آخر فاتورة (Alt+P)'
-              }
-              aria-label="إعادة طباعة آخر فاتورة"
-              className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-40 disabled:pointer-events-none transition-colors"
-            >
-              <Printer className="w-4 h-4" />
-              <PosTooltip
-                label={
-                  latestReprintableInvoice
-                    ? `إعادة طباعة ${latestReprintableInvoice.invoiceNumber} (${formatMoney(latestReprintableInvoice.netTotal)})${latestChangeDue > 0 ? ` · باقي ${formatMoney(latestChangeDue)}` : ''}`
-                    : 'إعادة طباعة آخر فاتورة'
+            <div className="inline-flex items-center gap-1">
+              <select
+                data-testid="pos-print-format-select"
+                aria-label="نوع الطباعة لهذه الفاتورة"
+                value={posQuickPrintOverride}
+                onChange={(e) =>
+                  setPosQuickPrintOverride(e.target.value as InvoicePrintModeOption | 'default')
                 }
-                shortcut="Alt+P"
-              />
-            </button>
+                className="h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 text-[11px] font-bold text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-600"
+              >
+                {(() => {
+                  const p = sanitizePrintPreferences(currentTenant.settings?.printPreferences);
+                  const activeCat =
+                    invoiceCategory === 'credit'
+                      ? 'credit'
+                      : invoiceCategory === 'cash_under_collection'
+                      ? 'cash_collection'
+                      : 'cash';
+                  const defMode = p[activeCat];
+                  const labels: Record<InvoicePrintModeOption, string> = {
+                    thermal: 'حراري',
+                    a4: 'A4',
+                    letter: 'Letter',
+                    dot_matrix: 'Dot-Matrix',
+                  };
+                  return (
+                    <>
+                      <option value="default">افتراضي ({labels[defMode]})</option>
+                      <option value="thermal">حراري</option>
+                      <option value="a4">A4</option>
+                      <option value="letter">Letter</option>
+                      <option value="dot_matrix">Dot-Matrix</option>
+                    </>
+                  );
+                })()}
+              </select>
+              <button
+                type="button"
+                onClick={handleReprintLastInvoice}
+                disabled={!latestReprintableInvoice}
+                title={
+                  latestReprintableInvoice
+                    ? `إعادة طباعة آخر فاتورة: ${latestReprintableInvoice.invoiceNumber} — ${formatMoney(latestReprintableInvoice.netTotal)}${latestChangeDue > 0 ? ` · الباقي: ${formatMoney(latestChangeDue)}` : ''} (Alt+P)`
+                    : 'إعادة طباعة آخر فاتورة (Alt+P)'
+                }
+                aria-label="إعادة طباعة آخر فاتورة"
+                className="relative group inline-flex items-center justify-center w-9 h-9 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+              >
+                <Printer className="w-4 h-4" />
+                <PosTooltip
+                  label={
+                    latestReprintableInvoice
+                      ? `إعادة طباعة ${latestReprintableInvoice.invoiceNumber} (${formatMoney(latestReprintableInvoice.netTotal)})${latestChangeDue > 0 ? ` · باقي ${formatMoney(latestChangeDue)}` : ''}`
+                      : 'إعادة طباعة آخر فاتورة'
+                  }
+                  shortcut="Alt+P"
+                />
+              </button>
+            </div>
 
             {can('pos.return') && (
               <button
@@ -4500,8 +4540,10 @@ export const PosTerminalView: React.FC = () => {
       {/* Receipt / A4 / Letter Print Preview Modal */}
       <InvoicePrintModal
         invoice={receiptInvoice}
+        defaultMode={posQuickPrintOverride === 'default' ? undefined : posQuickPrintOverride}
         onClose={() => {
           setReceiptInvoice(null);
+          setPosQuickPrintOverride('default');
           setPosMobilePane('products');
         }}
       />

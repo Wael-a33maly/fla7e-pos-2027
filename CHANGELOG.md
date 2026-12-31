@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [P7] — 2026-12-31
+
+### P7-1 — Print Preferences (`printPreferences`) & Settings UI
+- Added `InvoicePrintModeOption`, `SheetPrintModeOption`, and `PrintPreferences` (`cash`, `credit`, `cash_collection`, `marginsMm`) to `src/types/pos.ts` (`TenantSettings` and `StoreSettings`).
+- Added `GET /api/v1/settings/print-preferences` and `PUT /api/v1/settings/print-preferences` in `server.ts` with RBAC (`super_admin`, `tenant_admin`, `branch_manager` allowed; `cashier` receives `403`).
+- Added `src/components/settings/PrintPreferencesPanel.tsx` and mounted it inside `src/components/PrintTemplatesView.tsx` (table per invoice type, paper format selector disallowing `thermal` for `credit`/`cash_collection`, 4 margin inputs `0..40mm`, preview action).
+
+### P7-2 — POS Quick Print Format Selector
+- Added compact dropdown (`[data-testid="pos-print-format-select"]`) beside the reprint button in `src/components/PosTerminalView.tsx` showing `افتراضي (...) | حراري | A4 | Letter | Dot-Matrix` with per-invoice override passed to `InvoicePrintModal`.
+
+### P7-3 — Invoices Reprint Flow
+- Updated `src/components/InvoicesShiftsView.tsx` row action label to `"إعادة طباعة"` (`data-testid="invoice-reprint-btn-*"`), opening `InvoicePrintModal` with the invoice category's configured default format, override buttons (including `Dot-Matrix`), and copy count (`1..10`).
+
+### P7-4 — Dynamic `@page` Margins
+- Added `DEFAULT_PRINT_PREFERENCES`, `sanitizePrintPreferences`, `formatPageMarginCss`, and `resolvePreferredPrintMode` in `src/utils/invoicePrintA4.ts`.
+- Applied dynamic `@page { size: ...; margin: ...; }` across A4, Letter, and Dot-Matrix HTML renderers and `InvoicePrintModal` print/PDF actions without altering template widths (`210mm`, `215.9mm`, `190mm`). Equal 4-side margins collapse cleanly to shorthand (e.g., `10mm`) for P5 compatibility.
+
+### Verification
+- Added `tests/p7.ts` covering defaults, sanitization/clamping, credit→A4 / Letter override / thermal fallback, `@page` margins, API persistence, and cashier `403` RBAC (`8/8 PASS`).
+
 ## [P6] — 2026-12-31
 
 ### P6-1 — PWA, Service Worker, Web Push (VAPID) & Background Sync

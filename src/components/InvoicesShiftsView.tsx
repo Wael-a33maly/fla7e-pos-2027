@@ -726,11 +726,12 @@ export const InvoicesShiftsView: React.FC = () => {
                               )}
                               <button
                                 type="button"
+                                data-testid={`invoice-reprint-btn-${inv.id}`}
                                 onClick={() => setPreviewInvoice(inv)}
                                 className="inline-flex items-center gap-1 text-teal-700 dark:text-teal-400 font-semibold hover:underline"
                               >
                                 <Eye className="w-3.5 h-3.5" />
-                                <span>معاينة / طباعة</span>
+                                <span>إعادة طباعة</span>
                               </button>
                               {can('invoice.edit') && inv.status === 'completed' && (() => {
                                 const linkedShift = shifts.find((s) => s.id === inv.shiftId);

@@ -3,13 +3,77 @@ import type {
   Customer,
   DefaultInvoicePaperOption,
   Invoice,
+  InvoicePrintModeOption,
+  PrintPageMargins,
+  PrintPreferences,
+  SheetPrintModeOption,
   Tenant,
+  TenantSettings,
 } from '../types/pos';
 import { formatDateTimeEn } from './formatters';
 import { numberToArabicTafqeet } from './tafqeetAr';
 
 export type SheetPaperKind = 'a4' | 'letter';
 export type InvoiceSheetCategory = 'cash' | 'credit' | 'cash_collection';
+
+export const DEFAULT_PRINT_PREFERENCES: PrintPreferences = {
+  cash: 'thermal',
+  credit: 'a4',
+  cash_collection: 'a4',
+  marginsMm: { top: 10, right: 10, bottom: 10, left: 10 },
+};
+
+function clampMarginValue(val: unknown, fallback = 10): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(40, Number(n.toFixed(1))));
+}
+
+export function sanitizePrintPreferences(raw?: Partial<PrintPreferences> | null): PrintPreferences {
+  const cashRaw = raw?.cash;
+  const creditRaw = raw?.credit;
+  const colRaw = raw?.cash_collection;
+  const validAll: InvoicePrintModeOption[] = ['thermal', 'a4', 'letter', 'dot_matrix'];
+  const validSheet: SheetPrintModeOption[] = ['a4', 'letter', 'dot_matrix'];
+  const m = raw?.marginsMm;
+  return {
+    cash: validAll.includes(cashRaw as InvoicePrintModeOption) ? (cashRaw as InvoicePrintModeOption) : 'thermal',
+    credit: validSheet.includes(creditRaw as SheetPrintModeOption) ? (creditRaw as SheetPrintModeOption) : 'a4',
+    cash_collection: validSheet.includes(colRaw as SheetPrintModeOption) ? (colRaw as SheetPrintModeOption) : 'a4',
+    marginsMm: {
+      top: clampMarginValue(m?.top, 10),
+      right: clampMarginValue(m?.right, 10),
+      bottom: clampMarginValue(m?.bottom, 10),
+      left: clampMarginValue(m?.left, 10),
+    },
+  };
+}
+
+export function formatPageMarginCss(margins?: Partial<PrintPageMargins> | null): string {
+  const t = clampMarginValue(margins?.top, 10);
+  const r = clampMarginValue(margins?.right, 10);
+  const b = clampMarginValue(margins?.bottom, 10);
+  const l = clampMarginValue(margins?.left, 10);
+  if (t === r && r === b && b === l) return `${t}mm`;
+  return `${t}mm ${r}mm ${b}mm ${l}mm`;
+}
+
+export function resolvePreferredPrintMode(
+  invoice: Invoice | null | undefined,
+  settings?: Partial<TenantSettings> | null,
+  overrideMode?: InvoicePrintModeOption | null
+): InvoicePrintModeOption {
+  const prefs = sanitizePrintPreferences(settings?.printPreferences);
+  const cat = invoice ? resolveInvoiceCategoryForSheet(invoice) : 'cash';
+  const mandatorySheet = cat === 'credit' || cat === 'cash_collection';
+  if (overrideMode) {
+    if (mandatorySheet && overrideMode === 'thermal') return prefs[cat];
+    return overrideMode;
+  }
+  if (cat === 'credit') return prefs.credit;
+  if (cat === 'cash_collection') return prefs.cash_collection;
+  return prefs.cash;
+}
 
 export interface InvoicePrintRenderOptions {
   tenant: Tenant;
@@ -22,6 +86,7 @@ export interface InvoicePrintRenderOptions {
   termsText?: string;
   footerText?: string;
   accentColor?: string;
+  marginsMm?: Partial<PrintPageMargins>;
 }
 
 const LAST_PAPER_STORAGE_PREFIX = 'a33maly_last_invoice_paper_';
@@ -95,11 +160,14 @@ export function resolveInitialInvoicePaper(params: {
       : 'thermal');
 
   if (invoice) {
+    const prefs = sanitizePrintPreferences(tenant.settings?.printPreferences);
     const cat = resolveInvoiceCategoryForSheet(invoice);
     if (cat === 'credit' || cat === 'cash_collection') {
-      const remembered = getRememberedInvoicePaper(tenant.id, settingsDefault);
-      if (remembered === 'letter' || remembered === 'a4') return remembered;
-      return tenant.settings?.paperSize === 'letter' ? 'letter' : 'a4';
+      const mode = prefs[cat];
+      return mode === 'dot_matrix' ? 'letter' : mode;
+    }
+    if (tenant.settings?.printPreferences?.cash) {
+      return prefs.cash === 'dot_matrix' ? 'letter' : prefs.cash;
     }
     if (invoice.printFormat === 'a4') {
       return tenant.settings?.paperSize === 'letter' ? 'letter' : 'a4';
@@ -377,7 +445,12 @@ export function buildInvoicePrintHtml(
   options: InvoicePrintRenderOptions
 ): string {
   const copies = Math.max(1, Math.min(10, Math.round(options.copies ?? options.tenant.settings?.invoicePrintCopies ?? 1)));
-  const pageRule = paper === 'letter' ? '@page { size: letter portrait; margin: 10mm; }' : '@page { size: A4 portrait; margin: 10mm; }';
+  const marginCss = formatPageMarginCss(
+    options.marginsMm || sanitizePrintPreferences(options.tenant.settings?.printPreferences).marginsMm
+  );
+  const pageRule = paper === 'letter'
+    ? `@page { size: letter portrait; margin: ${marginCss}; }`
+    : `@page { size: A4 portrait; margin: ${marginCss}; }`;
   const sheetWidth = paper === 'letter' ? '215.9mm' : '210mm';
   const pages = Array.from({ length: copies }, () => renderSheetBodyHtml(invoice, paper, options)).join(
     '<div class="copy-break"></div>'
@@ -627,13 +700,16 @@ export function renderInvoiceLetterDotMatrix(
     renderDotMatrixBodyHtml(invoice, options)
   ).join('<div class="copy-break"></div>');
 
+  const marginCss = formatPageMarginCss(
+    options.marginsMm || sanitizePrintPreferences(options.tenant.settings?.printPreferences).marginsMm
+  );
   return `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="utf-8" />
   <title>${escapeHtml(invoice.invoiceNumber)} — Dot-Matrix Letter</title>
   <style>
-    @page { size: letter portrait; margin: 10mm; }
+    @page { size: letter portrait; margin: ${marginCss}; }
     * { box-sizing: border-box; box-shadow: none !important; text-shadow: none !important; }
     body {
       margin: 0;

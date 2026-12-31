@@ -24,7 +24,7 @@
     "test:load:sales": "node scripts/run-load-test.mjs sales after",
     "test:load:sync": "node scripts/run-load-test.mjs sync after",
     "api:docs": "tsx scripts/generate-api-docs.mjs",
-    "vapid:generate": "node scripts/generate-vapid.mjs"
+    "vapid:generate": "tsx scripts/generate-vapid.mjs"
   },
   "dependencies": {
     "@zxing/browser": "^0.2.1",

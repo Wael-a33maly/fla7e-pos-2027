@@ -6,10 +6,12 @@ import {
   isMandatoryA4Category,
   resolveInvoiceCategory,
 } from '../services/printTemplates';
-import type { DefaultInvoicePaperOption, Invoice } from '../types/pos';
+import type { DefaultInvoicePaperOption, Invoice, InvoicePrintModeOption } from '../types/pos';
 import {
+  formatPageMarginCss,
   getActivePrinterType,
-  resolveInitialInvoicePaper,
+  resolvePreferredPrintMode,
+  sanitizePrintPreferences,
   setRememberedInvoicePaper,
 } from '../utils/invoicePrintA4';
 import { printDocument } from '../utils/print';
@@ -21,12 +23,14 @@ export interface InvoicePrintModalProps {
   invoice: Invoice | null;
   onClose: () => void;
   defaultPaper?: DefaultInvoicePaperOption;
+  defaultMode?: InvoicePrintModeOption;
 }
 
 export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
   invoice,
   onClose,
   defaultPaper,
+  defaultMode,
 }) => {
   const {
     currentTenant,
@@ -40,13 +44,17 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
 
   const printRef = useRef<HTMLDivElement>(null);
   const activePrinterType = getActivePrinterType(currentTenant.settings);
+  const effectivePrefs = sanitizePrintPreferences(currentTenant.settings?.printPreferences);
 
+  const computeInitialMode = (): InvoicePrintModeOption =>
+    resolvePreferredPrintMode(invoice, currentTenant.settings, defaultMode || defaultPaper || null);
+
+  const initialMode = computeInitialMode();
   const [paperMode, setPaperMode] = useState<DefaultInvoicePaperOption>(() =>
-    defaultPaper ||
-    resolveInitialInvoicePaper({ invoice, tenant: currentTenant })
+    initialMode === 'dot_matrix' ? 'letter' : initialMode
   );
   const [forceDotMatrix, setForceDotMatrix] = useState<boolean>(
-    activePrinterType === 'dot_matrix'
+    initialMode === 'dot_matrix' || activePrinterType === 'dot_matrix'
   );
   const [copies, setCopies] = useState<number>(() =>
     Math.max(1, Math.min(10, Number(currentTenant.settings?.invoicePrintCopies ?? 1)))
@@ -54,16 +62,21 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
 
   useEffect(() => {
     if (!invoice) return;
-    const resolved =
-      defaultPaper || resolveInitialInvoicePaper({ invoice, tenant: currentTenant });
-    setPaperMode(
-      activePrinterType === 'dot_matrix' && resolved === 'thermal' ? 'letter' : resolved
+    const resolved = resolvePreferredPrintMode(
+      invoice,
+      currentTenant.settings,
+      defaultMode || defaultPaper || null
     );
-    setForceDotMatrix(activePrinterType === 'dot_matrix');
+    const nextPaper: DefaultInvoicePaperOption =
+      resolved === 'dot_matrix' ? 'letter' : resolved;
+    setPaperMode(
+      activePrinterType === 'dot_matrix' && nextPaper === 'thermal' ? 'letter' : nextPaper
+    );
+    setForceDotMatrix(resolved === 'dot_matrix' || activePrinterType === 'dot_matrix');
     setCopies(
       Math.max(1, Math.min(10, Number(currentTenant.settings?.invoicePrintCopies ?? 1)))
     );
-  }, [invoice, defaultPaper, currentTenant, activePrinterType]);
+  }, [invoice, defaultPaper, defaultMode, currentTenant, activePrinterType]);
 
   if (!invoice) return null;
 
@@ -92,11 +105,13 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
     return pageSize;
   };
 
+  const dynamicMarginCss = formatPageMarginCss(effectivePrefs.marginsMm);
+
   const handlePrint = () => {
     printDocument(`فاتورة-${invoice.invoiceNumber}`, {
       target: printRef.current,
       pageSize: resolvePageSpec(),
-      pageMargin: effectivePaper === 'thermal' ? '0mm' : '10mm',
+      pageMargin: effectivePaper === 'thermal' ? '0mm' : dynamicMarginCss,
       copies,
     });
   };
@@ -109,7 +124,7 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
     printDocument(`PDF-فاتورة-${invoice.invoiceNumber}`, {
       target: printRef.current,
       pageSize: effectivePaper === 'thermal' ? 'A4 portrait' : resolvePageSpec(),
-      pageMargin: '10mm',
+      pageMargin: dynamicMarginCss,
       copies,
     });
   };
@@ -176,14 +191,32 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
               <button
                 type="button"
                 data-testid="print-mode-letter"
-                onClick={() => handleSelectPaper('letter')}
+                onClick={() => {
+                  setForceDotMatrix(false);
+                  handleSelectPaper('letter');
+                }}
                 className={`px-2.5 py-1 font-bold transition ${
-                  effectivePaper === 'letter'
+                  effectivePaper === 'letter' && !isDotMatrixActive
                     ? 'bg-teal-700 text-white'
                     : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                 }`}
               >
                 Letter
+              </button>
+              <button
+                type="button"
+                data-testid="print-mode-dot-matrix"
+                onClick={() => {
+                  handleSelectPaper('letter');
+                  setForceDotMatrix(true);
+                }}
+                className={`px-2.5 py-1 font-bold transition ${
+                  isDotMatrixActive
+                    ? 'bg-teal-700 text-white'
+                    : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                Dot-Matrix
               </button>
             </div>
 

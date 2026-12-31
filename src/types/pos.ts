@@ -122,6 +122,15 @@ export type InvoiceSystemMode = 'thermal_only' | 'multi_invoice';
 export type InvoicePrintFormat = 'thermal' | 'a4';
 export type InvoicePaperSize = 'a4' | 'letter';
 export type DefaultInvoicePaperOption = 'thermal' | 'a4' | 'letter';
+export type InvoicePrintModeOption = 'thermal' | 'a4' | 'letter' | 'dot_matrix';
+export type SheetPrintModeOption = 'a4' | 'letter' | 'dot_matrix';
+
+export interface PrintPreferences {
+  cash: InvoicePrintModeOption;
+  credit: SheetPrintModeOption;
+  cash_collection: SheetPrintModeOption;
+  marginsMm: PrintPageMargins;
+}
 export type InvoiceNumberingType =
   | 'cash'
   | 'credit'
@@ -255,6 +264,7 @@ export interface TenantSettings {
   printers?: Record<string, PrinterConfigEntry>;
   activePrinterId?: string;
   printMargins?: PrintPageMargins;
+  printPreferences?: PrintPreferences;
   invoiceSystemMode?: InvoiceSystemMode;
   invoicePrintTemplates?: Partial<Record<InvoicePrintTemplateKey, InvoicePrintTemplateDesign>>;
   receiptHeader: string;
@@ -1163,6 +1173,7 @@ export interface StoreSettings {
   defaultInvoicePaper?: DefaultInvoicePaperOption;
   invoicePrintCopies?: number;
   invoicePrintLogo?: boolean;
+  printPreferences?: PrintPreferences;
   printers?: Record<string, PrinterConfigEntry>;
   activePrinterId?: string;
   paymentMethods: {

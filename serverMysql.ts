@@ -51,6 +51,7 @@ export interface MysqlConnectionConfig {
   password?: string;
   prefix?: string;
   socketPath?: string;
+  ssl?: boolean;
 }
 
 export interface MysqlActiveSessionRow {
@@ -122,8 +123,10 @@ export interface MysqlStoreSnapshot {
 }
 
 function sanitizePrefix(raw?: string): string {
-  const cleaned = String(raw || 'a33_').replace(/[^a-zA-Z0-9_]/g, '');
-  return cleaned || 'a33_';
+  if (raw === undefined || raw === null) return 'a33_';
+  const trimmed = String(raw).trim();
+  if (trimmed === '' || trimmed.toLowerCase() === 'none') return '';
+  return trimmed.replace(/[^a-zA-Z0-9_]/g, '');
 }
 
 const COMMON_LINUX_SOCKETS = [
@@ -133,12 +136,17 @@ const COMMON_LINUX_SOCKETS = [
 ];
 
 function buildConnectCandidates(cfg: MysqlConnectionConfig): mysql.ConnectionOptions[] {
-  const base = {
+  const sslEnabled =
+    cfg.ssl !== undefined
+      ? cfg.ssl
+      : String(process.env.DB_SSL || '').trim().toLowerCase() === 'true';
+  const base: mysql.ConnectionOptions = {
     user: cfg.username,
     password: cfg.password || '',
     database: cfg.database,
     charset: 'utf8mb4',
     connectTimeout: 5000,
+    ...(sslEnabled ? { ssl: { rejectUnauthorized: true } } : {}),
   };
 
   if (cfg.socketPath && cfg.socketPath.trim()) {

@@ -47,6 +47,10 @@ import {
 } from './src/utils/invoiceNumbering';
 import { classifyPaymentMethodType, mergeChartOfAccounts } from './src/utils/accountingEngine';
 import {
+  DEFAULT_PRINT_PREFERENCES,
+  sanitizePrintPreferences,
+} from './src/utils/invoicePrintA4';
+import {
   DEFAULT_STORE_SETTINGS,
   STORE_PAYMENT_METHOD_LABELS,
   createDefaultStoreDeliveryZones,
@@ -100,6 +104,8 @@ import {
 } from './serverP6';
 
 dotenv.config();
+
+const app = express();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -177,7 +183,12 @@ function readFullDbConfig(): DbConfigRecord {
         database: cfg.database || process.env.DB_DATABASE || 'a33maly_pos',
         username: cfg.username || process.env.DB_USERNAME || 'root',
         password: cfg.password ?? process.env.DB_PASSWORD ?? '',
-        prefix: cfg.prefix || 'a33_',
+        prefix:
+          cfg.prefix !== undefined
+            ? cfg.prefix
+            : process.env.DB_PREFIX !== undefined
+              ? process.env.DB_PREFIX
+              : 'a33_',
         socketPath: cfg.socketPath || process.env.DB_SOCKET || '',
       };
     } catch {
@@ -192,7 +203,7 @@ function readFullDbConfig(): DbConfigRecord {
     database: process.env.DB_DATABASE || process.env.MYSQL_DATABASE || '',
     username: process.env.DB_USERNAME || process.env.MYSQL_USER || '',
     password: process.env.DB_PASSWORD || process.env.MYSQL_PASSWORD || '',
-    prefix: process.env.DB_PREFIX || 'a33_',
+    prefix: process.env.DB_PREFIX !== undefined ? process.env.DB_PREFIX : 'a33_',
     socketPath: process.env.DB_SOCKET || '',
   };
 }
@@ -1393,7 +1404,7 @@ async function startServer() {
       'Initial admin password written to /tmp/initial-admin-password.txt (read it, then delete the file). Do NOT log the password.'
     );
   }
-  const app = express();
+  // Express app instance is created at module scope for Passenger default export compatibility
   // Trust the first reverse proxy hop (e.g. Cloud Run / Nginx LB) so req.ip reflects real client IP for rate limiting
   app.set('trust proxy', 1);
   app.use(
@@ -6805,6 +6816,55 @@ async function startServer() {
     });
   }
 
+  app.get('/api/v1/settings/print-preferences', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller) return;
+    const tenant = db.tenants.find((t) => t.id === tenantId);
+    const storePrefs = (db.storeSettings?.[tenantId] as { printPreferences?: typeof DEFAULT_PRINT_PREFERENCES } | undefined)?.printPreferences;
+    const tenantPrefs = tenant?.settings?.printPreferences;
+    const prefs = sanitizePrintPreferences(storePrefs || tenantPrefs || DEFAULT_PRINT_PREFERENCES);
+    res.json({ success: true, printPreferences: prefs });
+  });
+
+  app.put('/api/v1/settings/print-preferences', writeRateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, [
+      'super_admin',
+      'tenant_admin',
+      'branch_manager',
+    ]);
+    if (!caller) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      printPreferences?: Record<string, unknown>;
+    };
+    const rawPrefs = (body.printPreferences || body) as Partial<typeof DEFAULT_PRINT_PREFERENCES>;
+    const sanitized = sanitizePrintPreferences(rawPrefs);
+    const tenantIdx = db.tenants.findIndex((t) => t.id === tenantId);
+    if (tenantIdx === -1) {
+      res.status(404).json({ success: false, message: 'المنشأة غير موجودة.' });
+      return;
+    }
+    db.tenants[tenantIdx].settings = {
+      ...db.tenants[tenantIdx].settings,
+      printPreferences: sanitized,
+    };
+    if (!db.storeSettings) db.storeSettings = {};
+    const prevStore = db.storeSettings[tenantId] || { ...DEFAULT_STORE_SETTINGS };
+    db.storeSettings[tenantId] = {
+      ...prevStore,
+      printPreferences: sanitized,
+    };
+    const rev = bumpTenantRevision(tenantId);
+    saveStore();
+    broadcastTenantEvent(tenantId, 'state.updated', {
+      revision: rev,
+      keys: ['tenants', 'storeSettings'],
+      actorId: caller.id,
+    });
+    res.json({ success: true, printPreferences: sanitized, revision: rev });
+  });
+
   app.get('/api/v1/settings/invoice-numbering', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId);
@@ -8929,3 +8989,6 @@ process.on('uncaughtException', (err) => {
 });
 
 startServer();
+
+export { app };
+export default app;

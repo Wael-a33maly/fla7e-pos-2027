@@ -207,7 +207,7 @@ async function main() {
   zip.file('server.js', bundledServerCode);
   zip.file(
     'app.js',
-    "if (!process.env.NODE_ENV) process.env.NODE_ENV = 'production';\nimport './server.js';\n"
+    "if (!process.env.NODE_ENV) process.env.NODE_ENV = 'production';\nimport app from './server.js';\nexport default app;\n"
   );
   zip.file('package.json', JSON.stringify(hostingPkg, null, 2) + '\n');
   zip.file('.env.example', envExample);

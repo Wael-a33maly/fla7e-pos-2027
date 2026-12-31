@@ -37,6 +37,7 @@ import {
 } from '../types/pos';
 import { printDocument } from '../utils/print';
 import { InvoicePrintDocument } from './InvoicePrintDocument';
+import { PrintPreferencesPanel } from './settings/PrintPreferencesPanel';
 
 const ACCENT_PRESETS = [
   { label: 'أخضر زمردي', value: '#0F766E' },
@@ -396,6 +397,18 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
 
   return (
     <div className="space-y-4">
+      <PrintPreferencesPanel
+        settingsForm={settingsForm}
+        onChangeSettings={onChangeSettings}
+        onPreviewCategory={(cat) => {
+          const map: Record<'cash' | 'credit' | 'cash_collection', InvoicePrintTemplateKey> = {
+            cash: settingsForm.printPreferences?.cash === 'thermal' ? 'cash_thermal' : 'cash_a4',
+            credit: 'credit_a4',
+            cash_collection: 'cash_under_collection_a4',
+          };
+          setSelectedKey(map[cat]);
+        }}
+      />
       {/* Unified Print, Paper & System Controls Bar */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4 no-print">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3.5">

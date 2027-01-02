@@ -2,6 +2,7 @@
 const SW_VERSION = 'a33maly-sw-v1';
 const STATIC_CACHE = `${SW_VERSION}-static`;
 const API_CACHE = `${SW_VERSION}-api`;
+const FONT_CACHE = `${SW_VERSION}-fonts`;
 
 const PRECACHE_URLS = [
   '/',
@@ -68,7 +69,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k.startsWith('a33maly-sw-') && k !== STATIC_CACHE && k !== API_CACHE)
+            .filter((k) => k.startsWith('a33maly-sw-') && k !== STATIC_CACHE && k !== API_CACHE && k !== FONT_CACHE)
             .map((k) => caches.delete(k))
         )
       )
@@ -107,6 +108,29 @@ self.addEventListener('fetch', (event) => {
   if (!req || req.url.startsWith('chrome-extension:')) return;
 
   const url = new URL(req.url);
+  if (
+    req.method === 'GET' &&
+    (url.origin === 'https://fonts.googleapis.com' || url.origin === 'https://fonts.gstatic.com')
+  ) {
+    event.respondWith(
+      caches.open(FONT_CACHE).then(async (cache) => {
+        const cached = await cache.match(req);
+        if (url.origin === 'https://fonts.gstatic.com' && cached) {
+          return cached;
+        }
+        const net = fetch(req)
+          .then((res) => {
+            if (res && (res.ok || res.type === 'opaque')) {
+              cache.put(req, res.clone()).catch(() => {});
+            }
+            return res;
+          })
+          .catch(() => cached || Response.error());
+        return cached || net;
+      })
+    );
+    return;
+  }
   if (url.origin !== self.location.origin) return;
 
   // Network-Only for all mutations and SSE/stream/ping endpoints

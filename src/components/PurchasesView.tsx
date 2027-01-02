@@ -38,6 +38,14 @@ import { PdfShareMenu } from './ui/PdfShareMenu';
 import { buildPurchaseShareText } from '../utils/shareDocument';
 import { buildConfiguredOrSequentialInvoiceNumber } from '../utils/safeMath';
 import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
+import {
+  convertQtyToBase,
+  getEffectiveVariantUnits,
+  isMultiUnitEnabled,
+  isProductStockable,
+  NON_STOCKABLE_PURCHASE_ERROR,
+  resolveVariantUnitCost,
+} from '../utils/variantUnits';
 
 type DraftItem = PurchaseInvoice['items'][number] & {
   barcode?: string;
@@ -66,6 +74,7 @@ export const PurchasesView: React.FC = () => {
     can,
     canAccessRecord,
     products,
+    units,
     suppliers,
     purchases,
     accountingVouchers,
@@ -296,7 +305,9 @@ export const PurchasesView: React.FC = () => {
         sku: opt.variant.sku,
         pluCode: opt.variant.pluCode,
         priceLabel: formatMoney(opt.variant.cost),
-        stockLabel: `رصيد: ${opt.stockInBranch}`,
+        stockLabel: isProductStockable(opt.product)
+          ? `رصيد: ${opt.stockInBranch}`
+          : 'غير مخزني — لا يمكن شراؤه',
       })),
     [allVariantOptions, formatMoney]
   );
@@ -326,9 +337,19 @@ export const PurchasesView: React.FC = () => {
 
   const addOrIncrementVariant = (option: SearchableVariantOption) => {
     const { product, variant } = option;
+    if (!isProductStockable(product)) {
+      notifyToast('error', NON_STOCKABLE_PURCHASE_ERROR);
+      return;
+    }
+    const baseVu = getEffectiveVariantUnits(variant, currentTenant.settings)[0];
+    const defaultUnitId = baseVu?.unitId || variant.unitId;
+    const defaultUnitName =
+      units.find((u) => u.id === defaultUnitId)?.shortName ||
+      units.find((u) => u.id === defaultUnitId)?.name ||
+      '';
     let nextItems: DraftItem[];
     const existingIdx = draftItems.findIndex(
-      (i) => i.productId === product.id && i.variantId === variant.id
+      (i) => i.productId === product.id && i.variantId === variant.id && (i.unitId || variant.unitId) === defaultUnitId
     );
 
     if (existingIdx >= 0) {
@@ -338,6 +359,7 @@ export const PurchasesView: React.FC = () => {
         return {
           ...it,
           qty: nextQty,
+          qtyBase: convertQtyToBase(nextQty, it.conversionFactor),
           lineTotal: Number((nextQty * it.unitCost).toFixed(decimals)),
         };
       });
@@ -350,6 +372,10 @@ export const PurchasesView: React.FC = () => {
           variantId: variant.id,
           productName: product.name,
           variantName: variant.name,
+          unitId: defaultUnitId,
+          unitName: defaultUnitName || undefined,
+          conversionFactor: 1,
+          qtyBase: 1,
           qty: 1,
           unitCost,
           lineTotal: Number(unitCost.toFixed(decimals)),
@@ -388,10 +414,42 @@ export const PurchasesView: React.FC = () => {
         ? {
             ...it,
             qty,
+            qtyBase: convertQtyToBase(qty, it.conversionFactor),
             lineTotal: Number((qty * it.unitCost).toFixed(decimals)),
           }
         : it
     );
+    setDraftItems(nextItems);
+    const nextTotal = Number(nextItems.reduce((s, i) => s + i.lineTotal, 0).toFixed(decimals));
+    syncPaidIfAuto(nextTotal);
+  };
+
+  const updateLineUnit = (idx: number, nextUnitId: string) => {
+    const nextItems = draftItems.map((it, i) => {
+      if (i !== idx) return it;
+      const opt = allVariantOptions.find(
+        (x) => x.product.id === it.productId && x.variant.id === it.variantId
+      );
+      if (!opt) return it;
+      const effUnits = getEffectiveVariantUnits(opt.variant, currentTenant.settings);
+      const vu = effUnits.find((u) => u.unitId === nextUnitId);
+      if (!vu) return it;
+      const uName =
+        units.find((u) => u.id === vu.unitId)?.shortName ||
+        units.find((u) => u.id === vu.unitId)?.name ||
+        '';
+      const nextCost = resolveVariantUnitCost(opt.variant, vu, Math.max(2, decimals));
+      return {
+        ...it,
+        unitId: vu.unitId,
+        variantUnitId: vu.isBase ? undefined : vu.id,
+        unitName: uName || undefined,
+        conversionFactor: vu.conversionFactor,
+        qtyBase: convertQtyToBase(it.qty, vu.conversionFactor),
+        unitCost: nextCost,
+        lineTotal: Number((it.qty * nextCost).toFixed(decimals)),
+      };
+    });
     setDraftItems(nextItems);
     const nextTotal = Number(nextItems.reduce((s, i) => s + i.lineTotal, 0).toFixed(decimals));
     syncPaidIfAuto(nextTotal);
@@ -578,15 +636,36 @@ export const PurchasesView: React.FC = () => {
     }
 
     const cleanItems: PurchaseInvoice['items'] = draftItems.map(
-      ({ productId, variantId, productName, variantName, qty, unitCost, lineTotal }) => ({
+      ({
         productId,
         variantId,
         productName,
         variantName,
+        unitId,
+        variantUnitId,
+        unitName,
+        conversionFactor,
+        qtyBase,
         qty,
         unitCost,
         lineTotal,
-      })
+      }) => {
+        const cf = Number(conversionFactor || 1);
+        return {
+          productId,
+          variantId,
+          productName,
+          variantName,
+          ...(unitId ? { unitId } : {}),
+          ...(variantUnitId ? { variantUnitId } : {}),
+          ...(unitName ? { unitName } : {}),
+          ...(cf !== 1 ? { conversionFactor: cf } : {}),
+          qtyBase: qtyBase ?? convertQtyToBase(qty, cf),
+          qty,
+          unitCost,
+          lineTotal,
+        };
+      }
     );
 
     const activeDocType: 'purchase' | 'purchase_return' = activeViewTab === 'return' ? 'purchase_return' : purType;
@@ -1102,14 +1181,40 @@ export const PurchasesView: React.FC = () => {
                         const opt = allVariantOptions.find(
                           (x) => x.product.id === it.productId && x.variant.id === it.variantId
                         );
+                        const effUnits =
+                          opt && isMultiUnitEnabled(currentTenant.settings)
+                            ? getEffectiveVariantUnits(opt.variant, currentTenant.settings)
+                            : [];
                         return (
-                          <tr key={`${it.productId}-${it.variantId}`}>
+                          <tr key={`${it.productId}-${it.variantId}-${it.unitId || idx}`}>
                             <td className="py-2.5 px-3">
                               <div className="font-semibold text-slate-900 dark:text-slate-100">{it.productName}</div>
-                              <div className="text-[11px] text-slate-500 font-mono-tabular">
-                                {it.variantName}
-                                {it.barcode ? ` · ${it.barcode}` : ''}
-                                {it.sku ? ` · ${it.sku}` : ''}
+                              <div className="text-[11px] text-slate-500 font-mono-tabular flex flex-wrap items-center gap-1.5">
+                                <span>
+                                  {it.variantName}
+                                  {it.barcode ? ` · ${it.barcode}` : ''}
+                                  {it.sku ? ` · ${it.sku}` : ''}
+                                </span>
+                                {effUnits.length > 1 && opt && (
+                                  <select
+                                    data-testid={`purchase-unit-select-${it.variantId}`}
+                                    value={it.unitId || opt.variant.unitId}
+                                    onChange={(e) => updateLineUnit(idx, e.target.value)}
+                                    className="rounded border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 text-teal-800 dark:text-teal-200 px-1.5 py-0.5 text-[11px] font-bold"
+                                  >
+                                    {effUnits.map((vu) => {
+                                      const uLabel =
+                                        units.find((u) => u.id === vu.unitId)?.shortName ||
+                                        units.find((u) => u.id === vu.unitId)?.name ||
+                                        vu.unitId;
+                                      return (
+                                        <option key={vu.id} value={vu.unitId}>
+                                          {uLabel}
+                                        </option>
+                                      );
+                                    })}
+                                  </select>
+                                )}
                               </div>
                             </td>
                             <td className="py-2.5 px-3 text-center tabular-nums font-semibold text-slate-600 dark:text-slate-300">

@@ -10,6 +10,7 @@ import {
   PrintPageMargins,
   TenantSettings,
 } from '../types/pos';
+import { resolveEffectivePrintPreferences } from '../utils/invoicePrintA4';
 
 export const DEFAULT_PRINT_MARGINS: PrintPageMargins = {
   top: 10,
@@ -40,15 +41,15 @@ export const DEFAULT_A4_TYPOGRAPHY: Required<InvoiceTypographySettings> = {
 
 export const DEFAULT_THERMAL_TYPOGRAPHY: Required<InvoiceTypographySettings> = {
   fontFamily: 'cairo',
-  headerFontSize: 10,
-  titleFontSize: 12,
-  metaFontSize: 9.5,
-  tableHeaderFontSize: 9.5,
-  tableBodyFontSize: 9.5,
-  tableCellPaddingY: 3,
+  headerFontSize: 13,
+  titleFontSize: 16,
+  metaFontSize: 12,
+  tableHeaderFontSize: 12,
+  tableBodyFontSize: 12.5,
+  tableCellPaddingY: 4,
   tableBoldItems: true,
-  totalsFontSize: 10.5,
-  footerFontSize: 9,
+  totalsFontSize: 14,
+  footerFontSize: 11.5,
 };
 
 export const PRINT_TEMPLATE_LABELS: Record<
@@ -387,15 +388,15 @@ export function resolveEffectiveTypography(
   };
   return {
     fontFamily: t?.fontFamily || base.fontFamily,
-    headerFontSize: clamp(t?.headerFontSize, base.headerFontSize + scaleDelta, 7.5, 16),
-    titleFontSize: clamp(t?.titleFontSize, base.titleFontSize + scaleDelta, 10, 22),
-    metaFontSize: clamp(t?.metaFontSize, base.metaFontSize + scaleDelta, 7.5, 14),
-    tableHeaderFontSize: clamp(t?.tableHeaderFontSize, base.tableHeaderFontSize + scaleDelta, 7.5, 14),
-    tableBodyFontSize: clamp(t?.tableBodyFontSize, base.tableBodyFontSize + scaleDelta, 7.5, 14),
+    headerFontSize: clamp(t?.headerFontSize, base.headerFontSize + scaleDelta, 8, 18),
+    titleFontSize: clamp(t?.titleFontSize, base.titleFontSize + scaleDelta, 11, 24),
+    metaFontSize: clamp(t?.metaFontSize, base.metaFontSize + scaleDelta, 8, 16),
+    tableHeaderFontSize: clamp(t?.tableHeaderFontSize, base.tableHeaderFontSize + scaleDelta, 8, 16),
+    tableBodyFontSize: clamp(t?.tableBodyFontSize, base.tableBodyFontSize + scaleDelta, 8, 16),
     tableCellPaddingY: clamp(t?.tableCellPaddingY, base.tableCellPaddingY, 1.5, 9),
     tableBoldItems: t?.tableBoldItems ?? base.tableBoldItems,
-    totalsFontSize: clamp(t?.totalsFontSize, base.totalsFontSize + scaleDelta, 8, 16),
-    footerFontSize: clamp(t?.footerFontSize, base.footerFontSize + scaleDelta, 7.5, 13),
+    totalsFontSize: clamp(t?.totalsFontSize, base.totalsFontSize + scaleDelta, 9, 18),
+    footerFontSize: clamp(t?.footerFontSize, base.footerFontSize + scaleDelta, 8, 15),
   };
 }
 
@@ -424,6 +425,7 @@ export function resolveEffectiveMargins(
   settings: TenantSettings | undefined,
   template?: Partial<InvoicePrintTemplateDesign>
 ): PrintPageMargins {
+  const prefs = resolveEffectivePrintPreferences(settings);
   const fallback =
     template?.paperType === 'thermal' ? DEFAULT_THERMAL_MARGINS : DEFAULT_PRINT_MARGINS;
   const source =
@@ -431,7 +433,7 @@ export function resolveEffectiveMargins(
       ? template.customMargins
       : template?.paperType === 'thermal'
       ? template.customMargins || DEFAULT_THERMAL_MARGINS
-      : settings?.printMargins;
+      : prefs.marginsMm;
 
   return {
     top: clampMarginMm(source?.top, fallback.top),
@@ -450,13 +452,14 @@ export function resolveEffectivePrintFormat(
   category: InvoiceCategory = 'cash',
   requestedFormat?: InvoicePrintFormat
 ): InvoicePrintFormat {
-  if (isMandatoryA4Category(category)) {
-    return 'a4';
-  }
   if (requestedFormat === 'a4' || requestedFormat === 'thermal') {
     return requestedFormat;
   }
-  return settings?.defaultPrintFormat || 'thermal';
+  if (category === 'credit' || category === 'cash_under_collection') {
+    return 'a4';
+  }
+  const prefs = resolveEffectivePrintPreferences(settings);
+  return prefs.cash === 'thermal' ? 'thermal' : 'a4';
 }
 
 export function resolveInvoiceCategory(invoice: Pick<Invoice, 'invoiceCategory' | 'payments'>): InvoiceCategory {
@@ -500,4 +503,51 @@ export function getInvoiceCategoryLabel(category: InvoiceCategory): string {
   if (category === 'credit') return 'فاتورة آجلة';
   if (category === 'cash_under_collection') return 'نقدية تحت التحصيل';
   return 'فاتورة نقدية';
+}
+
+export interface ConfiguredPrintTemplateOption {
+  key: InvoicePrintTemplateKey;
+  label: string;
+  badge: string;
+  paperType: InvoicePrintFormat;
+  template: InvoicePrintTemplateDesign;
+}
+
+const ORDERED_TEMPLATE_KEYS: InvoicePrintTemplateKey[] = [
+  'cash_thermal',
+  'cash_a4',
+  'credit_a4',
+  'cash_under_collection_a4',
+  'return_a4',
+];
+
+export function resolvePreferredTemplateKey(
+  settings: TenantSettings | undefined,
+  category: InvoiceCategory = 'cash',
+  invoiceType?: Invoice['type']
+): InvoicePrintTemplateKey {
+  if (invoiceType === 'return') return 'return_a4';
+  if (category === 'credit') return 'credit_a4';
+  if (category === 'cash_under_collection') return 'cash_under_collection_a4';
+  const prefs = resolveEffectivePrintPreferences(settings);
+  return prefs.cash === 'thermal' ? 'cash_thermal' : 'cash_a4';
+}
+
+export function getConfiguredTemplateOptions(
+  settings: TenantSettings | undefined
+): ConfiguredPrintTemplateOption[] {
+  const merged = mergeInvoicePrintTemplates(settings?.invoicePrintTemplates);
+  return ORDERED_TEMPLATE_KEYS.map((key) => {
+    const tpl = merged[key];
+    const meta = PRINT_TEMPLATE_LABELS[key];
+    const customTitle = (tpl.title || '').trim();
+    const label = customTitle ? `${customTitle} (${meta.badge})` : meta.name;
+    return {
+      key,
+      label,
+      badge: meta.badge,
+      paperType: tpl.paperType,
+      template: tpl,
+    };
+  });
 }

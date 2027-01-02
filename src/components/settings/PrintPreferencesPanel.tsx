@@ -8,7 +8,7 @@ import type {
   SheetPrintModeOption,
   TenantSettings,
 } from '../../types/pos';
-import { sanitizePrintPreferences } from '../../utils/invoicePrintA4';
+import { resolveEffectivePrintPreferences, sanitizePrintPreferences } from '../../utils/invoicePrintA4';
 
 interface PrintPreferencesPanelProps {
   settingsForm: TenantSettings;
@@ -34,16 +34,30 @@ export const PrintPreferencesPanel: React.FC<PrintPreferencesPanelProps> = ({
   onChangeSettings,
   onPreviewCategory,
 }) => {
-  const { currentTenant, currentUser, notifyToast } = usePos();
+  const { currentTenant, currentUser, updateTenantSettings, notifyToast } = usePos();
   const [saving, setSaving] = useState(false);
 
-  const prefs = sanitizePrintPreferences(settingsForm.printPreferences);
+  const prefs = resolveEffectivePrintPreferences(settingsForm);
+
+  const buildNextSettings = (next: PrintPreferences): TenantSettings => {
+    const clean = sanitizePrintPreferences(next);
+    return {
+      ...settingsForm,
+      printPreferences: clean,
+      printMargins: { ...clean.marginsMm },
+      defaultPrintFormat: clean.cash === 'thermal' ? 'thermal' : 'a4',
+      defaultInvoicePaper: clean.cash === 'dot_matrix' ? 'letter' : clean.cash,
+      paperSize:
+        clean.credit === 'letter' || clean.credit === 'dot_matrix'
+          ? 'letter'
+          : clean.credit === 'a4'
+          ? 'a4'
+          : settingsForm.paperSize,
+    };
+  };
 
   const updatePrefs = (next: PrintPreferences) => {
-    onChangeSettings({
-      ...settingsForm,
-      printPreferences: next,
-    });
+    onChangeSettings(buildNextSettings(next));
   };
 
   const updateMargin = (side: keyof PrintPageMargins, raw: string) => {
@@ -72,7 +86,12 @@ export const PrintPreferencesPanel: React.FC<PrintPreferencesPanelProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
-        updatePrefs(sanitizePrintPreferences(json.printPreferences));
+        const nextSettings = buildNextSettings(sanitizePrintPreferences(json.printPreferences));
+        onChangeSettings(nextSettings);
+        updateTenantSettings({
+          ...currentTenant,
+          settings: nextSettings,
+        });
         notifyToast('success', 'تم حفظ تفضيلات الطباعة والهوامش بنجاح.');
       } else {
         notifyToast('error', json.message || 'تعذر حفظ تفضيلات الطباعة.');

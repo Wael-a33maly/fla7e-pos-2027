@@ -13,6 +13,8 @@ import { Download, Printer } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
 import { formatDateTimeEn } from '../utils/formatters';
 import { printDocument } from '../utils/print';
+import { isProductStockable } from '../utils/variantUnits';
+import { MultiUnitStockReports } from './reports/MultiUnitStockReports';
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, ArcElement, Tooltip, Legend);
 
@@ -26,6 +28,7 @@ export const ReportsView: React.FC = () => {
     canAccessRecord,
     categories,
     products,
+    units,
     invoices,
     expenses,
     warehouseInvoices,
@@ -69,15 +72,22 @@ export const ReportsView: React.FC = () => {
     let tax = 0;
     let returns = 0;
     let cogs = 0;
+    const stockableMap = new Map(products.map((p) => [p.id, p.isStockable !== false]));
+    const isItemStockable = (it: { productId: string; isStockable?: boolean }) =>
+      it.isStockable !== false && stockableMap.get(it.productId) !== false;
     for (const inv of completedInvoices) {
       if (inv.type === 'sale') {
         grossSales += inv.netTotal;
         discounts += inv.discount;
         tax += inv.tax;
-        for (const it of inv.items) cogs += it.cost * it.qty;
+        for (const it of inv.items) {
+          if (isItemStockable(it)) cogs += it.cost * it.qty;
+        }
       } else {
         returns += inv.netTotal;
-        for (const it of inv.items) cogs -= it.cost * it.qty;
+        for (const it of inv.items) {
+          if (isItemStockable(it)) cogs -= it.cost * it.qty;
+        }
       }
     }
     const totalExpenses = expenses
@@ -114,6 +124,7 @@ export const ReportsView: React.FC = () => {
     let invCost = 0;
     let invRetail = 0;
     for (const p of products) {
+      if (!isProductStockable(p)) continue;
       for (const v of p.variants) {
         const qty =
           effectiveBranchFilter === 'all'
@@ -184,10 +195,12 @@ export const ReportsView: React.FC = () => {
       );
       const adjustmentNet = bWh.filter((w) => w.type === 'stock_adjustment').reduce((s, w) => s + w.totalCostImpact, 0);
       const wasteLoss = bWh.filter((w) => w.type === 'waste').reduce((s, w) => s + Math.abs(w.totalCostImpact), 0);
-      const invCost = products.reduce(
-        (s, p) => s + p.variants.reduce((vs, v) => vs + (v.stockByBranch[b.id] ?? 0) * v.cost, 0),
-        0
-      );
+      const invCost = products
+        .filter((p) => isProductStockable(p))
+        .reduce(
+          (s, p) => s + p.variants.reduce((vs, v) => vs + (v.stockByBranch[b.id] ?? 0) * v.cost, 0),
+          0
+        );
       const netSales = sales - ret;
       const netProfit = netSales - cogs - exp - wasteLoss + adjustmentNet;
       return {
@@ -474,6 +487,15 @@ export const ReportsView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      <MultiUnitStockReports
+        products={products}
+        units={units}
+        invoices={completedInvoices}
+        settings={currentTenant.settings}
+        branchFilter={effectiveBranchFilter}
+        formatMoney={formatMoney}
+      />
     </div>
   );
 };

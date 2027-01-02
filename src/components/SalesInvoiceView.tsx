@@ -23,14 +23,18 @@ import type {
   InvoiceItem,
   InvoicePayment,
   InvoicePrintFormat,
+  InvoicePrintTemplateKey,
 } from '../types/pos';
 import { getEffectiveTaxRate, isDateInLockedPeriod } from '../utils/accountingCore';
 import {
+  getConfiguredTemplateOptions,
   getInvoiceCategoryLabel,
   isMandatoryA4Category,
   resolveEffectivePrintFormat,
+  resolvePreferredTemplateKey,
 } from '../services/printTemplates';
 import { formatDateEn, formatTimeEn } from '../utils/formatters';
+import { ensureSystemCashCustomer, isSystemCashCustomer } from '../utils/cashCustomer';
 import { buildConfiguredOrSequentialInvoiceNumber } from '../utils/safeMath';
 import { numberToArabicTafqeet } from '../utils/tafqeetAr';
 import {
@@ -109,10 +113,33 @@ export const SalesInvoiceView: React.FC = () => {
   const [dueDate, setDueDate] = useState<string>('');
   const [warehouseId, setWarehouseId] = useState<string>('');
   const [invoiceCategory, setInvoiceCategory] = useState<InvoiceCategory>('cash');
-  const [printFormat, setPrintFormat] = useState<InvoicePrintFormat>(
-    currentTenant.settings.defaultPrintFormat || 'a4'
+  const [selectedTemplateKey, setSelectedTemplateKey] = useState<InvoicePrintTemplateKey>(() =>
+    resolvePreferredTemplateKey(currentTenant.settings, 'cash', 'sale')
   );
-  const [customerId, setCustomerId] = useState<string>('');
+  const [selectedDotMatrix, setSelectedDotMatrix] = useState<boolean>(
+    () => currentTenant.settings.printPreferences?.cash === 'dot_matrix'
+  );
+  const [printFormat, setPrintFormat] = useState<InvoicePrintFormat>(() =>
+    resolveEffectivePrintFormat(currentTenant.settings, 'cash')
+  );
+  const configuredTemplates = useMemo(
+    () => getConfiguredTemplateOptions(currentTenant.settings),
+    [currentTenant.settings]
+  );
+  const preferredTemplateKeyForCategory = useMemo(
+    () => resolvePreferredTemplateKey(currentTenant.settings, invoiceCategory, 'sale'),
+    [currentTenant.settings, invoiceCategory]
+  );
+  const preferredIsDotMatrix = (() => {
+    const prefKey =
+      invoiceCategory === 'cash_under_collection' ? 'cash_collection' : invoiceCategory;
+    return currentTenant.settings.printPreferences?.[prefKey] === 'dot_matrix';
+  })();
+  const cashCustomer = useMemo(
+    () => ensureSystemCashCustomer(customers, currentTenant.id).cashCustomer,
+    [customers, currentTenant.id]
+  );
+  const [customerId, setCustomerId] = useState<string>(() => cashCustomer.id);
   const [salesRepId, setSalesRepId] = useState<string>('');
   const [invoiceNotes, setInvoiceNotes] = useState<string>('');
   const [invoiceNotesEn, setInvoiceNotesEn] = useState<string>('');
@@ -179,7 +206,7 @@ export const SalesInvoiceView: React.FC = () => {
     [branchWarehouses, warehouseId]
   );
 
-  // Enforce mandatory A4 for credit / cash_under_collection
+  // Default from printPreferences[category], always unlocked for per-invoice override
   const effectiveCategory: InvoiceCategory = invoiceCategory;
   const effectivePrintFormat: InvoicePrintFormat = resolveEffectivePrintFormat(
     currentTenant.settings,
@@ -255,10 +282,12 @@ export const SalesInvoiceView: React.FC = () => {
     [customerId, customers]
   );
 
-  const effectiveSalesRepId = salesRepId || selectedCustomer?.salesRepId || '';
+  const effectiveSalesRepId =
+    salesRepId || (isSystemCashCustomer(selectedCustomer) ? '' : selectedCustomer?.salesRepId || '');
   const requiresCustomerAndRep =
     effectiveCategory === 'credit' || effectiveCategory === 'cash_under_collection';
-  const missingCustomer = requiresCustomerAndRep && !customerId;
+  const missingCustomer =
+    requiresCustomerAndRep && (!customerId || isSystemCashCustomer(selectedCustomer));
   const missingSalesRep = requiresCustomerAndRep && !effectiveSalesRepId;
   const partyValidationMessage = missingCustomer && missingSalesRep
     ? 'يرجى اختيار العميل والمندوب المسؤول قبل اعتماد أو طباعة الفاتورة.'
@@ -471,7 +500,7 @@ export const SalesInvoiceView: React.FC = () => {
     setInvoiceNotes('');
     setInvoiceNotesEn('');
     setDueDate('');
-    setCustomerId('');
+    setCustomerId(invoiceCategory === 'cash' ? cashCustomer.id : '');
     setSalesRepId('');
     setPaymentRows([]);
     setUseCustomSplit(false);
@@ -616,7 +645,10 @@ export const SalesInvoiceView: React.FC = () => {
       };
     });
 
-    const effectiveRepId = salesRepId || selectedCustomer?.salesRepId || '';
+    const effectiveCustomerForSave =
+      selectedCustomer || (effectiveCategory === 'cash' ? cashCustomer : null);
+    const effectiveRepId =
+      salesRepId || (isSystemCashCustomer(selectedCustomer) ? '' : selectedCustomer?.salesRepId || '');
     const repObj = effectiveRepId
       ? salesReps.find((r) => r.id === effectiveRepId)
       : undefined;
@@ -654,10 +686,13 @@ export const SalesInvoiceView: React.FC = () => {
         shiftId: myOpenShift.id,
         userId: currentUser.id,
         userName: currentUser.name,
-        customerId: selectedCustomer?.id || null,
-        customerName: selectedCustomer?.name || null,
+        customerId: effectiveCustomerForSave?.id || null,
+        customerName: effectiveCustomerForSave?.name || null,
         salesRepId: repObj?.id || effectiveRepId || undefined,
-        salesRepName: repObj?.name || selectedCustomer?.salesRepName || undefined,
+        salesRepName:
+          repObj?.name ||
+          (isSystemCashCustomer(selectedCustomer) ? undefined : selectedCustomer?.salesRepName) ||
+          undefined,
         invoiceNumber: invNum,
         autoAssignNumber: isConfiguredRule,
         ...(isDualOffline ? { offlineInvoiceNumber: invNum } : {}),
@@ -848,9 +883,17 @@ export const SalesInvoiceView: React.FC = () => {
                         type="button"
                         onClick={() => {
                           setInvoiceCategory(cat);
-                          if (isMandatoryA4Category(cat)) {
-                            setPrintFormat('a4');
+                          if (cat === 'cash' && !customerId) {
+                            setCustomerId(cashCustomer.id);
+                          } else if (cat !== 'cash' && isSystemCashCustomer(selectedCustomer)) {
+                            setCustomerId('');
                           }
+                          const prefKey = resolvePreferredTemplateKey(currentTenant.settings, cat, 'sale');
+                          const prefProp = cat === 'cash_under_collection' ? 'cash_collection' : cat;
+                          const isDmPref = currentTenant.settings.printPreferences?.[prefProp] === 'dot_matrix';
+                          setSelectedTemplateKey(prefKey);
+                          setSelectedDotMatrix(isDmPref);
+                          setPrintFormat(isDmPref ? 'a4' : resolveEffectivePrintFormat(currentTenant.settings, cat));
                           setUseCustomSplit(false);
                         }}
                         className={`px-3 py-1.5 rounded-lg border text-xs font-bold transition ${
@@ -870,22 +913,47 @@ export const SalesInvoiceView: React.FC = () => {
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5 text-xs">
-                <span className="text-slate-500 font-semibold">نموذج الطباعة:</span>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="text-slate-500 font-semibold">قالب ونوع الطباعة:</span>
                 <select
-                  value={effectivePrintFormat}
-                  disabled={isMandatoryA4Category(effectiveCategory)}
-                  onChange={(e) =>
-                    setPrintFormat(e.target.value as InvoicePrintFormat)
-                  }
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 font-semibold disabled:opacity-65"
+                  data-testid="sales-invoice-print-format-select"
+                  value={selectedDotMatrix ? 'dot_matrix' : selectedTemplateKey}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    if (nextVal === 'dot_matrix') {
+                      setSelectedDotMatrix(true);
+                      setSelectedTemplateKey(
+                        resolvePreferredTemplateKey(currentTenant.settings, invoiceCategory, 'sale')
+                      );
+                      setPrintFormat('a4');
+                      return;
+                    }
+                    setSelectedDotMatrix(false);
+                    const nextKey = nextVal as InvoicePrintTemplateKey;
+                    setSelectedTemplateKey(nextKey);
+                    const picked = configuredTemplates.find((t) => t.key === nextKey);
+                    if (picked) {
+                      setPrintFormat(picked.paperType);
+                    }
+                  }}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 font-semibold max-w-[280px]"
                 >
-                  <option value="a4">فاتورة A4 رسمية</option>
-                  <option value="thermal">إيصال حراري 80mm</option>
+                  {configuredTemplates.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {!preferredIsDotMatrix && opt.key === preferredTemplateKeyForCategory
+                        ? `★ ${opt.label} — المفضل`
+                        : opt.label}
+                    </option>
+                  ))}
+                  <option value="dot_matrix">
+                    {preferredIsDotMatrix
+                      ? '★ طباعة نقطية — ماتريكس (Letter · Dot-Matrix) — المفضل'
+                      : 'طباعة نقطية — ماتريكس (Letter · Dot-Matrix)'}
+                  </option>
                 </select>
                 {isMandatoryA4Category(effectiveCategory) && (
-                  <span title="إلزامي A4 للفواتير الآجلة وتحت التحصيل" className="inline-flex">
-                    <Lock className="w-3.5 h-3.5 text-amber-600" />
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    (المفضل: ورقي — قابل للتغيير)
                   </span>
                 )}
               </div>
@@ -950,10 +1018,10 @@ export const SalesInvoiceView: React.FC = () => {
                     {effectiveCategory !== 'cash' ? (
                       <span className="text-rose-600 font-bold">(مطلوب للربط بكشف الحساب)</span>
                     ) : (
-                      <span className="text-slate-400 font-normal">(اختياري — عابر افتراضياً)</span>
+                      <span className="text-teal-700 dark:text-teal-400 font-semibold">(العميل النقدي ثابت افتراضياً)</span>
                     )}
                   </label>
-                  {selectedCustomer && (
+                  {selectedCustomer && !isSystemCashCustomer(selectedCustomer) && (
                     <button
                       type="button"
                       onClick={() => navigateTo('accounting', 'analytical_customers')}
@@ -966,25 +1034,37 @@ export const SalesInvoiceView: React.FC = () => {
                 </div>
                 <SearchablePicker
                   options={customerOptions}
-                  value={customerId}
-                  onChange={handleCustomerChange}
-                  placeholder="اختر العميل أو اتركه فارغاً لعميل نقدي عابر..."
-                  clearable
+                  value={customerId || (effectiveCategory === 'cash' ? cashCustomer.id : '')}
+                  onChange={(nextId) => {
+                    if (!nextId && effectiveCategory === 'cash') {
+                      setCustomerId(cashCustomer.id);
+                      return;
+                    }
+                    handleCustomerChange(nextId);
+                  }}
+                  placeholder={effectiveCategory === 'cash' ? 'عميل نقدي (ثابت)' : 'اختر العميل...'}
+                  clearable={effectiveCategory !== 'cash'}
                 />
               </div>
 
-              <div>
+              <div data-testid="sales-invoice-sales-rep-picker">
                 <label className="block font-semibold text-slate-600 dark:text-slate-400 mb-1">
                   المندوب المسؤول{' '}
-                  {requiresCustomerAndRep && (
+                  {requiresCustomerAndRep ? (
                     <span className="text-rose-600 font-bold">(مطلوب)</span>
+                  ) : (
+                    <span className="text-slate-400 font-normal">(اختياري — يُحتسب في المبيعات والعمولات)</span>
                   )}
                 </label>
                 <SearchablePicker
                   options={salesRepOptions}
                   value={salesRepId}
                   onChange={setSalesRepId}
-                  placeholder={requiresCustomerAndRep ? 'اختر المندوب المسؤول...' : 'بدون مندوب...'}
+                  placeholder={
+                    requiresCustomerAndRep
+                      ? 'اختر المندوب المسؤول...'
+                      : 'اختر المندوب للفاتورة النقدية (اختياري)...'
+                  }
                   clearable
                 />
               </div>
@@ -1537,6 +1617,8 @@ export const SalesInvoiceView: React.FC = () => {
 
       <StatementDocPreviewModal
         target={previewInvoice ? { kind: 'invoice', doc: previewInvoice } : null}
+        defaultTemplateKey={selectedTemplateKey}
+        defaultDotMatrix={selectedDotMatrix}
         onClose={() => setPreviewInvoice(null)}
       />
     </div>

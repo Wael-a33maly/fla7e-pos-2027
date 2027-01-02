@@ -79,6 +79,7 @@ import {
   resolveBestPosWarehouseForBranch,
 } from '../utils/warehouseHelpers';
 import { isCashStoreOrder, isOrderInDriverCustody, isOrderUnpaidOnline } from '../utils/driverHelpers';
+import { ensureSystemCashCustomer, isSystemCashCustomer } from '../utils/cashCustomer';
 import { StoreOrderDetailPrintModal } from './store/StoreOrderDetailPrintModal';
 import { computeMarginPercent } from '../utils/businessAnalytics';
 import { publishCustomerDisplay } from '../utils/customerDisplaySync';
@@ -111,6 +112,17 @@ import {
   writeStorageJson,
 } from '../utils/storage';
 import { normalizeProductImages } from '../utils/productImage';
+import {
+  convertQtyToBase,
+  findVariantByBarcodeWithUnits,
+  getEffectiveVariantUnits,
+  isMultiUnitEnabled,
+  isProductStockable,
+  resolveVariantUnitCost,
+  resolveVariantUnitPrice,
+  roundStockQty,
+} from '../utils/variantUnits';
+import type { VariantUnit } from '../types/pos';
 
 const PosProductThumb: React.FC<{
   src?: string;
@@ -175,8 +187,31 @@ interface CartLine {
   product: Product;
   variant: ProductVariant;
   qty: number;
+  unitId?: string;
+  variantUnitId?: string;
+  unitName?: string;
+  conversionFactor?: number;
+  unitPrice?: number;
+  unitCost?: number;
   batchId?: string;
   serialIds?: string[];
+}
+
+function getCartLineKey(line: Pick<CartLine, 'variant' | 'unitId'>): string {
+  return `${line.variant.id}::${line.unitId || line.variant.unitId}`;
+}
+
+function getCartLineUnitPrice(line: CartLine): number {
+  return line.unitPrice !== undefined ? line.unitPrice : line.variant.price;
+}
+
+function getCartLineUnitCost(line: CartLine): number {
+  return line.unitCost !== undefined ? line.unitCost : line.variant.cost;
+}
+
+function getCartLineCf(line: CartLine): number {
+  const cf = Number(line.conversionFactor);
+  return Number.isFinite(cf) && cf > 0 ? cf : 1;
 }
 
 const PosTooltip: React.FC<{
@@ -297,6 +332,10 @@ export const PosTerminalView: React.FC = () => {
     () => buildScopedStorageKey('pos_cart_draft', currentTenant.id, `${currentUser.id}_${currentBranch.id}`),
     [currentBranch.id, currentTenant.id, currentUser.id]
   );
+  const cashCustomer = useMemo(
+    () => ensureSystemCashCustomer(customers, currentTenant.id).cashCustomer,
+    [customers, currentTenant.id]
+  );
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const userSelectedWarehouseByBranchRef = useRef<Record<string, boolean>>({});
   const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>(
@@ -367,8 +406,8 @@ export const PosTerminalView: React.FC = () => {
   // Multi-invoice & print format state
   const isMultiInvoiceMode = currentTenant.settings.invoiceSystemMode === 'multi_invoice';
   const [invoiceCategory, setInvoiceCategory] = useState<InvoiceCategory>('cash');
-  const [selectedPrintFormat, setSelectedPrintFormat] = useState<InvoicePrintFormat>(
-    () => currentTenant.settings.defaultPrintFormat || 'thermal'
+  const [selectedPrintFormat, setSelectedPrintFormat] = useState<InvoicePrintFormat>(() =>
+    resolveEffectivePrintFormat(currentTenant.settings, 'cash')
   );
   const [creditDueDate, setCreditDueDate] = useState<string>('');
   const [invoiceNotes, setInvoiceNotes] = useState<string>('');
@@ -813,11 +852,14 @@ export const PosTerminalView: React.FC = () => {
         p.variants.some(
           (v) =>
             (v.barcode || '').toLowerCase().includes(q) ||
-            (v.sku || '').toLowerCase().includes(q)
+            (v.sku || '').toLowerCase().includes(q) ||
+            (isMultiUnitEnabled(currentTenant.settings) &&
+              Array.isArray(v.variantUnits) &&
+              v.variantUnits.some((vu) => vu.barcode && vu.barcode.toLowerCase().includes(q)))
         )
       );
     });
-  }, [barcodeQuery, branchProducts, categories, selectedCategoryId]);
+  }, [barcodeQuery, branchProducts, categories, currentTenant.settings, selectedCategoryId]);
 
   useEffect(() => {
     setVisibleVariantLimit(POS_GRID_PAGE_SIZE);
@@ -839,13 +881,18 @@ export const PosTerminalView: React.FC = () => {
   const cartQtyByVariantId = useMemo(() => {
     const map = new Map<string, number>();
     for (const line of cart) {
-      map.set(line.variant.id, line.qty);
+      map.set(line.variant.id, roundStockQty((map.get(line.variant.id) || 0) + line.qty));
     }
     return map;
   }, [cart]);
 
   const subtotal = useMemo(
-    () => Number(cart.reduce((sum, line) => sum + line.variant.price * line.qty, 0).toFixed(currentTenant.settings.decimals)),
+    () =>
+      Number(
+        cart
+          .reduce((sum, line) => sum + getCartLineUnitPrice(line) * line.qty, 0)
+          .toFixed(currentTenant.settings.decimals)
+      ),
     [cart, currentTenant.settings.decimals]
   );
   const totalCartItems = useMemo(
@@ -925,11 +972,11 @@ export const PosTerminalView: React.FC = () => {
       decimals: currentTenant.settings.decimals,
       status: cart.length > 0 ? 'active' : isCompleted ? 'completed' : 'idle',
       items: cart.map((l) => ({
-        id: l.variant.id,
-        name: `${l.product.name} (${l.variant.name})`,
+        id: getCartLineKey(l),
+        name: `${l.product.name} (${l.variant.name}${l.unitName ? ` - ${l.unitName}` : ''})`,
         qty: l.qty,
-        unitPrice: l.variant.price,
-        lineTotal: Number((l.variant.price * l.qty).toFixed(currentTenant.settings.decimals)),
+        unitPrice: getCartLineUnitPrice(l),
+        lineTotal: Number((getCartLineUnitPrice(l) * l.qty).toFixed(currentTenant.settings.decimals)),
         imageUrl: normalizeProductImages(l.product)[0] || '',
       })),
       subtotal,
@@ -957,8 +1004,8 @@ export const PosTerminalView: React.FC = () => {
   ]);
 
   useEffect(() => {
-    setSelectedPrintFormat(currentTenant.settings.defaultPrintFormat || 'thermal');
-  }, [currentTenant.settings.defaultPrintFormat]);
+    setSelectedPrintFormat(resolveEffectivePrintFormat(currentTenant.settings, invoiceCategory));
+  }, [currentTenant.settings, invoiceCategory]);
 
   useEffect(() => {
     if (!isMultiInvoiceMode && invoiceCategory !== 'cash') {
@@ -1078,7 +1125,12 @@ export const PosTerminalView: React.FC = () => {
     }
   };
 
-  const addToCart = (product: Product, variant: ProductVariant, explicitQty?: number) => {
+  const addToCart = (
+    product: Product,
+    variant: ProductVariant,
+    explicitQty?: number,
+    preferredUnit?: VariantUnit | null
+  ) => {
     const useScaleQty =
       explicitQty !== undefined
         ? explicitQty
@@ -1086,10 +1138,26 @@ export const PosTerminalView: React.FC = () => {
         ? scaleWeight
         : 1;
     const qtyToAdd = Number(Math.max(0.001, useScaleQty).toFixed(3));
+    const stockable = isProductStockable(product);
     const availableStock = getVariantWarehouseStock(variant, activeWarehouse?.id, currentBranch.id, warehouses);
-    const currentCartQty = cart.find((l) => l.variant.id === variant.id)?.qty || 0;
+    const multiEnabled = isMultiUnitEnabled(currentTenant.settings);
+    const effUnits = getEffectiveVariantUnits(variant, currentTenant.settings);
+    const selectedVu =
+      preferredUnit && multiEnabled
+        ? effUnits.find((vu) => vu.id === preferredUnit.id || vu.unitId === preferredUnit.unitId) || effUnits[0]
+        : effUnits[0];
+    const unitId = selectedVu?.unitId || variant.unitId;
+    const unitCf = selectedVu?.conversionFactor || 1;
+    const unitName = units.find((u) => u.id === unitId)?.shortName || units.find((u) => u.id === unitId)?.name || 'حبة';
+    const unitPrice = resolveVariantUnitPrice(variant, selectedVu, Math.max(2, currentTenant.settings.decimals));
+    const unitCost = resolveVariantUnitCost(variant, selectedVu, 4);
 
-    if (!allowNegativeStock && Number((currentCartQty + qtyToAdd).toFixed(3)) > availableStock) {
+    const existingBaseQtyInCart = cart
+      .filter((l) => l.variant.id === variant.id)
+      .reduce((s, l) => s + convertQtyToBase(l.qty, getCartLineCf(l)), 0);
+    const addedBaseQty = convertQtyToBase(qtyToAdd, unitCf);
+
+    if (stockable && !allowNegativeStock && roundStockQty(existingBaseQtyInCart + addedBaseQty) > availableStock + 0.0001) {
       notifyToast(
         'warning',
         `الكمية غير متوفرة في ${activeWarehouse?.name || currentBranch.name} (المتوفر: ${availableStock}). يمكنك تمكين البيع بالسالب من الإعدادات.`
@@ -1097,9 +1165,10 @@ export const PosTerminalView: React.FC = () => {
       return;
     }
 
-    const defaultFefoBatch = branchBatchesByVariant.get(variant.id)?.[0];
+    const lineKey = `${variant.id}::${unitId}`;
+    const defaultFefoBatch = stockable ? branchBatchesByVariant.get(variant.id)?.[0] : undefined;
     setCart((prev) => {
-      const idx = prev.findIndex((l) => l.variant.id === variant.id);
+      const idx = prev.findIndex((l) => getCartLineKey(l) === lineKey);
       if (idx >= 0) {
         return prev.map((l, i) =>
           i === idx ? { ...l, qty: Number((l.qty + qtyToAdd).toFixed(3)) } : l
@@ -1111,18 +1180,24 @@ export const PosTerminalView: React.FC = () => {
           product,
           variant,
           qty: qtyToAdd,
+          unitId,
+          variantUnitId: selectedVu?.isBase ? undefined : selectedVu?.id,
+          unitName,
+          conversionFactor: unitCf,
+          unitPrice,
+          unitCost,
           ...(defaultFefoBatch ? { batchId: defaultFefoBatch.id } : {}),
         },
       ];
     });
 
     // Trigger soft flash highlight & smooth auto-scroll inside the cart panel
-    setLastAddedVariantId(variant.id);
+    setLastAddedVariantId(lineKey);
     if (flashTimerRef.current !== null) {
       window.clearTimeout(flashTimerRef.current);
     }
     flashTimerRef.current = window.setTimeout(() => {
-      setLastAddedVariantId((cur) => (cur === variant.id ? null : cur));
+      setLastAddedVariantId((cur) => (cur === lineKey ? null : cur));
       flashTimerRef.current = null;
     }, 1800);
   };
@@ -1191,7 +1266,18 @@ export const PosTerminalView: React.FC = () => {
       return true;
     }
 
-    // 2. O(1) Standard Variant Barcode / Variant SKU / PLU Lookup (trimmed, case-insensitive)
+    // 2. P9-B: Search variant_units.barcode first when multi-unit is enabled, then base variant barcode
+    if (isMultiUnitEnabled(currentTenant.settings)) {
+      const vuHit = findVariantByBarcodeWithUnits(branchProducts, code, currentTenant.settings);
+      if (vuHit && vuHit.matchedAdditionalUnit && vuHit.variantUnit) {
+        addToCart(vuHit.product, vuHit.variant, undefined, vuHit.variantUnit);
+        const unitLabel = units.find((u) => u.id === vuHit.variantUnit?.unitId)?.shortName || '';
+        notifyToast('success', `تمت إضافة: ${vuHit.product.name}${unitLabel ? ` (${unitLabel})` : ''}`);
+        return true;
+      }
+    }
+
+    // 3. O(1) Standard Variant Barcode / Variant SKU / PLU Lookup (trimmed, case-insensitive)
     const normalizedCode = code.toLowerCase();
     const numericPluKey = /^\d+$/.test(code) ? String(parseInt(code, 10)) : '';
     const found =
@@ -1223,10 +1309,13 @@ export const PosTerminalView: React.FC = () => {
     selectedPrintFormat
   );
   const selectedCheckoutCustomer = customers.find((c) => c.id === selectedCustomerId);
-  const effectiveSalesRepId = selectedSalesRepId || selectedCheckoutCustomer?.salesRepId || '';
+  const effectiveSalesRepId =
+    selectedSalesRepId ||
+    (isSystemCashCustomer(selectedCheckoutCustomer) ? '' : selectedCheckoutCustomer?.salesRepId || '');
   const requiresCustomerAndRep =
     effectiveCategory === 'credit' || effectiveCategory === 'cash_under_collection';
-  const missingCustomerForCategory = requiresCustomerAndRep && !selectedCustomerId;
+  const missingCustomerForCategory =
+    requiresCustomerAndRep && (!selectedCustomerId || isSystemCashCustomer(selectedCheckoutCustomer));
   const missingSalesRepForCategory = requiresCustomerAndRep && !effectiveSalesRepId;
   const missingPartyMessage = missingCustomerForCategory && missingSalesRepForCategory
     ? 'يجب اختيار العميل والمندوب المسؤول قبل اعتماد أو طباعة الفاتورة.'
@@ -1278,7 +1367,7 @@ export const PosTerminalView: React.FC = () => {
     if (nonCreditActiveMethods.length > 0 && Math.abs(totalPaid - netTotal) > 0.01) {
       setPaymentAmounts({ [nonCreditActiveMethods[0].id]: netTotal });
     }
-    setSelectedPrintFormat(currentTenant.settings.defaultPrintFormat || 'thermal');
+    setSelectedPrintFormat(resolveEffectivePrintFormat(currentTenant.settings, invoiceCategory));
     setCashTendered(String(netTotal.toFixed(currentTenant.settings.decimals)));
     setShowCheckoutModal(true);
   };
@@ -1312,18 +1401,30 @@ export const PosTerminalView: React.FC = () => {
         line.serialIds && line.serialIds.length > 0
           ? serialRecords.filter((s) => line.serialIds?.includes(s.id))
           : [];
+      const lineUnitId = line.unitId || line.variant.unitId;
+      const lineUnitCf = getCartLineCf(line);
+      const lineUnitPrice = getCartLineUnitPrice(line);
+      const lineUnitCost = getCartLineUnitCost(line);
+      const lineUnitName =
+        line.unitName || units.find((u) => u.id === lineUnitId)?.shortName || 'حبة';
+      const qtyBase = convertQtyToBase(line.qty, lineUnitCf);
       return {
         productId: line.product.id,
         variantId: line.variant.id,
         productName: line.product.name,
         productNameEn: line.product.nameEn || undefined,
         variantName: line.variant.name,
-        unitName: units.find((u) => u.id === line.variant.unitId)?.shortName || 'حبة',
+        unitId: lineUnitId,
+        ...(line.variantUnitId ? { variantUnitId: line.variantUnitId } : {}),
+        unitName: lineUnitName,
+        conversionFactor: lineUnitCf,
+        qtyBase,
         barcode: line.variant.barcode,
         qty: line.qty,
-        unitPrice: line.variant.price,
-        cost: line.variant.cost,
-        lineTotal: Number((line.variant.price * line.qty).toFixed(currentTenant.settings.decimals)),
+        unitPrice: lineUnitPrice,
+        cost: lineUnitCost,
+        isStockable: isProductStockable(line.product),
+        lineTotal: Number((lineUnitPrice * line.qty).toFixed(currentTenant.settings.decimals)),
         ...(chosenBatch ? { batchId: chosenBatch.id, batchNumber: chosenBatch.batchNumber } : {}),
         ...(chosenSerials.length > 0
           ? {
@@ -1344,8 +1445,10 @@ export const PosTerminalView: React.FC = () => {
     if (isSubmittingSale || !activeShift || cart.length === 0) return;
 
     const items = buildInvoiceItemsFromCart();
-    const cust = customers.find((c) => c.id === selectedCustomerId);
-    const effectiveRepId = selectedSalesRepId || cust?.salesRepId || '';
+    const rawCust = customers.find((c) => c.id === selectedCustomerId);
+    const cust = rawCust || (opts.category === 'cash' ? cashCustomer : undefined);
+    const effectiveRepId =
+      selectedSalesRepId || (isSystemCashCustomer(rawCust) ? '' : rawCust?.salesRepId || '');
     const repObj = effectiveRepId ? salesReps.find((r) => r.id === effectiveRepId) : undefined;
     const branchPrefix = currentBranch.code.split('-')[0];
     const isDualOffline = !isOnline && !currentTenant.settings.offlineSingleInvoiceNumber;
@@ -1375,7 +1478,8 @@ export const PosTerminalView: React.FC = () => {
         customerId: cust?.id || null,
         customerName: cust?.name || null,
         salesRepId: repObj?.id || (effectiveRepId || undefined),
-        salesRepName: repObj?.name || cust?.salesRepName || undefined,
+        salesRepName:
+          repObj?.name || (isSystemCashCustomer(rawCust) ? undefined : rawCust?.salesRepName) || undefined,
         invoiceNumber: invNum,
         autoAssignNumber: isConfiguredRule,
         ...(isDualOffline ? { offlineInvoiceNumber: invNum } : {}),
@@ -1444,11 +1548,7 @@ export const PosTerminalView: React.FC = () => {
       notifyToast('warning', 'طريقة الدفع المختارة غير متاحة.');
       return;
     }
-    const fmt = resolveEffectivePrintFormat(
-      currentTenant.settings,
-      'cash',
-      currentTenant.settings.defaultPrintFormat || 'thermal'
-    );
+    const fmt = resolveEffectivePrintFormat(currentTenant.settings, 'cash');
     await executeSaleCompletion({
       category: 'cash',
       printFormat: fmt,
@@ -1686,19 +1786,30 @@ export const PosTerminalView: React.FC = () => {
       discount: effectiveDiscount,
       tax,
       netTotal,
-      items: cart.map((line) => ({
-        productId: line.product.id,
-        variantId: line.variant.id,
-        productName: line.product.name,
-        productNameEn: line.product.nameEn || undefined,
-        variantName: line.variant.name,
-        unitName: units.find((u) => u.id === line.variant.unitId)?.shortName || 'حبة',
-        barcode: line.variant.barcode,
-        qty: line.qty,
-        unitPrice: line.variant.price,
-        cost: line.variant.cost,
-        lineTotal: line.variant.price * line.qty,
-      })),
+      items: cart.map((line) => {
+        const lineUnitId = line.unitId || line.variant.unitId;
+        const lineCf = getCartLineCf(line);
+        const linePrice = getCartLineUnitPrice(line);
+        const lineCost = getCartLineUnitCost(line);
+        return {
+          productId: line.product.id,
+          variantId: line.variant.id,
+          productName: line.product.name,
+          productNameEn: line.product.nameEn || undefined,
+          variantName: line.variant.name,
+          unitId: lineUnitId,
+          ...(line.variantUnitId ? { variantUnitId: line.variantUnitId } : {}),
+          unitName: line.unitName || units.find((u) => u.id === lineUnitId)?.shortName || 'حبة',
+          conversionFactor: lineCf,
+          qtyBase: convertQtyToBase(line.qty, lineCf),
+          barcode: line.variant.barcode,
+          qty: line.qty,
+          unitPrice: linePrice,
+          cost: lineCost,
+          isStockable: isProductStockable(line.product),
+          lineTotal: Number((linePrice * line.qty).toFixed(currentTenant.settings.decimals)),
+        };
+      }),
       payments: [],
     });
     setCart([]);
@@ -2427,6 +2538,7 @@ export const PosTerminalView: React.FC = () => {
                   type="button"
                   onClick={() => setShowMobileToolbar((v) => !v)}
                   aria-expanded={showMobileToolbar}
+                  aria-label={showMobileToolbar ? 'إخفاء شريط الأدوات' : 'إظهار شريط الأدوات'}
                   className={`relative inline-flex items-center gap-1 px-2.5 h-9 rounded-lg border text-xs font-bold shrink-0 transition-colors ${
                     showMobileToolbar
                       ? 'border-teal-600 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300'
@@ -2832,6 +2944,7 @@ export const PosTerminalView: React.FC = () => {
                 )}
                 <button
                   type="submit"
+                  aria-label="مسح أو بحث بالباركود"
                   className="absolute left-1.5 top-1/2 -translate-y-1/2 px-2.5 py-1.5 rounded-lg bg-teal-700 text-white text-xs font-semibold flex items-center gap-1 hover:bg-teal-800"
                 >
                   <Barcode className="w-3.5 h-3.5" />
@@ -3219,7 +3332,9 @@ export const PosTerminalView: React.FC = () => {
                             <span className="truncate">{variant.name}</span>
                             <span
                               className={`tabular-nums shrink-0 ${
-                                stock < 0
+                                !isProductStockable(product)
+                                  ? 'text-violet-600 dark:text-violet-400 font-semibold text-[10px]'
+                                  : stock < 0
                                   ? 'text-rose-600 dark:text-rose-400 font-bold'
                                   : stock === 0
                                   ? 'text-rose-500 font-semibold'
@@ -3228,7 +3343,7 @@ export const PosTerminalView: React.FC = () => {
                                   : ''
                               }`}
                             >
-                              {stock < 0 ? `سالب: ${stock}` : stock}
+                              {!isProductStockable(product) ? 'غير مخزني' : stock < 0 ? `سالب: ${stock}` : stock}
                             </span>
                           </div>
                           <div className="pt-0.5 flex items-center justify-between border-t border-slate-100 dark:border-slate-800">
@@ -3286,15 +3401,16 @@ export const PosTerminalView: React.FC = () => {
             </div>
             <div className="flex items-center gap-1.5 min-w-0 flex-1 justify-end">
               <select
-                value={selectedCustomerId}
+                data-testid="pos-customer-select"
+                value={selectedCustomerId || cashCustomer.id}
                 onChange={(e) => {
                   const val = e.target.value;
                   setSelectedCustomerId(val);
-                  if (!val) {
-                    setSelectedSalesRepId('');
+                  const cust = customers.find((x) => x.id === val);
+                  if (!val || isSystemCashCustomer(cust)) {
+                    // Keep the chosen sales rep intact for cash invoices
                     return;
                   }
-                  const cust = customers.find((x) => x.id === val);
                   setSelectedSalesRepId(cust?.salesRepId || '');
                   if (salesReps.some((r) => r.active)) {
                     setSalesRepSearch('');
@@ -3303,22 +3419,22 @@ export const PosTerminalView: React.FC = () => {
                 }}
                 className="text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5 min-w-0 flex-1 max-w-[165px]"
               >
-                <option value="">عميل نقدي عابر</option>
                 {customers.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name}
+                    {isSystemCashCustomer(c) ? `${c.name} (ثابت)` : c.name}
                   </option>
                 ))}
               </select>
-              {selectedCustomerId && salesReps.some((r) => r.active) && (
+              {salesReps.some((r) => r.active) && (
                 <button
                   type="button"
+                  data-testid="pos-select-sales-rep-btn"
                   onClick={() => {
                     setSalesRepSearch('');
                     setShowSalesRepModal(true);
                   }}
                   title="اختيار أو تغيير المندوب"
-                  className="hidden sm:inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 text-[11px] font-semibold max-w-[115px] truncate shrink-0 hover:bg-teal-100/70"
+                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 text-[11px] font-semibold max-w-[125px] truncate shrink-0 hover:bg-teal-100/70"
                 >
                   <Users className="w-3 h-3 shrink-0" />
                   <span className="truncate">
@@ -3371,24 +3487,41 @@ export const PosTerminalView: React.FC = () => {
               </div>
             ) : (
               cart.map((line) => {
-                const unitName = units.find((u) => u.id === line.variant.unitId)?.shortName || 'حبة';
+                const lineKey = getCartLineKey(line);
+                const lineStockable = isProductStockable(line.product);
+                const multiEnabled = isMultiUnitEnabled(currentTenant.settings);
+                const effUnits = getEffectiveVariantUnits(line.variant, currentTenant.settings);
+                const showUnitSelect = multiEnabled && effUnits.length > 1;
+                const lineUnitId = line.unitId || line.variant.unitId;
+                const lineCf = getCartLineCf(line);
+                const linePrice = getCartLineUnitPrice(line);
+                const lineCost = getCartLineUnitCost(line);
+                const unitName =
+                  line.unitName ||
+                  units.find((u) => u.id === lineUnitId)?.shortName ||
+                  'حبة';
                 const step = line.variant.isWeighable ? 0.25 : 1;
                 const branchStock = getVariantWarehouseStock(line.variant, activeWarehouse?.id, currentBranch.id, warehouses);
-                const projectedAfterSale = Number((branchStock - line.qty).toFixed(3));
+                const totalVariantBaseInCart = cart
+                  .filter((l) => l.variant.id === line.variant.id)
+                  .reduce((s, l) => s + convertQtyToBase(l.qty, getCartLineCf(l)), 0);
+                const otherBaseInCart = Math.max(0, totalVariantBaseInCart - convertQtyToBase(line.qty, lineCf));
+                const projectedAfterSale = roundStockQty(branchStock - totalVariantBaseInCart);
                 const isLowAfterSale =
+                  lineStockable &&
                   projectedAfterSale >= 0 &&
                   projectedAfterSale <= Math.max(0, line.variant.lowStockThreshold || 0);
                 const minMarginThreshold = Number(currentTenant.settings.minMarginPercent ?? 0);
                 const itemMarginPct =
-                  line.variant.cost > 0 ? computeMarginPercent(line.variant.price, line.variant.cost) : null;
+                  lineCost > 0 ? computeMarginPercent(linePrice, lineCost) : null;
                 const isLowMargin =
                   minMarginThreshold > 0 && itemMarginPct !== null && itemMarginPct < minMarginThreshold;
-                const isHighlighted = lastAddedVariantId === line.variant.id;
+                const isHighlighted = lastAddedVariantId === lineKey;
                 return (
                   <div
-                    key={line.variant.id}
+                    key={lineKey}
                     ref={(el) => {
-                      cartItemRefs.current[line.variant.id] = el;
+                      cartItemRefs.current[lineKey] = el;
                     }}
                     className={`p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs transition-colors duration-300 ${
                       isHighlighted
@@ -3412,12 +3545,83 @@ export const PosTerminalView: React.FC = () => {
                       <div className="font-bold text-slate-900 dark:text-slate-100 truncate flex items-center gap-1">
                         {line.variant.isWeighable && <Scale className="w-3 h-3 text-teal-600 shrink-0" />}
                         <span className="truncate">{line.product.name}</span>
+                        {!lineStockable && (
+                          <span className="shrink-0 px-1.5 py-0.5 rounded bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 text-[10px] font-bold">
+                            غير مخزني
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums flex flex-wrap items-center gap-1.5">
                         <span>
-                          {line.variant.name} · {unitName} · {formatMoney(line.variant.price)}
+                          {line.variant.name} · {unitName} · {formatMoney(linePrice)}
                         </span>
-                        {projectedAfterSale < 0 ? (
+                        {showUnitSelect && (
+                          <select
+                            data-testid={`cart-unit-select-${line.variant.id}`}
+                            value={lineUnitId}
+                            onChange={(e) => {
+                              const nextUnitId = e.target.value;
+                              const nextVu = effUnits.find((vu) => vu.unitId === nextUnitId);
+                              if (!nextVu) return;
+                              const nextUnitName =
+                                units.find((u) => u.id === nextVu.unitId)?.shortName ||
+                                units.find((u) => u.id === nextVu.unitId)?.name ||
+                                'حبة';
+                              const nextPrice = resolveVariantUnitPrice(
+                                line.variant,
+                                nextVu,
+                                Math.max(2, currentTenant.settings.decimals)
+                              );
+                              const nextCost = resolveVariantUnitCost(line.variant, nextVu, 4);
+                              const nextKey = `${line.variant.id}::${nextVu.unitId}`;
+                              setCart((prev) => {
+                                const dupIdx = prev.findIndex((l) => getCartLineKey(l) === nextKey);
+                                if (dupIdx >= 0 && getCartLineKey(prev[dupIdx]) !== lineKey) {
+                                  return prev
+                                    .filter((l) => getCartLineKey(l) !== lineKey)
+                                    .map((l) =>
+                                      getCartLineKey(l) === nextKey
+                                        ? { ...l, qty: Number((l.qty + line.qty).toFixed(3)) }
+                                        : l
+                                    );
+                                }
+                                return prev.map((l) =>
+                                  getCartLineKey(l) === lineKey
+                                    ? {
+                                        ...l,
+                                        unitId: nextVu.unitId,
+                                        variantUnitId: nextVu.isBase ? undefined : nextVu.id,
+                                        unitName: nextUnitName,
+                                        conversionFactor: nextVu.conversionFactor,
+                                        unitPrice: nextPrice,
+                                        unitCost: nextCost,
+                                      }
+                                    : l
+                                );
+                              });
+                            }}
+                            className="rounded border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 text-teal-800 dark:text-teal-200 px-1.5 py-0.5 text-[11px] font-bold"
+                            title="اختر وحدة البيع"
+                          >
+                            {effUnits.map((vu) => {
+                              const uLabel =
+                                units.find((u) => u.id === vu.unitId)?.shortName ||
+                                units.find((u) => u.id === vu.unitId)?.name ||
+                                vu.unitId;
+                              const uPrice = resolveVariantUnitPrice(
+                                line.variant,
+                                vu,
+                                Math.max(2, currentTenant.settings.decimals)
+                              );
+                              return (
+                                <option key={vu.id} value={vu.unitId}>
+                                  {uLabel} ({formatMoney(uPrice)})
+                                </option>
+                              );
+                            })}
+                          </select>
+                        )}
+                        {lineStockable && projectedAfterSale < 0 ? (
                           <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[11px] font-bold">
                             بيع بالسالب (سيصبح {projectedAfterSale})
                           </span>
@@ -3436,7 +3640,7 @@ export const PosTerminalView: React.FC = () => {
                           </span>
                         )}
                       </div>
-                      {((branchBatchesByVariant.get(line.variant.id)?.length || 0) > 0 ||
+                      {lineStockable && ((branchBatchesByVariant.get(line.variant.id)?.length || 0) > 0 ||
                         (branchInStockSerialsByVariant.get(line.variant.id)?.length || 0) > 0) && (
                         <div className="mt-1 flex flex-wrap items-center gap-1.5">
                           {(branchBatchesByVariant.get(line.variant.id)?.length || 0) > 0 && (
@@ -3446,7 +3650,7 @@ export const PosTerminalView: React.FC = () => {
                                 const nextBatchId = e.target.value || undefined;
                                 setCart((prev) =>
                                   prev.map((l) =>
-                                    l.variant.id === line.variant.id ? { ...l, batchId: nextBatchId } : l
+                                    getCartLineKey(l) === lineKey ? { ...l, batchId: nextBatchId } : l
                                   )
                                 );
                               }}
@@ -3477,7 +3681,7 @@ export const PosTerminalView: React.FC = () => {
                                       onClick={() =>
                                         setCart((prev) =>
                                           prev.map((l) =>
-                                            l.variant.id === line.variant.id
+                                            getCartLineKey(l) === lineKey
                                               ? {
                                                   ...l,
                                                   serialIds: (l.serialIds || []).filter((x) => x !== sid),
@@ -3502,7 +3706,7 @@ export const PosTerminalView: React.FC = () => {
                                     if (!picked) return;
                                     setCart((prev) =>
                                       prev.map((l) =>
-                                        l.variant.id === line.variant.id
+                                        getCartLineKey(l) === lineKey
                                           ? {
                                               ...l,
                                               serialIds: [...(l.serialIds || []), picked],
@@ -3536,7 +3740,7 @@ export const PosTerminalView: React.FC = () => {
                           setCart((prev) =>
                             prev
                               .map((l) =>
-                                l.variant.id === line.variant.id
+                                getCartLineKey(l) === lineKey
                                   ? { ...l, qty: Number((l.qty - step).toFixed(3)) }
                                   : l
                               )
@@ -3556,13 +3760,14 @@ export const PosTerminalView: React.FC = () => {
                           const val = parseFloat(e.target.value);
                           if (Number.isNaN(val) || val <= 0) return;
                           const rounded = Number(val.toFixed(3));
-                          if (!allowNegativeStock && rounded > branchStock) {
+                          const nextBase = roundStockQty(otherBaseInCart + convertQtyToBase(rounded, lineCf));
+                          if (lineStockable && !allowNegativeStock && nextBase > branchStock + 0.0001) {
                             notifyToast('warning', `الحد الأقصى المتوفر في المخزن هو ${branchStock}.`);
                             return;
                           }
                           setCart((prev) =>
                             prev.map((l) =>
-                              l.variant.id === line.variant.id ? { ...l, qty: rounded } : l
+                              getCartLineKey(l) === lineKey ? { ...l, qty: rounded } : l
                             )
                           );
                         }}
@@ -3572,13 +3777,14 @@ export const PosTerminalView: React.FC = () => {
                         type="button"
                         onClick={() => {
                           const nextQty = Number((line.qty + step).toFixed(3));
-                          if (!allowNegativeStock && nextQty > branchStock) {
+                          const nextBase = roundStockQty(otherBaseInCart + convertQtyToBase(nextQty, lineCf));
+                          if (lineStockable && !allowNegativeStock && nextBase > branchStock + 0.0001) {
                             notifyToast('warning', `الكمية المطلوبة تتجاوز المتوفر (${branchStock}) في ${currentBranch.name}.`);
                             return;
                           }
                           setCart((prev) =>
                             prev.map((l) =>
-                              l.variant.id === line.variant.id
+                              getCartLineKey(l) === lineKey
                                 ? { ...l, qty: nextQty }
                                 : l
                             )
@@ -3593,13 +3799,14 @@ export const PosTerminalView: React.FC = () => {
                           type="button"
                           title={`تطبيق وزن الميزان (${scaleWeight.toFixed(3)} كجم)`}
                           onClick={() => {
-                            if (!allowNegativeStock && scaleWeight > branchStock) {
+                            const nextBase = roundStockQty(otherBaseInCart + convertQtyToBase(scaleWeight, lineCf));
+                            if (lineStockable && !allowNegativeStock && nextBase > branchStock + 0.0001) {
                               notifyToast('warning', `الوزن (${scaleWeight}) يتجاوز المتوفر (${branchStock}).`);
                               return;
                             }
                             setCart((prev) =>
                               prev.map((l) =>
-                                l.variant.id === line.variant.id ? { ...l, qty: scaleWeight } : l
+                                getCartLineKey(l) === lineKey ? { ...l, qty: scaleWeight } : l
                               )
                             );
                           }}
@@ -3610,10 +3817,10 @@ export const PosTerminalView: React.FC = () => {
                       )}
                     </div>
                     <div className="w-20 text-left font-bold text-slate-900 dark:text-slate-100 tabular-nums shrink-0">
-                      {formatMoney(line.variant.price * line.qty)}
+                      {formatMoney(linePrice * line.qty)}
                     </div>
                     <button
-                      onClick={() => setCart((prev) => prev.filter((l) => l.variant.id !== line.variant.id))}
+                      onClick={() => setCart((prev) => prev.filter((l) => getCartLineKey(l) !== lineKey))}
                       className="text-slate-400 hover:text-rose-600 p-1"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -3762,7 +3969,7 @@ export const PosTerminalView: React.FC = () => {
               <div>
                 <h3 className="font-bold text-base text-slate-900 dark:text-slate-100">إنهاء الفاتورة وتحصيل الدفع</h3>
                 <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                  عدد الأصناف: {totalCartItems} · العميل: {customers.find((c) => c.id === selectedCustomerId)?.name || 'عميل نقدي عابر'}
+                  عدد الأصناف: {totalCartItems} · العميل: {customers.find((c) => c.id === selectedCustomerId)?.name || cashCustomer.name}
                 </div>
               </div>
               <button
@@ -3902,49 +4109,38 @@ export const PosTerminalView: React.FC = () => {
                     <div className="flex items-center justify-between">
                       <span className="font-bold text-slate-800 dark:text-slate-200">نظام الطباعة قبل إتمام الفاتورة</span>
                       {isMandatoryA4Category(effectiveCategory) && (
-                        <span className="text-[11px] font-bold text-amber-700 dark:text-amber-400">
-                          تصميم A4 المعتمد إجباري لهذا النوع
+                        <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                          الافتراضي لهذا النوع: A4 (قابل للتغيير)
                         </span>
                       )}
                     </div>
 
-                    {isMandatoryA4Category(effectiveCategory) ? (
-                      <div className="p-2.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-[11px] font-semibold flex items-center justify-between">
-                        <span>
-                          سيتم إصدار وطباعة الفاتورة بتصميم A4 المعتمد ({getInvoiceCategoryLabel(effectiveCategory)}).
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 font-bold">
-                          A4 المعتمد
-                        </span>
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedPrintFormat('thermal')}
-                          className={`py-2 px-3 rounded-lg border font-bold text-xs flex items-center justify-center gap-1.5 ${
-                            selectedPrintFormat === 'thermal'
-                              ? 'border-teal-700 bg-teal-700 text-white'
-                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
-                          }`}
-                        >
-                          <Receipt className="w-3.5 h-3.5" />
-                          <span>فاتورة حرارية (Thermal)</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedPrintFormat('a4')}
-                          className={`py-2 px-3 rounded-lg border font-bold text-xs flex items-center justify-center gap-1.5 ${
-                            selectedPrintFormat === 'a4'
-                              ? 'border-teal-700 bg-teal-700 text-white'
-                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
-                          }`}
-                        >
-                          <FileSpreadsheet className="w-3.5 h-3.5" />
-                          <span>تصميم A4 المعتمد</span>
-                        </button>
-                      </div>
-                    )}
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPrintFormat('thermal')}
+                        className={`py-2 px-3 rounded-lg border font-bold text-xs flex items-center justify-center gap-1.5 ${
+                          selectedPrintFormat === 'thermal'
+                            ? 'border-teal-700 bg-teal-700 text-white'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        <Receipt className="w-3.5 h-3.5" />
+                        <span>فاتورة حرارية (Thermal)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPrintFormat('a4')}
+                        className={`py-2 px-3 rounded-lg border font-bold text-xs flex items-center justify-center gap-1.5 ${
+                          selectedPrintFormat === 'a4'
+                            ? 'border-teal-700 bg-teal-700 text-white'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                        <span>تصميم A4 المعتمد</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -3988,13 +4184,15 @@ export const PosTerminalView: React.FC = () => {
                       </div>
                     )}
 
-                    {selectedCust && (
+                    {(selectedCust || effectiveCategory === 'cash' || salesReps.some((r) => r.active)) && (
                       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
                           <div className="min-w-0 truncate">
                             <span className="text-slate-500">العميل: </span>
-                            <strong className="text-slate-900 dark:text-slate-100">{selectedCust.name}</strong>
-                            {selectedCust.phone && (
+                            <strong className="text-slate-900 dark:text-slate-100">
+                              {selectedCust?.name || cashCustomer.name}
+                            </strong>
+                            {selectedCust && !isSystemCashCustomer(selectedCust) && selectedCust.phone && (
                               <span className="text-slate-400 mr-1.5 tabular-nums">({selectedCust.phone})</span>
                             )}
                           </div>
@@ -4008,6 +4206,7 @@ export const PosTerminalView: React.FC = () => {
                         {salesReps.some((r) => r.active) && (
                           <button
                             type="button"
+                            data-testid="pos-checkout-select-rep-btn"
                             onClick={() => {
                               setSalesRepSearch('');
                               setShowSalesRepModal(true);
@@ -4869,9 +5068,9 @@ export const PosTerminalView: React.FC = () => {
                 <div className="py-12 text-center text-slate-400 text-sm">أهلاً بكم! جاهز لاستقبال مشترياتكم</div>
               ) : (
                 cart.map((l) => (
-                  <div key={l.variant.id} className="flex items-center justify-between py-2 border-b border-slate-800 text-sm">
-                    <span>{l.product.name} ({l.variant.name}) × {l.qty}</span>
-                    <span className="font-bold tabular-nums text-teal-300">{formatMoney(l.variant.price * l.qty)}</span>
+                  <div key={getCartLineKey(l)} className="flex items-center justify-between py-2 border-b border-slate-800 text-sm">
+                    <span>{l.product.name} ({l.variant.name}{l.unitName ? ` - ${l.unitName}` : ''}) × {l.qty}</span>
+                    <span className="font-bold tabular-nums text-teal-300">{formatMoney(getCartLineUnitPrice(l) * l.qty)}</span>
                   </div>
                 ))
               )}
@@ -5507,7 +5706,7 @@ export const PosTerminalView: React.FC = () => {
                     اختيار المندوب المسؤول
                   </h3>
                   <p className="text-[11px] text-slate-500 truncate">
-                    العميل: {customers.find((x) => x.id === selectedCustomerId)?.name || ''}
+                    العميل: {customers.find((x) => x.id === selectedCustomerId)?.name || cashCustomer.name}
                   </p>
                 </div>
               </div>

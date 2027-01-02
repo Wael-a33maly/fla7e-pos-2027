@@ -2089,7 +2089,7 @@ export const DashboardView: React.FC = () => {
                         <div className="space-y-1 min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span
-                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                              className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
                                 c.resolved
                                   ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'
                                   : 'bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-300'
@@ -2097,7 +2097,7 @@ export const DashboardView: React.FC = () => {
                             >
                               {c.resolved ? 'تمت المعالجة' : 'يحتاج مراجعة'}
                             </span>
-                            <span className="px-2 py-0.5 rounded-md bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-semibold">
+                            <span className="px-2 py-0.5 rounded-md bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-semibold">
                               {c.entityType === 'invoice'
                                 ? 'فاتورة'
                                 : c.entityType === 'shift'

@@ -7,10 +7,22 @@ import helmet from 'helmet';
 import http from 'http';
 import JSZip from 'jszip';
 import net from 'net';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import * as webPush from 'web-push';
 import { AppSeedBundle, INITIAL_SEED } from './src/data/seedData';
+import { buildSystemCashCustomer, ensureSystemCashCustomer } from './src/utils/cashCustomer';
 import {
+  BASE_UNIT_CHANGE_WITH_ADDITIONAL_ERROR,
+  findBarcodeConflict,
+  findBaseUnitConflicts,
+  findNonStockablePurchaseItem,
+  NON_STOCKABLE_PURCHASE_ERROR,
+  normalizeProductStockable,
+} from './src/utils/variantUnits';
+import {
+  ApiKeyRecord,
   ConflictRecord,
   DriverSettlement,
   Expense,
@@ -89,7 +101,9 @@ import {
   WEBHOOK_SUPPORTED_EVENTS,
   buildOpenApiHtmlPage,
   buildOpenApiSpec,
+  decryptPushSubscriptionKey,
   decryptSecret,
+  encryptPushSubscriptionKey,
   encryptSecret,
   evaluatePushRuleMatch,
   generateVapidKeyPair,
@@ -103,6 +117,14 @@ import {
   ttlCacheSet,
 } from './serverP6';
 
+import {
+  getDataFilePaths,
+  inspectDataDir,
+  migrateLegacyDataDirIfNeeded,
+  resolveDataDir,
+  resolveReadableDataFile,
+} from './serverDataDir';
+
 // hPanel / OS Environment Variables always take precedence over local .env (override: false is explicit)
 dotenv.config({ override: false });
 
@@ -111,11 +133,43 @@ const app = express();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DATA_DIR = path.resolve(__dirname, 'data');
-const STORE_PATH = path.join(DATA_DIR, 'mizan-store.json');
-const INSTALL_LOCK_PATH = path.join(DATA_DIR, 'install-lock.json');
-const DB_CONFIG_PATH = path.join(DATA_DIR, 'db-config.json');
+const dataDirState = resolveDataDir({ appRoot: __dirname });
+const LEGACY_DATA_DIR = dataDirState.legacyDataDir;
+let effectiveDataDirState = dataDirState;
+if (!dataDirState.writable) {
+  const legacyProbe = resolveDataDir({ appRoot: __dirname, envDataDir: '' });
+  if (legacyProbe.writable) {
+    effectiveDataDirState = legacyProbe;
+  } else {
+    const tmpFallback = resolveDataDir({
+      appRoot: __dirname,
+      envDataDir: path.join(os.tmpdir(), 'a33maly-data'),
+    });
+    if (tmpFallback.writable) {
+      effectiveDataDirState = tmpFallback;
+    }
+  }
+}
+const DATA_DIR = effectiveDataDirState.dataDir;
+const effectiveDataDirWritable = effectiveDataDirState.writable;
+const dataFilePaths = getDataFilePaths(DATA_DIR);
+const STORE_PATH = dataFilePaths.storePath;
+const INSTALL_LOCK_PATH = dataFilePaths.installLockPath;
+const DB_CONFIG_PATH = dataFilePaths.dbConfigPath;
 const ENV_PATH = path.resolve(__dirname, '.env');
+const dataMigrationReport = migrateLegacyDataDirIfNeeded(DATA_DIR, LEGACY_DATA_DIR, effectiveDataDirWritable);
+
+console.log(
+  `[storage] DATA_DIR=${DATA_DIR} (configured=${dataDirState.dataDir}, source=${effectiveDataDirState.resolvedFrom}, insideBuildDir=${effectiveDataDirState.insideBuildDir}, writable=${effectiveDataDirWritable})`
+);
+if (!dataDirState.writable && dataDirState.error) {
+  console.warn(
+    `[storage] WARNING: Configured DATA_DIR (${dataDirState.dataDir}) is not writable (${dataDirState.error}); using writable fallback ${DATA_DIR}.`
+  );
+}
+if (dataMigrationReport.migratedFiles.length > 0) {
+  console.log(`[storage] Migrated legacy data files to DATA_DIR: ${dataMigrationReport.migratedFiles.join(', ')}`);
+}
 
 interface DbConfigRecord {
   driver: 'file' | 'mysql' | 'postgres' | 'sqlite';
@@ -147,36 +201,50 @@ function isHostingerSharedEnv(): boolean {
   );
 }
 
+function hasMeaningfulStoreData(candidate?: Partial<PersistedStore> | null): boolean {
+  if (!candidate) return false;
+  const usersCount = Array.isArray(candidate.users) ? candidate.users.length : 0;
+  const invoicesCount = Array.isArray(candidate.invoices) ? candidate.invoices.length : 0;
+  const productsCount = Array.isArray(candidate.products) ? candidate.products.length : 0;
+  const customersCount = Array.isArray(candidate.customers) ? candidate.customers.length : 0;
+  return usersCount > 0 || invoicesCount > 0 || productsCount > 0 || customersCount > 0;
+}
+
 function isServerInstalled(): boolean {
   if (process.env.A33MALY_FORCE_INSTALL === 'true') return false;
   if (mysqlInstalledFlag) return true;
-  if (fs.existsSync(INSTALL_LOCK_PATH)) {
+  const readableLockPath = resolveReadableDataFile(INSTALL_LOCK_PATH, LEGACY_DATA_DIR, 'install-lock.json');
+  if (readableLockPath) {
     try {
-      const lock = JSON.parse(fs.readFileSync(INSTALL_LOCK_PATH, 'utf-8')) as Partial<InstallLockRecord>;
+      const lock = JSON.parse(fs.readFileSync(readableLockPath, 'utf-8')) as Partial<InstallLockRecord>;
       return Boolean(lock.installed);
     } catch {
       return false;
     }
   }
   if (process.env.INSTALLED === 'true') return true;
+  // Never force the setup wizard if live store records are already present in memory or on disk
+  if (typeof db !== 'undefined' && hasMeaningfulStoreData(db)) return true;
   // Pre-seeded environments (e.g. active preview with existing store) remain accessible,
   // while fresh hosting deployments without data/ launch the Setup Wizard automatically.
   return storeExistedAtBoot;
 }
 
 function readInstallLock(): InstallLockRecord | null {
-  if (!fs.existsSync(INSTALL_LOCK_PATH)) return null;
+  const readableLockPath = resolveReadableDataFile(INSTALL_LOCK_PATH, LEGACY_DATA_DIR, 'install-lock.json');
+  if (!readableLockPath) return null;
   try {
-    return JSON.parse(fs.readFileSync(INSTALL_LOCK_PATH, 'utf-8')) as InstallLockRecord;
+    return JSON.parse(fs.readFileSync(readableLockPath, 'utf-8')) as InstallLockRecord;
   } catch {
     return null;
   }
 }
 
 function readFullDbConfig(): DbConfigRecord {
-  if (fs.existsSync(DB_CONFIG_PATH)) {
+  const readableDbConfigPath = resolveReadableDataFile(DB_CONFIG_PATH, LEGACY_DATA_DIR, 'db-config.json');
+  if (readableDbConfigPath) {
     try {
-      const cfg = JSON.parse(fs.readFileSync(DB_CONFIG_PATH, 'utf-8')) as Partial<DbConfigRecord>;
+      const cfg = JSON.parse(fs.readFileSync(readableDbConfigPath, 'utf-8')) as Partial<DbConfigRecord>;
       return {
         driver: cfg.driver || 'file',
         host: cfg.host || 'localhost',
@@ -461,7 +529,7 @@ function createCleanProductionStore(companyName = 'A33maly'): PersistedStore {
       { id: 'pm_credit', tenantId, name: 'آجل عملاء', type: 'credit', active: true, sortOrder: 4 },
     ],
     salesReps: [],
-    customers: [],
+    customers: [buildSystemCashCustomer(tenantId, nowIso)],
     shifts: [],
     invoices: [],
     suppliers: [],
@@ -509,6 +577,8 @@ function createCleanProductionStore(companyName = 'A33maly'): PersistedStore {
   };
 }
 
+// SINGLE-COMPANY MODE: Official Single-Company, Multi-Branch architecture.
+// Multi-tenant creation is disabled; any secondary tenant records in legacy backups/stores are pruned to primaryTenantId.
 function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStore; dirty: boolean } {
   const isProd = process.env.NODE_ENV === 'production';
   const primaryTenantId = parsed.tenants?.[0]?.id || (isProd ? 'tenant_main' : INITIAL_SEED.tenants[0].id);
@@ -588,6 +658,13 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
   if (!Array.isArray(parsed.salesReps)) {
     parsed.salesReps = isProd ? [] : structuredClone(INITIAL_SEED.salesReps);
     storeDirty = true;
+  }
+  {
+    const cashEnsured = ensureSystemCashCustomer(parsed.customers, primaryTenantId);
+    if (cashEnsured.changed) {
+      parsed.customers = cashEnsured.customers;
+      storeDirty = true;
+    }
   }
   if (!Array.isArray(parsed.pushRules)) {
     parsed.pushRules = structuredClone(INITIAL_SEED.pushRules);
@@ -741,6 +818,15 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
       storeDirty = true;
     }
   }
+  if (Array.isArray(parsed.products)) {
+    parsed.products = parsed.products.map((p) => {
+      if (p.isStockable === undefined) {
+        storeDirty = true;
+        return normalizeProductStockable(p);
+      }
+      return p;
+    });
+  }
   if (Array.isArray(parsed.purchases)) {
     parsed.purchases = parsed.purchases.map((p) => {
       if (!p.userId) {
@@ -814,10 +900,15 @@ function normalizePersistedStore(parsed: PersistedStore): { store: PersistedStor
 }
 
 function loadStore(): PersistedStore {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+  } catch (err) {
+    console.warn(`[storage] Cannot create DATA_DIR=${DATA_DIR}:`, err instanceof Error ? err.message : err);
   }
-  if (!fs.existsSync(STORE_PATH)) {
+  const readableStorePath = resolveReadableDataFile(STORE_PATH, LEGACY_DATA_DIR, 'mizan-store.json');
+  if (!readableStorePath) {
     if (process.env.NODE_ENV === 'production') {
       return createCleanProductionStore();
     }
@@ -830,14 +921,28 @@ function loadStore(): PersistedStore {
     return initial;
   }
   try {
-    const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+    const raw = fs.readFileSync(readableStorePath, 'utf-8');
     const parsed = JSON.parse(raw) as PersistedStore;
     const { store, dirty } = normalizePersistedStore(parsed);
-    if (dirty) {
-      fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), 'utf-8');
+    if (dirty && effectiveDataDirWritable) {
+      try {
+        fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), 'utf-8');
+      } catch (writeErr) {
+        console.warn(`[storage] Could not write normalized store to ${STORE_PATH}:`, writeErr instanceof Error ? writeErr.message : writeErr);
+      }
     }
     return store;
-  } catch {
+  } catch (err) {
+    // Preserve unreadable store file before falling back so existing data is never silently lost
+    try {
+      if (fs.existsSync(readableStorePath)) {
+        const backupPath = path.join(DATA_DIR, `mizan-store.corrupt.${Date.now()}.json`);
+        fs.copyFileSync(readableStorePath, backupPath);
+        console.error(`[store] Failed to parse ${readableStorePath}; preserved backup at ${backupPath}:`, err);
+      }
+    } catch {
+      // ignore backup copy failure
+    }
     if (process.env.NODE_ENV === 'production') {
       return createCleanProductionStore();
     }
@@ -1280,8 +1385,80 @@ function pinRateLimiter(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+const VALID_API_SCOPES = new Set([
+  'invoices:read',
+  'invoices:write',
+  'products:read',
+  'products:write',
+  'reports:read',
+  'sync:write',
+  'webhooks:manage',
+]);
+
+function hashApiKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(rawKey).digest('hex');
+}
+
+function sanitizeApiKeyForClient(k: ApiKeyRecord): Omit<ApiKeyRecord, 'keyHash'> {
+  const active = k.active !== undefined ? Boolean(k.active) : !k.revoked;
+  return {
+    id: k.id,
+    tenantId: k.tenantId,
+    name: k.name,
+    prefix: k.prefix,
+    tokenPreview: k.tokenPreview,
+    scopes: Array.isArray(k.scopes) ? k.scopes : [],
+    rateLimitPerMin: Number(k.rateLimitPerMin || 60),
+    lastUsedAt: k.lastUsedAt ?? null,
+    active,
+    revoked: Boolean(k.revoked || !active),
+    revokedAt: k.revokedAt ?? null,
+    createdAt: k.createdAt,
+  };
+}
+
+function extractApiKeyToken(req: Request): string | null {
+  const xApiKey = String(req.headers['x-api-key'] || '').trim();
+  if (xApiKey) return xApiKey;
+  if (req.path.startsWith('/api/v1/public/store')) return null;
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (/^Bearer\s+/i.test(authHeader)) {
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (token.startsWith('a33_') || !token.includes('.')) {
+      return token;
+    }
+  }
+  return null;
+}
+
+function findApiKeyByToken(rawToken: string): ApiKeyRecord | null {
+  const incomingHash = hashApiKey(rawToken);
+  const incomingBuf = Buffer.from(incomingHash, 'hex');
+  for (const key of db.apiKeys || []) {
+    if (!key.keyHash || key.keyHash.length !== incomingHash.length) continue;
+    try {
+      const storedBuf = Buffer.from(key.keyHash, 'hex');
+      if (storedBuf.length === incomingBuf.length && crypto.timingSafeEqual(incomingBuf, storedBuf)) {
+        return key;
+      }
+    } catch {
+      // skip invalid hex
+    }
+  }
+  return null;
+}
+
 function resolveTenant(req: Request, res: Response, next: NextFunction) {
-  const tenantId = (req.headers['x-tenant-id'] as string) || (req.query.tenantId as string);
+  let tenantId = (req.headers['x-tenant-id'] as string) || (req.query.tenantId as string);
+  if (!tenantId) {
+    const apiToken = extractApiKeyToken(req);
+    if (apiToken) {
+      const matchedKey = findApiKeyByToken(apiToken);
+      if (matchedKey) {
+        tenantId = matchedKey.tenantId;
+      }
+    }
+  }
   if (!tenantId) {
     res.status(400).json({
       success: false,
@@ -1311,13 +1488,112 @@ function resolveTenant(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
-function getVerifiedCaller(
+type ApiKeyCallerReq = Request & {
+  apiKeyRecord?: ApiKeyRecord;
+  _apiKeyQuotaDecision?: { ok: true } | { ok: false; status: number; code: string; message: string };
+};
+
+function authenticateApiKey(
   req: Request,
   tenantId?: string
+): { ok: true; user: User; apiKey: ApiKeyRecord } | { ok: false; status: number; code: string; message: string } | null {
+  const rawToken = extractApiKeyToken(req);
+  if (!rawToken) return null;
+
+  const matched = findApiKeyByToken(rawToken);
+  if (!matched) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'INVALID_API_KEY',
+      message: 'مفتاح API غير صالح.',
+    };
+  }
+  if (tenantId && matched.tenantId !== tenantId) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'TENANT_FORBIDDEN',
+      message: 'مفتاح API لا ينتمي إلى هذه الشركة.',
+    };
+  }
+  if (matched.revoked || matched.active === false) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'API_KEY_REVOKED',
+      message: 'مفتاح API ملغى أو معطّل.',
+    };
+  }
+
+  const taggedReq = req as ApiKeyCallerReq;
+  if (!taggedReq._apiKeyQuotaDecision) {
+    const limit = Math.max(1, Number(matched.rateLimitPerMin || 60));
+    const bucketKey = `apikey:${matched.id}`;
+    const now = Date.now();
+    let bucket = rateBuckets.get(bucketKey);
+    if (!bucket || bucket.resetAt < now) {
+      bucket = { count: 0, resetAt: now + 60_000 };
+    }
+    bucket.count += 1;
+    rateBuckets.set(bucketKey, bucket);
+    if (bucket.count > limit) {
+      taggedReq._apiKeyQuotaDecision = {
+        ok: false,
+        status: 429,
+        code: 'API_KEY_RATE_LIMITED',
+        message: 'تم تجاوز حد الطلبات في الدقيقة لمفتاح API.',
+      };
+    } else {
+      taggedReq._apiKeyQuotaDecision = { ok: true };
+    }
+  }
+
+  if (!taggedReq._apiKeyQuotaDecision.ok) {
+    return taggedReq._apiKeyQuotaDecision;
+  }
+
+  const nowIso = new Date().toISOString();
+  const prevUsedMs = matched.lastUsedAt ? Date.parse(matched.lastUsedAt) : 0;
+  matched.lastUsedAt = nowIso;
+  if (!prevUsedMs || Date.now() - prevUsedMs > 15_000) {
+    saveStore();
+  }
+  taggedReq.apiKeyRecord = matched;
+
+  return {
+    ok: true,
+    apiKey: matched,
+    user: {
+      id: `apikey:${matched.id}`,
+      tenantId: matched.tenantId,
+      branchId: 'all',
+      name: `API: ${matched.name}`,
+      email: 'api@system.local',
+      pinCode: '',
+      role: 'tenant_admin',
+      customPermissions: [],
+      active: true,
+    },
+  };
+}
+
+function getVerifiedCaller(
+  req: Request,
+  tenantId?: string,
+  options?: { sessionOnly?: boolean }
 ): { ok: true; user: User } | { ok: false; status: number; code: string; message: string } {
   const userId = String(req.headers['x-user-id'] || '').trim();
   const sessionId = String(req.headers['x-session-id'] || '').trim();
   if (!userId || !sessionId) {
+    if (!options?.sessionOnly) {
+      const apiAuth = authenticateApiKey(req, tenantId);
+      if (apiAuth) {
+        return apiAuth.ok
+          ? { ok: true, user: apiAuth.user }
+          : apiAuth;
+      }
+    }
     return {
       ok: false,
       status: 401,
@@ -1358,9 +1634,10 @@ function requireVerifiedSession(
   req: Request,
   res: Response,
   tenantId?: string,
-  allowedRoles?: User['role'][]
+  allowedRoles?: User['role'][],
+  options?: { sessionOnly?: boolean }
 ): User | null {
-  const check = getVerifiedCaller(req, tenantId);
+  const check = getVerifiedCaller(req, tenantId, options);
   if (!check.ok) {
     res.status(check.status).json({
       success: false,
@@ -1378,6 +1655,20 @@ function requireVerifiedSession(
     return null;
   }
   return check.user;
+}
+
+function requireApiScope(req: Request, res: Response, requiredScope: string): boolean {
+  const apiKey = (req as ApiKeyCallerReq).apiKeyRecord;
+  if (!apiKey) return true;
+  const scopes = Array.isArray(apiKey.scopes) ? apiKey.scopes : [];
+  if (scopes.includes('*') || scopes.includes(requiredScope)) return true;
+  res.status(403).json({
+    success: false,
+    code: 'INSUFFICIENT_SCOPE',
+    requiredScope,
+    message: `مفتاح API لا يملك الصلاحية المطلوبة (${requiredScope}).`,
+  });
+  return false;
 }
 
 async function startServer() {
@@ -1530,7 +1821,7 @@ async function startServer() {
     };
   app.use('/api/v1/tenant-state', requireAuthBeforeLargePayload());
   app.use('/api/v1/sync', requireAuthBeforeLargePayload());
-  app.use('/api/v1/admin/backup/restore', requireAuthBeforeLargePayload(['super_admin', 'tenant_admin']));
+  app.use('/api/v1/admin/backup/restore', requireAuthBeforeLargePayload(['super_admin']));
   app.use(express.json({ limit: '1mb' }));
   app.use((req, _res, next) => {
     if (req.body && typeof req.body === 'object') {
@@ -1575,6 +1866,96 @@ async function startServer() {
   // =========================================================================
   // P6-1: NOTIFICATION DISPATCHER, VAPID KEYS, WEB PUSH SUBSCRIPTIONS & LOGS
   // =========================================================================
+  const sendWebPushBackground = async (
+    tenantId: string,
+    eventKey: string,
+    recipients: ServerUser[],
+    payloadJson: string,
+    logIdByUser: Map<string, string>
+  ) => {
+    if (!recipients.length || !Array.isArray(db.p6PushSubscriptions)) return;
+    const recipientIds = new Set(recipients.map((u) => u.id));
+    const activeSubs = db.p6PushSubscriptions.filter(
+      (s) =>
+        s.tenantId === tenantId &&
+        !s.revokedAt &&
+        recipientIds.has(s.userId) &&
+        s.endpoint &&
+        !s.endpoint.startsWith('local://')
+    );
+    if (!activeSubs.length) return;
+
+    const vapidEntry = db.p6VapidSettings?.[tenantId];
+    const publicKey = vapidEntry?.publicKey || process.env.VAPID_PUBLIC_KEY || '';
+    let privateKey = process.env.VAPID_PRIVATE_KEY || '';
+    if (vapidEntry?.privateKeyEncrypted) {
+      try {
+        privateKey = decryptSecret(vapidEntry.privateKeyEncrypted);
+      } catch {
+        // fallback to env key if present
+      }
+    }
+    if (!publicKey || !privateKey) return;
+
+    const subject = process.env.VAPID_SUBJECT || 'mailto:support@orbitkw.com';
+    let storeDirty = false;
+    for (const sub of activeSubs) {
+      let p256dh = '';
+      let auth = '';
+      try {
+        p256dh = decryptPushSubscriptionKey(sub.p256dh);
+        auth = decryptPushSubscriptionKey(sub.auth);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Push key decrypt failed';
+        const logId = logIdByUser.get(sub.userId);
+        const logRow = (db.p6NotificationsLog || []).find((l) => l.id === logId);
+        if (logRow) {
+          logRow.error = msg;
+          storeDirty = true;
+        }
+        continue;
+      }
+      if (!p256dh || !auth) continue;
+
+      try {
+        await webPush.sendNotification(
+          {
+            endpoint: sub.endpoint,
+            keys: { p256dh, auth },
+          },
+          payloadJson,
+          {
+            vapidDetails: {
+              subject,
+              publicKey,
+              privateKey,
+            },
+          }
+        );
+        sub.lastSeenAt = new Date().toISOString();
+        storeDirty = true;
+      } catch (err: unknown) {
+        const statusCode =
+          typeof err === 'object' && err !== null && 'statusCode' in err
+            ? Number((err as { statusCode?: number }).statusCode)
+            : 0;
+        const msg = err instanceof Error ? err.message : `WebPush error (${statusCode || 'unknown'})`;
+        if (statusCode === 410 || statusCode === 404) {
+          sub.revokedAt = new Date().toISOString();
+        }
+        const logId = logIdByUser.get(sub.userId);
+        const logRow = (db.p6NotificationsLog || []).find((l) => l.id === logId);
+        if (logRow) {
+          logRow.error = statusCode ? `HTTP ${statusCode}: ${msg}` : msg;
+        }
+        storeDirty = true;
+      }
+    }
+    if (storeDirty) {
+      saveStore();
+    }
+  };
+
   const dispatchP6Notification = (
     tenantId: string,
     eventKey: string,
@@ -1609,6 +1990,7 @@ async function startServer() {
     const title = String(payload.title || eventKey);
     const body = String(payload.body || '');
     const deepLink = String(payload.url || '/notifications');
+    const logIdByUser = new Map<string, string>();
 
     let logged = 0;
     for (const user of recipients) {
@@ -1623,6 +2005,7 @@ async function startServer() {
         error: null,
       };
       db.p6NotificationsLog.unshift(logEntry);
+      logIdByUser.set(user.id, logEntry.id);
       logged += 1;
 
       db.notifications.unshift({
@@ -1666,6 +2049,20 @@ async function startServer() {
         branchId: eventBranchId,
         count: logged,
         ts: nowIso,
+      });
+      const pushPayloadJson = JSON.stringify({
+        title,
+        body,
+        deepLink,
+        eventKey,
+        tag: eventKey,
+        ts: nowIso,
+        data: { deepLink, eventKey },
+      });
+      setImmediate(() => {
+        void sendWebPushBackground(tenantId, eventKey, recipients, pushPayloadJson, logIdByUser).catch((err) => {
+          console.warn('[push] background delivery error:', err instanceof Error ? err.message : err);
+        });
       });
     }
     return { matchedUsers: recipients.length, logged };
@@ -1753,6 +2150,8 @@ async function startServer() {
       res.status(422).json({ success: false, message: 'مفاتيح التشفير p256dh و auth مطلوبة.' });
       return;
     }
+    const encryptedP256dh = encryptPushSubscriptionKey(p256dh);
+    const encryptedAuth = encryptPushSubscriptionKey(auth);
     if (!Array.isArray(db.p6PushSubscriptions)) db.p6PushSubscriptions = [];
     const nowIso = new Date().toISOString();
     const requestedBranchId =
@@ -1770,8 +2169,8 @@ async function startServer() {
         userId: caller.id,
         userName: caller.name,
         branchId: requestedBranchId,
-        p256dh,
-        auth,
+        p256dh: encryptedP256dh,
+        auth: encryptedAuth,
         userAgent: String(body.userAgent || req.headers['user-agent'] || '').slice(0, 200),
         lastSeenAt: nowIso,
         revokedAt: null,
@@ -1785,8 +2184,8 @@ async function startServer() {
         userName: caller.name,
         branchId: requestedBranchId,
         endpoint,
-        p256dh,
-        auth,
+        p256dh: encryptedP256dh,
+        auth: encryptedAuth,
         userAgent: String(body.userAgent || req.headers['user-agent'] || '').slice(0, 200),
         createdAt: nowIso,
         lastSeenAt: nowIso,
@@ -1857,6 +2256,22 @@ async function startServer() {
       logged: dispatched.logged,
       message: 'تم إرسال الإشعار التجريبي وتسجيله في السجل.',
     });
+  });
+
+  app.post('/api/v1/admin/push/announce-update', writeRateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const body = (req.body || {}) as { version?: string; title?: string; body?: string };
+    const title = String(body.title || `تحديث جديد متاح ${body.version ? `(${body.version})` : ''}`).trim().slice(0, 140);
+    const msgBody = String(body.body || 'يرجى تحديث الصفحة لتطبيق أحدث التحسينات.').trim().slice(0, 300);
+    const dispatched = dispatchP6Notification(tenantId, 'app.update_available', {
+      title,
+      body: msgBody,
+      url: '/notifications',
+    });
+    saveStore();
+    res.json({ success: true, ...dispatched });
   });
 
   app.get('/api/v1/admin/push', rateLimiter, resolveTenant, (req, res) => {
@@ -2026,6 +2441,114 @@ async function startServer() {
     });
   });
 
+  app.get('/api/v1/admin/data-path', rateLimiter, (req, res) => {
+    const caller = requireVerifiedSession(req, res, undefined, ['super_admin']);
+    if (!caller) return;
+    const liveResolution = resolveDataDir({ appRoot: __dirname });
+    const activeResolution = liveResolution.writable
+      ? liveResolution
+      : resolveDataDir({ appRoot: __dirname, envDataDir: DATA_DIR === LEGACY_DATA_DIR ? '' : DATA_DIR });
+    const inspection = inspectDataDir(activeResolution);
+    res.json({
+      success: true,
+      ...inspection,
+      fallbackActive: !liveResolution.writable && activeResolution.writable,
+      configuredDataDir: liveResolution.writable ? undefined : liveResolution.dataDir,
+      configuredError: liveResolution.writable ? undefined : liveResolution.error,
+      migratedFiles: dataMigrationReport.migratedFiles,
+    });
+  });
+
+  app.get('/api/v1/admin/deployment-readiness', rateLimiter, (req, res) => {
+    const caller = requireVerifiedSession(req, res, undefined, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+    const liveResolution = resolveDataDir({ appRoot: __dirname });
+    const encryptionKeySet = Boolean(process.env.APP_ENCRYPTION_KEY?.trim());
+    const vapidSet = Boolean(
+      process.env.VAPID_PUBLIC_KEY?.trim() && process.env.VAPID_PRIVATE_KEY?.trim()
+    );
+    const dataDirOutsideBuild = !liveResolution.dataDir.startsWith(__dirname);
+    const dbConfig = readFullDbConfig();
+    const dbConnected =
+      dbConfig.driver === 'mysql' ? Boolean(mysqlInstalledFlag) : fs.existsSync(STORE_PATH);
+    const runtimeBuildDisabled = process.env.ALLOW_RUNTIME_BUILD === 'false';
+    const httpsScheme = req.secure || req.headers['x-forwarded-proto'] === 'https';
+
+    res.json({
+      success: true,
+      checks: {
+        encryptionKeySet: {
+          passed: encryptionKeySet,
+          message: encryptionKeySet ? 'APP_ENCRYPTION_KEY مضبوط' : 'APP_ENCRYPTION_KEY غير مضبوط',
+        },
+        vapidSet: {
+          passed: vapidSet,
+          message: vapidSet ? 'مفاتيح VAPID للويب منبهة' : 'مفاتيح VAPID غير مضبوطة',
+        },
+        dataDirOutsideBuild: {
+          passed: dataDirOutsideBuild,
+          message: dataDirOutsideBuild
+            ? `DATA_DIR خارج مجلد النشر (${liveResolution.dataDir})`
+            : 'تحذير: DATA_DIR داخل مجلد النشر',
+        },
+        dbConnected: {
+          passed: dbConnected,
+          message: dbConnected ? `قاعدة البيانات متصلة (${dbConfig.driver})` : 'غير متصل بقاعدة البيانات',
+        },
+        runtimeBuildDisabled: {
+          passed: runtimeBuildDisabled,
+          message: runtimeBuildDisabled
+            ? 'ALLOW_RUNTIME_BUILD=false (آمن للإنتاج)'
+            : 'ALLOW_RUNTIME_BUILD قيد التشغيل',
+        },
+        httpsEnabled: {
+          passed: httpsScheme,
+          message: httpsScheme ? 'بروتوكول HTTPS مفعل' : 'بروتوكول HTTP (يُشترط HTTPS لـ PWA و Push)',
+        },
+      },
+      ready: Boolean(encryptionKeySet && vapidSet && dataDirOutsideBuild && dbConnected),
+    });
+  });
+
+  app.get('/api/v1/admin/stats', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, [
+      'super_admin',
+      'tenant_admin',
+      'branch_manager',
+    ]);
+    if (!caller) return;
+    const dbCfg = readFullDbConfig();
+    const safeCfg = readSafeDbConfig();
+    const prefix = safeCfg.prefix || 'a33_';
+    let storeFileExists = false;
+    let storeFileSizeBytes = 0;
+    try {
+      if (fs.existsSync(STORE_PATH)) {
+        const st = fs.statSync(STORE_PATH);
+        storeFileExists = st.isFile();
+        storeFileSizeBytes = st.size;
+      }
+    } catch {
+      // ignore stat errors
+    }
+    res.json({
+      success: true,
+      driver: dbCfg.driver,
+      tableCount: getMysqlTableCount(prefix),
+      storeFileExists,
+      storeFileSizeBytes,
+      counts: {
+        branches: (db.branches || []).filter((b) => b.tenantId === tenantId).length,
+        warehouses: (db.warehouses || []).filter((w) => w.tenantId === tenantId).length,
+        products: (db.products || []).filter((p) => p.tenantId === tenantId).length,
+        customers: (db.customers || []).filter((c) => c.tenantId === tenantId).length,
+        invoices: (db.invoices || []).filter((i) => i.tenantId === tenantId).length,
+        shifts: (db.shifts || []).filter((s) => s.tenantId === tenantId).length,
+      },
+    });
+  });
+
   // Credential verification (PIN, Password of any length/language/symbols, or Both)
   app.post('/api/v1/auth/verify-pin', pinRateLimiter, (req, res) => {
     const { tenantId, userId, pinCode, password, credential, issueSession, sessionId, deviceId, deviceLabel, fiscalArchiveId } = req.body as {
@@ -2091,16 +2614,11 @@ async function startServer() {
       });
 
       if (shouldLock && tenantId) {
-        db.notifications.unshift({
-          id: `ntf_sec_${Date.now().toString(36)}`,
-          tenantId,
-          branchId: 'all',
-          type: 'login.failed',
+        dispatchP6Notification(tenantId, 'security.suspicious_login', {
           title: 'تنبيه أمني: محاولات دخول خاطئة متكررة',
           body: `تم تسجيل ${nextCount} محاولات دخول غير صحيحة بالرمز السريع وتم قفل المحاولة مؤقتاً لمدة دقيقتين.`,
-          deepLinkView: 'notifications',
-          read: false,
-          createdAt: new Date().toISOString(),
+          url: '/notifications',
+          branchId: null,
         });
         saveStore();
       }
@@ -2481,6 +2999,114 @@ async function startServer() {
   // =========================================================================
   // P6-3: HMAC-SIGNED WEBHOOKS, DELIVERIES, DEAD-LETTER QUEUE & PRUNING
   // =========================================================================
+  const SENSITIVE_WEBHOOK_KEYS = new Set([
+    'password',
+    'passwordHash',
+    'pinCode',
+    'pinHash',
+    'secret',
+    'secretEncrypted',
+    'signingSecret',
+    'keyHash',
+    'tokenHash',
+    'rawKey',
+    'privateKey',
+    'privateKeyEncrypted',
+  ]);
+
+  const sanitizeWebhookPayload = (val: unknown): unknown => {
+    if (Array.isArray(val)) return val.map(sanitizeWebhookPayload);
+    if (val && typeof val === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        if (SENSITIVE_WEBHOOK_KEYS.has(k)) continue;
+        out[k] = sanitizeWebhookPayload(v);
+      }
+      return out;
+    }
+    return val;
+  };
+
+  const isWebhookUrlAllowedForDelivery = (rawUrl: string): { ok: boolean; reason?: string } => {
+    if (process.env.WEBHOOK_ALLOW_TEST_LOCALHOST === 'true') {
+      try {
+        const parsed = new URL(String(rawUrl || '').trim());
+        const allowedPort = String(process.env.WEBHOOK_ALLOW_TEST_PORT || '').trim();
+        const portOk = !allowedPort || parsed.port === allowedPort;
+        if (
+          portOk &&
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+        ) {
+          return { ok: true };
+        }
+      } catch {
+        // fall through to standard check
+      }
+    }
+    return isSafeWebhookUrl(rawUrl);
+  };
+
+  const webhookMatchesEvent = (subscribedEvents: string[], eventKey: string): boolean => {
+    if (subscribedEvents.includes(eventKey)) return true;
+    if (eventKey === 'invoice.return.created' && subscribedEvents.includes('return.created')) return true;
+    if (eventKey === 'return.created' && subscribedEvents.includes('invoice.return.created')) return true;
+    return false;
+  };
+
+  const deliverSingleWebhookHttp = async (
+    wh: WebhookConfigEntity,
+    delivery: WebhookDeliveryEntity,
+    rawBody: string
+  ): Promise<WebhookDeliveryEntity> => {
+    const safeCheck = isWebhookUrlAllowedForDelivery(wh.url);
+    if (!safeCheck.ok) {
+      const retried = scheduleWebhookRetry(delivery, safeCheck.reason || 'Blocked URL');
+      if (retried.deadLetter) {
+        if (!Array.isArray(db.p6WebhookDeadLetters)) db.p6WebhookDeadLetters = [];
+        db.p6WebhookDeadLetters.unshift(retried.deadLetter);
+      }
+      return retried.delivery;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10_000);
+    try {
+      const resp = await fetch(wh.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Webhook-Signature': delivery.signature,
+          'X-Webhook-Event': delivery.eventKey,
+        },
+        body: rawBody,
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      delivery.httpStatus = resp.status;
+      wh.lastStatus = resp.status;
+      if (resp.ok) {
+        delivery.status = 'delivered';
+        delivery.nextRetryAt = null;
+        wh.lastDeliveredAt = new Date().toISOString();
+        return delivery;
+      }
+      const retried = scheduleWebhookRetry(delivery, `HTTP ${resp.status}`);
+      if (retried.deadLetter) {
+        if (!Array.isArray(db.p6WebhookDeadLetters)) db.p6WebhookDeadLetters = [];
+        db.p6WebhookDeadLetters.unshift(retried.deadLetter);
+      }
+      return retried.delivery;
+    } catch (err) {
+      clearTimeout(timer);
+      const retried = scheduleWebhookRetry(delivery, err instanceof Error ? err.message : 'Network error');
+      if (retried.deadLetter) {
+        if (!Array.isArray(db.p6WebhookDeadLetters)) db.p6WebhookDeadLetters = [];
+        db.p6WebhookDeadLetters.unshift(retried.deadLetter);
+      }
+      return retried.delivery;
+    }
+  };
+
   const dispatchP6WebhookEvent = async (
     tenantId: string,
     eventKey: string,
@@ -2495,12 +3121,13 @@ async function startServer() {
       (w) =>
         w.tenantId === tenantId &&
         w.active &&
-        (options?.targetWebhookId ? w.id === options.targetWebhookId : w.events.includes(eventKey))
+        (options?.targetWebhookId ? w.id === options.targetWebhookId : webhookMatchesEvent(w.events || [], eventKey))
     );
     const created: WebhookDeliveryEntity[] = [];
+    const safeData = sanitizeWebhookPayload(eventPayload) as Record<string, unknown>;
     for (const wh of targets) {
       const nowIso = new Date().toISOString();
-      const bodyObj = { event: eventKey, tenantId, timestamp: nowIso, data: eventPayload };
+      const bodyObj = { event: eventKey, tenantId, timestamp: nowIso, data: safeData };
       const rawBody = JSON.stringify(bodyObj);
       let secret = '';
       try {
@@ -2530,43 +3157,7 @@ async function startServer() {
         wh.lastStatus = 200;
         wh.lastDeliveredAt = nowIso;
       } else {
-        const safeCheck = isSafeWebhookUrl(wh.url);
-        if (!safeCheck.ok) {
-          const retried = scheduleWebhookRetry(delivery, safeCheck.reason || 'Blocked URL');
-          delivery = retried.delivery;
-          if (retried.deadLetter) db.p6WebhookDeadLetters.unshift(retried.deadLetter);
-        } else {
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 10_000);
-          try {
-            const resp = await fetch(wh.url, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Webhook-Signature': signature,
-                'X-Webhook-Event': eventKey,
-              },
-              body: rawBody,
-              signal: ctrl.signal,
-            });
-            clearTimeout(timer);
-            delivery.httpStatus = resp.status;
-            wh.lastStatus = resp.status;
-            if (resp.ok) {
-              delivery.status = 'delivered';
-              wh.lastDeliveredAt = new Date().toISOString();
-            } else {
-              const retried = scheduleWebhookRetry(delivery, `HTTP ${resp.status}`);
-              delivery = retried.delivery;
-              if (retried.deadLetter) db.p6WebhookDeadLetters.unshift(retried.deadLetter);
-            }
-          } catch (err) {
-            clearTimeout(timer);
-            const retried = scheduleWebhookRetry(delivery, err instanceof Error ? err.message : 'Network error');
-            delivery = retried.delivery;
-            if (retried.deadLetter) db.p6WebhookDeadLetters.unshift(retried.deadLetter);
-          }
-        }
+        delivery = await deliverSingleWebhookHttp(wh, delivery, rawBody);
       }
       db.p6WebhookDeliveries.unshift(delivery);
       created.push(delivery);
@@ -2577,13 +3168,158 @@ async function startServer() {
     if (db.p6WebhookDeadLetters.length > 500) {
       db.p6WebhookDeadLetters = db.p6WebhookDeadLetters.slice(0, 500);
     }
+    if (created.length > 0 && !options?.skipNetwork) {
+      saveStore();
+    }
     return created;
   };
+
+  const triggerWebhookAsync = (
+    tenantId: string,
+    eventKey: string,
+    eventPayload: Record<string, unknown>
+  ) => {
+    setImmediate(() => {
+      void dispatchP6WebhookEvent(tenantId, eventKey, eventPayload).catch((err) => {
+        console.warn(`[webhook] async dispatch error (${eventKey}):`, err instanceof Error ? err.message : err);
+      });
+    });
+  };
+
+  let webhookRetryBusy = false;
+  const processDueWebhookRetries = async () => {
+    if (webhookRetryBusy) return;
+    webhookRetryBusy = true;
+    try {
+      if (!Array.isArray(db.p6WebhookDeliveries) || !Array.isArray(db.p6Webhooks)) return;
+      const nowMs = Date.now();
+      let changed = false;
+      for (let idx = 0; idx < db.p6WebhookDeliveries.length; idx += 1) {
+        const d = db.p6WebhookDeliveries[idx];
+        if (d.status !== 'retrying' || !d.nextRetryAt) continue;
+        if (Date.parse(d.nextRetryAt) > nowMs) continue;
+        const wh = db.p6Webhooks.find((w) => w.id === d.webhookId && w.tenantId === d.tenantId && w.active);
+        if (!wh) continue;
+        const rawBody = JSON.stringify(d.payload || {});
+        const updated = await deliverSingleWebhookHttp(wh, { ...d }, rawBody);
+        db.p6WebhookDeliveries[idx] = updated;
+        changed = true;
+      }
+      if (changed) saveStore();
+    } finally {
+      webhookRetryBusy = false;
+    }
+  };
+  const webhookPollMsRaw = Number(process.env.WEBHOOK_RETRY_POLL_MS || 15_000);
+  const webhookPollMs = Number.isFinite(webhookPollMsRaw) && webhookPollMsRaw >= 50 ? webhookPollMsRaw : 15_000;
+  const webhookRetryInterval = setInterval(() => {
+    void processDueWebhookRetries();
+  }, webhookPollMs);
+  webhookRetryInterval.unref?.();
+
+  // Server-Side API Keys Management (P8-3)
+  app.get('/api/v1/admin/api-keys', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, undefined, { sessionOnly: true });
+    if (!caller) return;
+    const canManage =
+      caller.role === 'super_admin' ||
+      caller.role === 'tenant_admin' ||
+      (Array.isArray(caller.customPermissions) && caller.customPermissions.includes('api.manage'));
+    if (!canManage) {
+      res.status(403).json({ success: false, code: 'ROLE_FORBIDDEN', message: 'ليست لديك صلاحية عرض مفاتيح API.' });
+      return;
+    }
+    const keys = (db.apiKeys || [])
+      .filter((k) => k.tenantId === tenantId)
+      .map(sanitizeApiKeyForClient);
+    res.json({ success: true, data: keys });
+  });
+
+  app.post('/api/v1/admin/api-keys', writeRateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, undefined, { sessionOnly: true });
+    if (!caller) return;
+    const canManage =
+      caller.role === 'super_admin' ||
+      caller.role === 'tenant_admin' ||
+      (Array.isArray(caller.customPermissions) && caller.customPermissions.includes('api.manage'));
+    if (!canManage) {
+      res.status(403).json({ success: false, code: 'ROLE_FORBIDDEN', message: 'ليست لديك صلاحية إنشاء مفاتيح API.' });
+      return;
+    }
+    const body = (req.body || {}) as { name?: string; scopes?: string[]; rateLimitPerMin?: number };
+    const name = String(body.name || '').trim().slice(0, 120);
+    if (!name) {
+      res.status(422).json({ success: false, message: 'اسم مفتاح API مطلوب.' });
+      return;
+    }
+    const rawScopes = Array.isArray(body.scopes)
+      ? body.scopes.map((s) => String(s).trim()).filter((s) => VALID_API_SCOPES.has(s))
+      : ['products:read', 'invoices:read'];
+    const scopes = rawScopes.length > 0 ? Array.from(new Set(rawScopes)) : ['products:read'];
+    const parsedLimit = Number(body.rateLimitPerMin ?? 60);
+    const rateLimitPerMin = Number.isFinite(parsedLimit)
+      ? Math.max(1, Math.min(6000, Math.trunc(parsedLimit)))
+      : 60;
+
+    const rawKey = `a33_${crypto.randomBytes(24).toString('base64url')}`;
+    const prefix = rawKey.slice(0, 12);
+    const rec: ApiKeyRecord = {
+      id: `key_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      tenantId,
+      name,
+      prefix,
+      tokenPreview: `${prefix}••••••••${rawKey.slice(-4)}`,
+      keyHash: hashApiKey(rawKey),
+      scopes,
+      rateLimitPerMin,
+      lastUsedAt: null,
+      active: true,
+      revoked: false,
+      revokedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+    if (!Array.isArray(db.apiKeys)) db.apiKeys = [];
+    db.apiKeys.unshift(rec);
+    appendServerAuditLog(tenantId, 'api_key.created', 'api_key', rec.id, caller.id, caller.name, undefined, `${name} (${scopes.join(', ')})`);
+    saveStore();
+    res.status(201).json({
+      success: true,
+      apiKey: sanitizeApiKeyForClient(rec),
+      rawKey,
+    });
+  });
+
+  app.delete('/api/v1/admin/api-keys/:id', writeRateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, undefined, { sessionOnly: true });
+    if (!caller) return;
+    const canManage =
+      caller.role === 'super_admin' ||
+      caller.role === 'tenant_admin' ||
+      (Array.isArray(caller.customPermissions) && caller.customPermissions.includes('api.manage'));
+    if (!canManage) {
+      res.status(403).json({ success: false, code: 'ROLE_FORBIDDEN', message: 'ليست لديك صلاحية إلغاء مفاتيح API.' });
+      return;
+    }
+    const target = (db.apiKeys || []).find((k) => k.tenantId === tenantId && k.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ success: false, message: 'مفتاح API غير موجود.' });
+      return;
+    }
+    target.revoked = true;
+    target.active = false;
+    target.revokedAt = new Date().toISOString();
+    appendServerAuditLog(tenantId, 'api_key.revoked', 'api_key', target.id, caller.id, caller.name, undefined, target.name);
+    saveStore();
+    res.json({ success: true, apiKey: sanitizeApiKeyForClient(target) });
+  });
 
   app.get('/api/v1/webhooks', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
-    if (!caller) return;
+    if (!caller || !requireApiScope(req, res, 'webhooks:manage')) return;
     const list = (db.p6Webhooks || [])
       .filter((w) => w.tenantId === tenantId)
       .map(({ secretEncrypted: _enc, ...safe }) => safe);
@@ -2593,10 +3329,10 @@ async function startServer() {
   app.post('/api/v1/webhooks', writeRateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
-    if (!caller) return;
+    if (!caller || !requireApiScope(req, res, 'webhooks:manage')) return;
     const body = (req.body || {}) as { url?: string; events?: string[] };
     const url = String(body.url || '').trim();
-    const safeCheck = isSafeWebhookUrl(url);
+    const safeCheck = isWebhookUrlAllowedForDelivery(url);
     if (!safeCheck.ok) {
       res.status(422).json({ success: false, message: safeCheck.reason || 'رابط Webhook غير صالح.' });
       return;
@@ -2627,7 +3363,7 @@ async function startServer() {
   app.delete('/api/v1/webhooks/:id', writeRateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
-    if (!caller) return;
+    if (!caller || !requireApiScope(req, res, 'webhooks:manage')) return;
     const before = (db.p6Webhooks || []).length;
     db.p6Webhooks = (db.p6Webhooks || []).filter((w) => !(w.tenantId === tenantId && w.id === req.params.id));
     if (db.p6Webhooks.length === before) {
@@ -2715,51 +3451,11 @@ async function startServer() {
   app.post('/api/v1/tenants', rateLimiter, (req, res) => {
     const caller = requireVerifiedSession(req, res, undefined, ['super_admin']);
     if (!caller) return;
-    const body = req.body;
-    if (!body?.name || !body?.slug) {
-      res.status(422).json({ success: false, message: 'اسم الشركة والرمز مطلوبان.' });
-      return;
-    }
-    const id = `tenant_${body.slug}_${Date.now().toString(36)}`;
-    const newTenant = {
-      id,
-      name: body.name,
-      slug: body.slug,
-      domain: `${body.slug}.mizan-pos.local`,
-      plan: body.plan || 'starter',
-      status: 'active' as const,
-      isolationMode: body.isolationMode || 'shared_db',
-      subscriptionEndsAt: body.subscriptionEndsAt || '2027-12-31',
-      vapidPublicKey: `B${crypto.randomBytes(12).toString('hex').toUpperCase()}VAPID${Date.now()}`,
-      vapidPrivateKeyMasked: '••••••••••••••NewKey',
-      logoSvgColor: body.logoSvgColor || '#0F766E',
-      settings: structuredClone(INITIAL_SEED.tenants[0].settings),
-      createdAt: new Date().toISOString(),
-    };
-    db.tenants.push(newTenant);
-    const mainBranch = {
-      id: `br_${body.slug}_main`,
-      tenantId: id,
-      name: 'الفرع الرئيسي',
-      code: `${body.slug.toUpperCase().slice(0, 3)}-01`,
-      phone: '+965 2000 0000',
-      address: 'الفرع الرئيسي',
-      printerIp: '192.168.1.200',
-      active: true,
-    };
-    db.branches.push(mainBranch);
-    if (!Array.isArray(db.warehouses)) db.warehouses = [];
-    db.warehouses.push(buildDefaultWarehouseForBranch(mainBranch));
-    db.paymentMethods.push({
-      id: `pm_${body.slug}_cash`,
-      tenantId: id,
-      name: 'نقدي',
-      type: 'cash',
-      active: true,
-      sortOrder: 1,
+    res.status(403).json({
+      success: false,
+      code: 'SINGLE_COMPANY_MODE',
+      message: 'Multi-tenant disabled in this build',
     });
-    saveStore();
-    res.status(201).json({ success: true, data: newTenant });
   });
 
   app.post('/api/v1/tenants/:id/reset', rateLimiter, (req, res) => {
@@ -2798,15 +3494,28 @@ async function startServer() {
   // =========================================================================
   const sseClientsByTenant = new Map<string, Set<express.Response>>();
 
+  const lastRevisionMetaByTenant = new Map<
+    string,
+    { revision: number; actorId?: string; clientId?: string }
+  >();
+
   const getTenantRevision = (tenantId: string): number => {
     if (!db.stateRevisions) db.stateRevisions = {};
     return Number(db.stateRevisions[tenantId] || 1);
   };
 
-  const bumpTenantRevision = (tenantId: string): number => {
+  const bumpTenantRevision = (
+    tenantId: string,
+    meta?: { actorId?: string; clientId?: string }
+  ): number => {
     if (!db.stateRevisions) db.stateRevisions = {};
     const next = getTenantRevision(tenantId) + 1;
     db.stateRevisions[tenantId] = next;
+    lastRevisionMetaByTenant.set(tenantId, {
+      revision: next,
+      actorId: meta?.actorId ? String(meta.actorId) : undefined,
+      clientId: meta?.clientId ? String(meta.clientId).slice(0, 80) : undefined,
+    });
     return next;
   };
 
@@ -2960,7 +3669,7 @@ async function startServer() {
   app.get('/api/v1/dashboard/summary', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId);
-    if (!caller) return;
+    if (!caller || !requireApiScope(req, res, 'reports:read')) return;
     res.json({
       success: true,
       data: buildDashboardSummary(tenantId, caller.role, caller.branchId || null),
@@ -3076,7 +3785,7 @@ async function startServer() {
       'tenant_admin',
       'branch_manager',
     ]);
-    if (!caller) return;
+    if (!caller || !requireApiScope(req, res, 'reports:read')) return;
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 80)));
     const q = String(req.query.q || '').trim().toLowerCase();
     const list = (db.auditLogs || [])
@@ -3119,11 +3828,11 @@ async function startServer() {
     res.status(201).json({ success: true });
   });
 
-  app.get('/api/v1/admin/backup', rateLimiter, resolveTenant, (req, res) => {
-    const tenantId = (req as Request & { tenantId: string }).tenantId;
-    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
-    if (!caller) return;
-
+  const buildTenantBackupSnapshot = (
+    tenantId: string,
+    includeSecrets: boolean,
+    mode: 'daily' | 'weekly' | 'manual' = 'manual'
+  ) => {
     const data = {
       tenant: db.tenants.find((t) => t.id === tenantId),
       branches: db.branches.filter((b) => b.tenantId === tenantId),
@@ -3154,8 +3863,25 @@ async function startServer() {
       printJobs: (db.printJobs || []).filter((pj) => pj.tenantId === tenantId),
       pushRules: db.pushRules || [],
       notifications: (db.notifications || []).filter((n) => n.tenantId === tenantId),
-      apiKeys: (db.apiKeys || []).filter((k) => k.tenantId === tenantId),
-      webhooks: (db.webhooks || []).filter((w) => w.tenantId === tenantId),
+      apiKeys: includeSecrets
+        ? (db.apiKeys || []).filter((k) => k.tenantId === tenantId)
+        : (db.apiKeys || []).filter((k) => k.tenantId === tenantId).map(sanitizeApiKeyForClient),
+      webhooks: includeSecrets
+        ? (db.webhooks || []).filter((w) => w.tenantId === tenantId)
+        : (db.webhooks || [])
+            .filter((w) => w.tenantId === tenantId)
+            .map(({ ...w }) => {
+              const { secretEncrypted: _s1, signingSecret: _s2, ...safeW } = w as typeof w & {
+                secretEncrypted?: unknown;
+                signingSecret?: unknown;
+              };
+              return safeW;
+            }),
+      p6Webhooks: includeSecrets
+        ? (db.p6Webhooks || []).filter((w) => w.tenantId === tenantId)
+        : (db.p6Webhooks || [])
+            .filter((w) => w.tenantId === tenantId)
+            .map(({ secretEncrypted: _enc, ...safe }) => safe),
       auditLogs: (db.auditLogs || []).filter((a) => a.tenantId === tenantId),
       storeSettings: db.storeSettings?.[tenantId] || { ...DEFAULT_STORE_SETTINGS },
       storeSlides: (db.storeSlides || []).filter((s) => s.tenantId === tenantId),
@@ -3182,6 +3908,32 @@ async function startServer() {
     };
     const serialized = JSON.stringify(data);
     const checksum = crypto.createHash('sha256').update(serialized).digest('hex');
+    const meta = {
+      tenantId,
+      version: '2.0.0',
+      scheduleMode: mode,
+      revision: getTenantRevision(tenantId),
+      createdAt: new Date().toISOString(),
+      checksum,
+      counts: {
+        branches: data.branches.length,
+        products: data.products.length,
+        customers: data.customers.length,
+        invoices: data.invoices.length,
+        shifts: data.shifts.length,
+        purchaseOrders: data.purchaseOrders.length,
+        storeOrders: data.storeOrders.length,
+      },
+    };
+    return { meta, data };
+  };
+
+  app.get('/api/v1/admin/backup', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+
+    const { meta, data } = buildTenantBackupSnapshot(tenantId, caller.role === 'super_admin', 'manual');
 
     appendServerAuditLog(
       tenantId,
@@ -3197,22 +3949,7 @@ async function startServer() {
 
     res.json({
       success: true,
-      meta: {
-        tenantId,
-        version: '2.0.0',
-        revision: getTenantRevision(tenantId),
-        createdAt: new Date().toISOString(),
-        checksum,
-        counts: {
-          branches: data.branches.length,
-          products: data.products.length,
-          customers: data.customers.length,
-          invoices: data.invoices.length,
-          shifts: data.shifts.length,
-          purchaseOrders: data.purchaseOrders.length,
-          storeOrders: data.storeOrders.length,
-        },
-      },
+      meta,
       data,
     });
   });
@@ -4425,11 +5162,11 @@ async function startServer() {
 
   app.post('/api/v1/admin/backup/restore', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
-    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin']);
     if (!caller) return;
 
     const body = req.body as {
-      meta?: { checksum?: string; tenantId?: string };
+      meta?: { checksum?: string; tenantId?: string; fileName?: string };
       data?: Record<string, unknown>;
       force?: boolean;
     };
@@ -4545,8 +5282,35 @@ async function startServer() {
       db.pushRules = [...otherTenantRules, ...incomingRules];
     }
     if (Array.isArray(d.notifications)) db.notifications = mergeByTenant(db.notifications, d.notifications);
-    if (Array.isArray(d.apiKeys)) db.apiKeys = mergeByTenant(db.apiKeys, d.apiKeys);
+    if (Array.isArray(d.apiKeys)) {
+      const existingKeyMap = new Map(
+        (db.apiKeys || []).filter((k) => k.tenantId === tenantId).map((k) => [k.id, k])
+      );
+      const mergedKeys = (d.apiKeys as ApiKeyRecord[]).map((k) => {
+        const existing = existingKeyMap.get(k.id);
+        return {
+          ...k,
+          tenantId,
+          keyHash: k.keyHash || existing?.keyHash,
+        };
+      });
+      db.apiKeys = [...(db.apiKeys || []).filter((k) => k.tenantId !== tenantId), ...mergedKeys];
+    }
     if (Array.isArray(d.webhooks)) db.webhooks = mergeByTenant(db.webhooks, d.webhooks);
+    if (Array.isArray(d.p6Webhooks)) {
+      const existingWhMap = new Map(
+        (db.p6Webhooks || []).filter((w) => w.tenantId === tenantId).map((w) => [w.id, w])
+      );
+      const mergedWh = (d.p6Webhooks as WebhookConfigEntity[]).map((w) => {
+        const existing = existingWhMap.get(w.id);
+        return {
+          ...w,
+          tenantId,
+          secretEncrypted: w.secretEncrypted || existing?.secretEncrypted || '',
+        };
+      });
+      db.p6Webhooks = [...(db.p6Webhooks || []).filter((w) => w.tenantId !== tenantId), ...mergedWh];
+    }
     if (Array.isArray(d.auditLogs)) db.auditLogs = mergeByTenant(db.auditLogs || [], d.auditLogs);
     if (Array.isArray(d.conflicts)) db.conflicts = mergeByTenant(db.conflicts || [], d.conflicts);
     if (Array.isArray(d.storeSlides)) db.storeSlides = mergeByTenant(db.storeSlides || [], d.storeSlides);
@@ -4652,15 +5416,17 @@ async function startServer() {
     }
 
     const nextRev = bumpTenantRevision(tenantId);
+    const restoredFileName = String(body.meta?.fileName || 'uploaded-backup.json').replace(/[/\\]/g, '_').slice(0, 120);
+    const restoredAtIso = new Date().toISOString();
     appendServerAuditLog(
       tenantId,
       'backup.restore',
       'backup',
-      tenantId,
+      restoredFileName,
       caller.id,
       caller.name,
       undefined,
-      `استعادة نسخة احتياطية كاملة (${db.products.filter((p) => p.tenantId === tenantId).length} منتج، ${db.invoices.filter((i) => i.tenantId === tenantId).length} فاتورة)`
+      `استعادة نسخة احتياطية كاملة — الملف: ${restoredFileName} | بواسطة: ${caller.name} (${caller.id}) | الوقت: ${restoredAtIso} (${db.products.filter((p) => p.tenantId === tenantId).length} منتج، ${db.invoices.filter((i) => i.tenantId === tenantId).length} فاتورة)`
     );
     saveStore();
     broadcastTenantEvent(tenantId, 'state.updated', {
@@ -4682,6 +5448,457 @@ async function startServer() {
       },
     });
   });
+
+  // =========================================================================
+  // P8-6: SERVER-SIDE SCHEDULED BACKUPS + SHA-256 SIDECAR + PRUNING
+  // =========================================================================
+  const getSafeBackupDir = () => {
+    const dir = path.resolve(DATA_DIR, 'backups');
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    return dir;
+  };
+
+  const resolveSafeBackupFilePath = (rawName: string): { ok: true; backupsDir: string; fileName: string; fullPath: string } | { ok: false } => {
+    const fileName = String(rawName || '').trim();
+    if (!fileName || fileName.includes('/') || fileName.includes('\\') || fileName.includes('..') || !fileName.endsWith('.json')) {
+      return { ok: false };
+    }
+    const backupsDir = path.resolve(DATA_DIR, 'backups');
+    const fullPath = path.resolve(backupsDir, fileName);
+    if (!fullPath.startsWith(backupsDir + path.sep)) {
+      return { ok: false };
+    }
+    return { ok: true, backupsDir, fileName, fullPath };
+  };
+
+  const pruneScheduledBackups = (backupsDir: string) => {
+    if (!fs.existsSync(backupsDir)) return { deleted: 0 };
+    const entries = fs
+      .readdirSync(backupsDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.startsWith('scheduled-') && e.name.endsWith('.json'));
+
+    const buckets: Record<'daily' | 'weekly' | 'manual', Array<{ name: string; mtimeMs: number }>> = {
+      daily: [],
+      weekly: [],
+      manual: [],
+    };
+    for (const e of entries) {
+      const fullPath = path.join(backupsDir, e.name);
+      try {
+        const stat = fs.statSync(fullPath);
+        let mode: 'daily' | 'weekly' | 'manual' = 'daily';
+        try {
+          const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf-8')) as { meta?: { scheduleMode?: string } };
+          const sm = parsed.meta?.scheduleMode;
+          if (sm === 'weekly' || sm === 'manual' || sm === 'daily') mode = sm;
+        } catch {
+          // keep default bucket
+        }
+        buckets[mode].push({ name: e.name, mtimeMs: stat.mtimeMs });
+      } catch {
+        // skip unreadable file
+      }
+    }
+
+    const limits: Record<'daily' | 'weekly' | 'manual', number> = {
+      daily: 30,
+      weekly: 8,
+      manual: 30,
+    };
+    let deleted = 0;
+    (Object.keys(buckets) as Array<'daily' | 'weekly' | 'manual'>).forEach((mode) => {
+      const sorted = buckets[mode].sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const stale of sorted.slice(limits[mode])) {
+        const p = path.join(backupsDir, stale.name);
+        try {
+          fs.unlinkSync(p);
+          deleted += 1;
+        } catch {
+          // ignore
+        }
+        const shaPath = `${p}.sha256`;
+        if (fs.existsSync(shaPath)) {
+          try {
+            fs.unlinkSync(shaPath);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    });
+    return { deleted };
+  };
+
+  const runScheduledBackup = (
+    tenantId: string,
+    mode: 'daily' | 'weekly' | 'manual',
+    actor?: { id: string; name: string }
+  ) => {
+    const backupsDir = getSafeBackupDir();
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${now.getUTCFullYear()}-${pad(now.getUTCMonth() + 1)}-${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}`;
+    let fileName = `scheduled-${stamp}.json`;
+    let fullPath = path.join(backupsDir, fileName);
+    let seq = 1;
+    while (fs.existsSync(fullPath)) {
+      fileName = `scheduled-${stamp}-${pad(now.getUTCSeconds())}-${seq}.json`;
+      fullPath = path.join(backupsDir, fileName);
+      seq += 1;
+    }
+
+    const { meta, data } = buildTenantBackupSnapshot(tenantId, true, mode);
+    const jsonString = JSON.stringify({ success: true, meta, data }, null, 2);
+    const fileSha256 = crypto.createHash('sha256').update(jsonString, 'utf-8').digest('hex');
+
+    fs.writeFileSync(fullPath, jsonString, 'utf-8');
+    fs.writeFileSync(`${fullPath}.sha256`, `${fileSha256}  ${fileName}\n`, 'utf-8');
+
+    const tenant = db.tenants.find((t) => t.id === tenantId);
+    if (tenant) {
+      tenant.settings = {
+        ...tenant.settings,
+        lastAutoBackupAt: meta.createdAt,
+      };
+    }
+    const pruneRes = pruneScheduledBackups(backupsDir);
+    appendServerAuditLog(
+      tenantId,
+      'backup.scheduled',
+      'backup',
+      fileName,
+      actor?.id || 'system',
+      actor?.name || 'جدولة النسخ الاحتياطي',
+      undefined,
+      `حفظ نسخة احتياطية (${mode}): ${fileName} (SHA-256: ${fileSha256.slice(0, 12)}...)`
+    );
+    saveStore();
+    const stat = fs.statSync(fullPath);
+    return {
+      name: fileName,
+      mode,
+      createdAt: meta.createdAt,
+      sizeBytes: stat.size,
+      sha256: fileSha256,
+      counts: meta.counts,
+      prunedCount: pruneRes.deleted,
+    };
+  };
+
+  app.get('/api/v1/admin/backups', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+
+    const backupsDir = path.resolve(DATA_DIR, 'backups');
+    if (!fs.existsSync(backupsDir)) {
+      res.json({ success: true, dataDir: backupsDir, data: [] });
+      return;
+    }
+
+    const files = fs
+      .readdirSync(backupsDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith('.json'));
+
+    const list = files
+      .map((entry) => {
+        const fullPath = path.join(backupsDir, entry.name);
+        try {
+          const stat = fs.statSync(fullPath);
+          const rawBytes = fs.readFileSync(fullPath, 'utf-8');
+          const actualSha = crypto.createHash('sha256').update(rawBytes, 'utf-8').digest('hex');
+          const shaPath = `${fullPath}.sha256`;
+          const hasSha256File = fs.existsSync(shaPath);
+          let integrityOk = true;
+          if (hasSha256File) {
+            const expectedSha = fs.readFileSync(shaPath, 'utf-8').trim().split(/\s+/)[0] || '';
+            integrityOk = Boolean(expectedSha) && expectedSha === actualSha;
+          }
+          let mode = 'manual';
+          let createdAt = stat.mtime.toISOString();
+          let fileTenantId = tenantId;
+          let counts: Record<string, number> | undefined;
+          try {
+            const parsed = JSON.parse(rawBytes) as {
+              tenantId?: string;
+              meta?: { tenantId?: string; scheduleMode?: string; createdAt?: string; counts?: Record<string, number> };
+              createdAt?: string;
+            };
+            fileTenantId = String(parsed.meta?.tenantId || parsed.tenantId || tenantId);
+            if (parsed.meta?.scheduleMode) mode = parsed.meta.scheduleMode;
+            if (parsed.meta?.createdAt) createdAt = parsed.meta.createdAt;
+            else if (parsed.createdAt) createdAt = parsed.createdAt;
+            if (parsed.meta?.counts) counts = parsed.meta.counts;
+          } catch {
+            integrityOk = false;
+          }
+          if (fileTenantId !== tenantId) return null;
+          return {
+            name: entry.name,
+            mode,
+            createdAt,
+            sizeBytes: stat.size,
+            sha256: actualSha,
+            hasSha256File,
+            integrityOk,
+            counts,
+          };
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    res.json({ success: true, backupsDir, data: list });
+  });
+
+  app.post('/api/v1/admin/backup/run-now', writeRateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+
+    const rawMode = String((req.body as { mode?: string })?.mode || 'manual');
+    const mode: 'daily' | 'weekly' | 'manual' =
+      rawMode === 'daily' || rawMode === 'weekly' ? rawMode : 'manual';
+
+    try {
+      const created = runScheduledBackup(tenantId, mode, { id: caller.id, name: caller.name });
+      res.status(201).json({ success: true, backup: created });
+    } catch (err) {
+      res.status(500).json({
+        success: false,
+        message: err instanceof Error ? err.message : 'تعذر حفظ النسخة الاحتياطية على الخادم.',
+      });
+    }
+  });
+
+  app.get('/api/v1/admin/backups/:name/download', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin']);
+    if (!caller) return;
+
+    const safe = resolveSafeBackupFilePath(req.params.name);
+    if (!safe.ok) {
+      res.status(400).json({ success: false, message: 'اسم ملف النسخة الاحتياطية غير صالح.' });
+      return;
+    }
+    if (!fs.existsSync(safe.fullPath)) {
+      res.status(404).json({ success: false, message: 'ملف النسخة الاحتياطية غير موجود.' });
+      return;
+    }
+
+    const rawBytes = fs.readFileSync(safe.fullPath, 'utf-8');
+    const shaPath = `${safe.fullPath}.sha256`;
+    if (fs.existsSync(shaPath)) {
+      const actualSha = crypto.createHash('sha256').update(rawBytes, 'utf-8').digest('hex');
+      const expectedSha = fs.readFileSync(shaPath, 'utf-8').trim().split(/\s+/)[0] || '';
+      if (!expectedSha || expectedSha !== actualSha) {
+        res.status(422).json({ success: false, message: 'فشل التحقق من سلامة SHA-256 لملف النسخة الاحتياطية.' });
+        return;
+      }
+    }
+
+    if (caller.role !== 'super_admin') {
+      try {
+        const parsed = JSON.parse(rawBytes) as {
+          meta?: Record<string, unknown>;
+          data?: Record<string, unknown>;
+        };
+        if (parsed.data && typeof parsed.data === 'object') {
+          if (Array.isArray(parsed.data.apiKeys)) {
+            parsed.data.apiKeys = (parsed.data.apiKeys as ApiKeyRecord[]).map(sanitizeApiKeyForClient);
+          }
+          if (Array.isArray(parsed.data.p6Webhooks)) {
+            parsed.data.p6Webhooks = (parsed.data.p6Webhooks as WebhookConfigEntity[]).map(
+              ({ secretEncrypted: _enc, ...safeWh }) => safeWh
+            );
+          }
+          if (Array.isArray(parsed.data.webhooks)) {
+            parsed.data.webhooks = (parsed.data.webhooks as Array<Record<string, unknown>>).map((w) => {
+              const { secretEncrypted: _s1, signingSecret: _s2, ...safeW } = w;
+              return safeW;
+            });
+          }
+          if (parsed.meta) {
+            parsed.meta.checksum = crypto
+              .createHash('sha256')
+              .update(JSON.stringify(parsed.data))
+              .digest('hex');
+          }
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${safe.fileName}"`);
+        res.send(JSON.stringify(parsed, null, 2));
+        return;
+      } catch {
+        // fall through to 422 if unparseable
+      }
+    }
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safe.fileName}"`);
+    res.send(rawBytes);
+  });
+
+  app.post('/api/v1/admin/backups/:name/restore', writeRateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin']);
+    if (!caller) return;
+
+    const safe = resolveSafeBackupFilePath(req.params.name);
+    if (!safe.ok) {
+      res.status(400).json({ success: false, message: 'اسم ملف النسخة الاحتياطية غير صالح.' });
+      return;
+    }
+    if (!fs.existsSync(safe.fullPath)) {
+      res.status(404).json({ success: false, message: 'ملف النسخة الاحتياطية غير موجود.' });
+      return;
+    }
+
+    const rawBytes = fs.readFileSync(safe.fullPath, 'utf-8');
+    const shaPath = `${safe.fullPath}.sha256`;
+    if (fs.existsSync(shaPath)) {
+      const actualSha = crypto.createHash('sha256').update(rawBytes, 'utf-8').digest('hex');
+      const expectedSha = fs.readFileSync(shaPath, 'utf-8').trim().split(/\s+/)[0] || '';
+      if (!expectedSha || expectedSha !== actualSha) {
+        res.status(422).json({
+          success: false,
+          checksumMismatch: true,
+          message: 'تم تعديل أو تلف ملف النسخة الاحتياطية (فشل مطابقة SHA-256).',
+        });
+        return;
+      }
+    }
+
+    let parsed: { meta?: { checksum?: string; tenantId?: string }; data?: Record<string, unknown> };
+    try {
+      parsed = JSON.parse(rawBytes);
+    } catch {
+      res.status(422).json({ success: false, message: 'ملف النسخة الاحتياطية تالف (JSON غير صالح).' });
+      return;
+    }
+    if (!parsed?.data || typeof parsed.data !== 'object') {
+      res.status(422).json({ success: false, message: 'بنية النسخة الاحتياطية غير مكتملة.' });
+      return;
+    }
+    if (parsed.meta?.checksum) {
+      const dataChecksum = crypto.createHash('sha256').update(JSON.stringify(parsed.data)).digest('hex');
+      if (dataChecksum !== parsed.meta.checksum) {
+        res.status(422).json({
+          success: false,
+          checksumMismatch: true,
+          message: 'بصمة checksum لبيانات النسخة الاحتياطية غير مطابقة.',
+        });
+        return;
+      }
+    }
+
+    // Delegate actual restoration cleanly using same rules as /api/v1/admin/backup/restore
+    const d = parsed.data as Record<string, unknown>;
+    const mergeByTenant = <T extends { tenantId: string }>(existing: T[], incoming?: unknown): T[] => {
+      if (!Array.isArray(incoming)) return existing;
+      return [
+        ...existing.filter((x) => x.tenantId !== tenantId),
+        ...(incoming as T[]).map((x) => ({ ...x, tenantId })),
+      ];
+    };
+    if (d.tenant && typeof d.tenant === 'object') {
+      const incomingTenant = d.tenant as PersistedStore['tenants'][number];
+      if (incomingTenant.settings) {
+        db.tenants = db.tenants.map((t) =>
+          t.id === tenantId
+            ? { ...incomingTenant, id: tenantId, settings: { ...t.settings, ...incomingTenant.settings } }
+            : t
+        );
+      }
+    }
+    if (Array.isArray(d.branches)) db.branches = mergeByTenant(db.branches, d.branches);
+    if (Array.isArray(d.warehouses)) db.warehouses = mergeByTenant(db.warehouses || [], d.warehouses);
+    if (Array.isArray(d.categories)) db.categories = mergeByTenant(db.categories, d.categories);
+    if (Array.isArray(d.units)) db.units = mergeByTenant(db.units, d.units);
+    if (Array.isArray(d.products)) db.products = mergeByTenant(db.products, d.products);
+    if (Array.isArray(d.paymentMethods)) db.paymentMethods = mergeByTenant(db.paymentMethods, d.paymentMethods);
+    if (Array.isArray(d.salesReps)) db.salesReps = mergeByTenant(db.salesReps || [], d.salesReps);
+    if (Array.isArray(d.salesRepCommissionSchemes)) {
+      db.salesRepCommissionSchemes = mergeByTenant(db.salesRepCommissionSchemes || [], d.salesRepCommissionSchemes);
+    }
+    if (Array.isArray(d.customers)) db.customers = mergeByTenant(db.customers, d.customers);
+    if (Array.isArray(d.shifts)) db.shifts = mergeByTenant(db.shifts, d.shifts);
+    if (Array.isArray(d.invoices)) db.invoices = mergeByTenant(db.invoices, d.invoices);
+    if (Array.isArray(d.installmentPlans)) db.installmentPlans = mergeByTenant(db.installmentPlans || [], d.installmentPlans);
+    if (Array.isArray(d.suppliers)) db.suppliers = mergeByTenant(db.suppliers, d.suppliers);
+    if (Array.isArray(d.purchases)) db.purchases = mergeByTenant(db.purchases, d.purchases);
+    if (Array.isArray(d.purchaseOrders)) db.purchaseOrders = mergeByTenant(db.purchaseOrders || [], d.purchaseOrders);
+    if (Array.isArray(d.warehouseInvoices)) db.warehouseInvoices = mergeByTenant(db.warehouseInvoices, d.warehouseInvoices);
+    if (Array.isArray(d.productBatches)) db.productBatches = mergeByTenant(db.productBatches || [], d.productBatches);
+    if (Array.isArray(d.serialRecords)) db.serialRecords = mergeByTenant(db.serialRecords || [], d.serialRecords);
+    if (Array.isArray(d.expenses)) db.expenses = mergeByTenant(db.expenses, d.expenses);
+    if (Array.isArray(d.accountingVouchers)) db.accountingVouchers = mergeByTenant(db.accountingVouchers, d.accountingVouchers);
+    if (Array.isArray(d.storeOrders)) db.storeOrders = mergeByTenant(db.storeOrders || [], d.storeOrders);
+    if (Array.isArray(d.users)) {
+      const existingUsersMap = new Map(db.users.filter((u) => u.tenantId === tenantId).map((u) => [u.id, u]));
+      const restoredUsers: ServerUser[] = (d.users as ServerUser[]).map((u) =>
+        mergeServerUserCredentials(u, existingUsersMap.get(u.id), tenantId)
+      );
+      if (!restoredUsers.some((u) => u.id === caller.id)) {
+        const callerFull = existingUsersMap.get(caller.id);
+        if (callerFull) restoredUsers.unshift(callerFull);
+      }
+      db.users = [...db.users.filter((u) => u.tenantId !== tenantId), ...restoredUsers];
+    }
+
+    const nextRev = bumpTenantRevision(tenantId);
+    const restoredAtIso = new Date().toISOString();
+    appendServerAuditLog(
+      tenantId,
+      'backup.server_restore',
+      'backup',
+      safe.fileName,
+      caller.id,
+      caller.name,
+      undefined,
+      `استعادة نسخة الخادم — الملف: ${safe.fileName} | بواسطة: ${caller.name} (${caller.id}) | الوقت: ${restoredAtIso}`
+    );
+    saveStore();
+    broadcastTenantEvent(tenantId, 'state.updated', {
+      revision: nextRev,
+      keys: ['backup.restore'],
+      actorId: caller.id,
+    });
+    res.json({
+      success: true,
+      restoredFile: safe.fileName,
+      revision: nextRev,
+      counts: {
+        products: db.products.filter((p) => p.tenantId === tenantId).length,
+        customers: db.customers.filter((c) => c.tenantId === tenantId).length,
+        invoices: db.invoices.filter((i) => i.tenantId === tenantId).length,
+      },
+    });
+  });
+
+  // Hourly scheduler for daily / weekly automatic server backups (DATA_DIR/backups)
+  const checkScheduledBackupsTick = () => {
+    const nowMs = Date.now();
+    for (const tenant of db.tenants) {
+      const sched = tenant.settings?.autoBackupSchedule || 'off';
+      if (sched !== 'daily' && sched !== 'weekly') continue;
+      const lastIso = tenant.settings?.lastAutoBackupAt;
+      const lastMs = lastIso ? Date.parse(lastIso) : 0;
+      const minElapsedMs = sched === 'daily' ? 23.5 * 60 * 60 * 1000 : 167.5 * 60 * 60 * 1000;
+      if (!Number.isFinite(lastMs) || nowMs - lastMs >= minElapsedMs) {
+        try {
+          runScheduledBackup(tenant.id, sched);
+        } catch (err) {
+          console.warn(`[backup-scheduler] Failed for ${tenant.id}:`, err instanceof Error ? err.message : err);
+        }
+      }
+    }
+  };
+  setInterval(checkScheduledBackupsTick, 60 * 60 * 1000).unref();
 
   // Public minimal branding-only bootstrap (safe before login)
   app.get('/api/v1/bootstrap/public', rateLimiter, resolveTenant, (req, res) => {
@@ -4879,24 +6096,12 @@ async function startServer() {
     if (canRead('auditLogs')) data.auditLogs = db.auditLogs.filter((a) => a.tenantId === tenantId);
     if (canRead('conflicts')) data.conflicts = db.conflicts.filter((c) => c.tenantId === tenantId);
 
-    // Secrets hygiene: apiKeys full only for super_admin; tokenPreview metadata only for tenant_admin; omitted for all others
-    if (caller.role === 'super_admin') {
-      data.apiKeys = db.apiKeys.filter((k) => k.tenantId === tenantId);
-      data.webhooks = db.webhooks.filter((w) => w.tenantId === tenantId);
-    } else if (caller.role === 'tenant_admin') {
-      data.apiKeys = db.apiKeys
-        .filter((k) => k.tenantId === tenantId)
-        .map((k) => ({
-          id: k.id,
-          tenantId: k.tenantId,
-          name: k.name,
-          prefix: k.prefix,
-          tokenPreview: k.tokenPreview,
-          scopes: k.scopes,
-          lastUsedAt: k.lastUsedAt,
-          revoked: k.revoked,
-          createdAt: k.createdAt,
-        }));
+    // Secrets hygiene: never leak keyHash to client; full metadata only for super_admin/tenant_admin
+    if (caller.role === 'super_admin' || caller.role === 'tenant_admin') {
+      data.apiKeys = db.apiKeys.filter((k) => k.tenantId === tenantId).map(sanitizeApiKeyForClient);
+      if (caller.role === 'super_admin') {
+        data.webhooks = db.webhooks.filter((w) => w.tenantId === tenantId);
+      }
     }
 
     res.json({
@@ -5183,6 +6388,102 @@ async function startServer() {
       return [...otherTenants, ...otherUsersInTenant, ...callerRecords];
     };
 
+    const beforeInvoicesMap = new Map(
+      db.invoices.filter((i) => i.tenantId === tenantId).map((i) => [i.id, i])
+    );
+    const beforeShiftsMap = new Map(
+      db.shifts.filter((s) => s.tenantId === tenantId).map((s) => [s.id, s])
+    );
+    const beforePurchaseIds = new Set(
+      db.purchases.filter((p) => p.tenantId === tenantId).map((p) => p.id)
+    );
+    // P9-D-1 (N-02) & P9-D-3 (N-04): Validate base unit changes and barcode uniqueness BEFORE any db.* mutation
+    if (Array.isArray(payload.products)) {
+      const existingTenantProducts = db.products.filter((p) => p.tenantId === tenantId);
+      const baseUnitConflicts = findBaseUnitConflicts(existingTenantProducts, payload.products);
+      if (baseUnitConflicts.length > 0) {
+        const forceDeleteUnits =
+          req.body?.forceDeleteUnits === true ||
+          String(req.query?.forceDeleteUnits || '').toLowerCase() === 'true';
+        const unresolved = baseUnitConflicts.filter(
+          (c) => !c.incomingExplicitlyCleared
+        );
+        if (unresolved.length > 0 && !forceDeleteUnits) {
+          res.status(400).json({
+            success: false,
+            error: 'BASE_UNIT_HAS_ADDITIONAL_UNITS',
+            message: BASE_UNIT_CHANGE_WITH_ADDITIONAL_ERROR,
+            conflicts: unresolved,
+          });
+          return;
+        }
+        if (forceDeleteUnits) {
+          const conflictVariantKeys = new Set(
+            baseUnitConflicts.map((c) => `${c.productId}::${c.variantId}`)
+          );
+          payload.products = payload.products.map((prod) => ({
+            ...prod,
+            variants: (prod.variants || []).map((v) =>
+              conflictVariantKeys.has(`${prod.id}::${v.id}`)
+                ? { ...v, variantUnits: [] }
+                : v
+            ),
+          }));
+        }
+      }
+
+      const tenantUnits = Array.isArray(payload.units)
+        ? payload.units
+        : db.units.filter((u) => u.tenantId === tenantId);
+      const barcodeConflict = findBarcodeConflict(
+        payload.products,
+        existingTenantProducts,
+        tenantUnits
+      );
+      if (barcodeConflict) {
+        res.status(400).json({
+          success: false,
+          error: 'DUPLICATE_BARCODE',
+          message: `الباركود مستخدم مسبقًا في: ${barcodeConflict.conflictLabel}`,
+          barcode: barcodeConflict.barcode,
+          conflictLabel: barcodeConflict.conflictLabel,
+        });
+        return;
+      }
+    }
+
+    if (Array.isArray(payload.purchases)) {
+      const effectiveTenantProducts = Array.isArray(payload.products)
+        ? payload.products.map((p) => normalizeProductStockable(p))
+        : db.products.filter((p) => p.tenantId === tenantId);
+      for (const pur of payload.purchases) {
+        if (beforePurchaseIds.has(pur.id)) continue;
+        const bad = findNonStockablePurchaseItem(pur.items || [], effectiveTenantProducts);
+        if (bad) {
+          res.status(400).json({
+            success: false,
+            error: 'NON_STOCKABLE_PRODUCT',
+            message: NON_STOCKABLE_PURCHASE_ERROR,
+            productId: bad.productId,
+            productName: bad.productName,
+          });
+          return;
+        }
+      }
+    }
+    const beforeExpenseIds = new Set(
+      db.expenses.filter((e) => e.tenantId === tenantId).map((e) => e.id)
+    );
+    const beforeLowStockKeys = new Set<string>();
+    for (const p of db.products) {
+      if (p.tenantId !== tenantId) continue;
+      if (p.isStockable === false) continue;
+      for (const v of p.variants || []) {
+        const qty = Object.values(v.stockByBranch || {}).reduce((sum, n) => sum + Number(n || 0), 0);
+        if (qty <= 5) beforeLowStockKeys.add(`${p.id}:${v.id}`);
+      }
+    }
+
     if (isPrivileged && Array.isArray(payload.tenants)) {
       const updated = payload.tenants.find((t) => t.id === tenantId);
       if (updated) {
@@ -5238,7 +6539,19 @@ async function startServer() {
         db.users = [...db.users.filter((u) => u.tenantId !== tenantId), ...mergedUsers];
       }
       db.paymentMethods = mergeByTenant(db.paymentMethods, payload.paymentMethods);
-      db.apiKeys = mergeByTenant(db.apiKeys, payload.apiKeys);
+      if (Array.isArray(payload.apiKeys)) {
+        const existingHashes = new Map(
+          (db.apiKeys || [])
+            .filter((k) => k.tenantId === tenantId && k.keyHash)
+            .map((k) => [k.id, k.keyHash])
+        );
+        const restoredKeys = payload.apiKeys.map((k) => ({
+          ...k,
+          tenantId,
+          ...(k.keyHash || existingHashes.get(k.id) ? { keyHash: k.keyHash || existingHashes.get(k.id) } : {}),
+        }));
+        db.apiKeys = mergeByTenant(db.apiKeys, restoredKeys);
+      }
       db.webhooks = mergeByTenant(db.webhooks, payload.webhooks);
       if (Array.isArray(payload.pushRules)) db.pushRules = payload.pushRules;
       if (Array.isArray(payload.roleTemplates)) {
@@ -5250,7 +6563,12 @@ async function startServer() {
     }
     db.categories = mergeByTenant(db.categories, payload.categories);
     db.units = mergeByTenant(db.units, payload.units);
-    db.products = mergeByTenant(db.products, payload.products);
+    db.products = mergeByTenant(
+      db.products,
+      Array.isArray(payload.products)
+        ? payload.products.map((p) => normalizeProductStockable(p))
+        : payload.products
+    );
     db.salesReps = mergeByTenant(db.salesReps || [], payload.salesReps);
     if (Array.isArray(payload.salesRepCommissionSchemes)) {
       db.salesRepCommissionSchemes = mergeByTenant(
@@ -5436,15 +6754,32 @@ async function startServer() {
     const expectedRevRaw = req.headers['x-expected-revision'];
     const clientId = String(req.headers['x-client-id'] || '').slice(0, 80);
     const currentRev = getTenantRevision(tenantId);
+    const lastMeta = lastRevisionMetaByTenant.get(tenantId);
     let conflictWarning: string | undefined;
     if (expectedRevRaw !== undefined && expectedRevRaw !== '') {
       const expectedRev = Number(expectedRevRaw);
       if (Number.isFinite(expectedRev) && expectedRev > 0 && expectedRev < currentRev) {
-        conflictWarning = 'تم تحديث البيانات من جهاز آخر قبل حفظك؛ تم دمج التغييرات مع تسجيل رقم نسخة محدث.';
+        const sameClient = Boolean(clientId && lastMeta?.clientId && lastMeta.clientId === clientId);
+        const sameActor = Boolean(
+          callerUser?.id && lastMeta?.actorId && lastMeta.actorId === callerUser.id
+        );
+        // Only warn when a genuinely different device/user modified state before this save
+        const isDifferentClient = Boolean(
+          clientId && lastMeta?.clientId && lastMeta.clientId !== clientId
+        );
+        const isDifferentActor = Boolean(
+          callerUser?.id && lastMeta?.actorId && lastMeta.actorId !== callerUser.id
+        );
+        if (!sameClient && !sameActor && (isDifferentClient || isDifferentActor || !lastMeta)) {
+          conflictWarning = 'تم تحديث البيانات من جهاز آخر قبل حفظك؛ تم دمج التغييرات مع تسجيل رقم نسخة محدث.';
+        }
       }
     }
 
-    const nextRev = bumpTenantRevision(tenantId);
+    const nextRev = bumpTenantRevision(tenantId, {
+      actorId: callerUser?.id || undefined,
+      clientId: clientId || undefined,
+    });
     saveStore();
     broadcastTenantEvent(tenantId, 'state.updated', {
       revision: nextRev,
@@ -5452,6 +6787,129 @@ async function startServer() {
       keys: Object.keys(payload || {}),
       actorId: callerUser?.id || 'system',
     });
+
+    // Real event dispatches for Webhooks & Push Notifications (async non-blocking)
+    if (Array.isArray(payload.invoices)) {
+      for (const inv of db.invoices) {
+        if (inv.tenantId !== tenantId) continue;
+        const prev = beforeInvoicesMap.get(inv.id);
+        if (!prev) {
+          const evKey = inv.type === 'return' ? 'invoice.return.created' : 'invoice.created';
+          triggerWebhookAsync(tenantId, evKey, {
+            id: inv.id,
+            invoiceNumber: inv.invoiceNumber,
+            type: inv.type,
+            netTotal: inv.netTotal,
+            branchId: inv.branchId,
+            createdAt: inv.createdAt,
+          });
+          if (inv.type === 'return') {
+            dispatchP6Notification(tenantId, 'invoice.return.created', {
+              title: `مرتجع مبيعات: ${inv.invoiceNumber}`,
+              body: `تم إصدار فاتورة مرتجع بقيمة ${inv.netTotal}`,
+              url: `/sales/invoice/${inv.id}`,
+              branchId: inv.branchId || null,
+              amount: inv.netTotal,
+            });
+          }
+        } else if (
+          prev.status !== 'voided' &&
+          String(prev.status) !== 'cancelled' &&
+          (inv.status === 'voided' || String(inv.status) === 'cancelled')
+        ) {
+          triggerWebhookAsync(tenantId, 'invoice.cancelled', {
+            id: inv.id,
+            invoiceNumber: inv.invoiceNumber,
+            netTotal: inv.netTotal,
+            branchId: inv.branchId,
+          });
+        }
+      }
+    }
+    if (Array.isArray(payload.shifts)) {
+      for (const sh of db.shifts) {
+        if (sh.tenantId !== tenantId) continue;
+        const prev = beforeShiftsMap.get(sh.id);
+        if (!prev && sh.status === 'open') {
+          dispatchP6Notification(tenantId, 'shift.opened', {
+            title: 'فتح وردية جديدة',
+            body: `قام ${sh.userName || 'المستخدم'} بفتح وردية جديدة.`,
+            url: '/shifts',
+            branchId: sh.branchId || null,
+          });
+        } else if (prev && prev.status === 'open' && sh.status === 'closed') {
+          triggerWebhookAsync(tenantId, 'shift.closed', {
+            id: sh.id,
+            branchId: sh.branchId,
+            userName: sh.userName,
+            totalSales: sh.totalSales,
+            closingCash: sh.closingCash,
+            closedAt: sh.closedAt,
+          });
+          dispatchP6Notification(tenantId, 'shift.closed', {
+            title: 'إغلاق الوردية',
+            body: `تم إغلاق وردية ${sh.userName || ''} بإجمالي مبيعات ${sh.totalSales}`,
+            url: '/shifts',
+            branchId: sh.branchId || null,
+          });
+        }
+      }
+    }
+    if (Array.isArray(payload.purchases)) {
+      for (const pur of db.purchases) {
+        if (pur.tenantId !== tenantId || beforePurchaseIds.has(pur.id)) continue;
+        triggerWebhookAsync(tenantId, 'purchase.created', {
+          id: pur.id,
+          referenceNo: pur.referenceNo,
+          supplierId: pur.supplierId,
+          totalAmount: pur.totalAmount,
+          branchId: pur.branchId,
+        });
+        dispatchP6Notification(tenantId, 'purchase.created', {
+          title: `فاتورة مشتريات: ${pur.referenceNo}`,
+          body: `تم تسجيل فاتورة مشتريات بقيمة ${pur.totalAmount}`,
+          url: '/purchases',
+          branchId: pur.branchId || null,
+        });
+      }
+    }
+    if (Array.isArray(payload.expenses)) {
+      for (const exp of db.expenses) {
+        if (exp.tenantId !== tenantId || beforeExpenseIds.has(exp.id)) continue;
+        dispatchP6Notification(tenantId, 'expense.threshold', {
+          title: `مصروف مرتفع: ${exp.category}`,
+          body: `تم تسجيل مصروف بقيمة ${exp.amount}`,
+          url: '/expenses',
+          branchId: exp.branchId || null,
+          amount: exp.amount,
+        });
+      }
+    }
+    if (Array.isArray(payload.products)) {
+      for (const p of db.products) {
+        if (p.tenantId !== tenantId) continue;
+        if (p.isStockable === false) continue;
+        for (const v of p.variants || []) {
+          const qty = Object.values(v.stockByBranch || {}).reduce((sum, n) => sum + Number(n || 0), 0);
+          if (qty <= 5 && !beforeLowStockKeys.has(`${p.id}:${v.id}`)) {
+            triggerWebhookAsync(tenantId, 'stock.low', {
+              productId: p.id,
+              productName: p.name,
+              variantId: v.id,
+              variantName: v.name,
+              qty,
+            });
+            dispatchP6Notification(tenantId, 'stock.low', {
+              title: `انخفاض مخزون: ${p.name}`,
+              body: `الكمية المتبقية من ${p.name} (${v.name}) هي ${qty}`,
+              url: '/inventory',
+              qty,
+            });
+          }
+        }
+      }
+    }
+
     res.json({
       success: true,
       revision: nextRev,
@@ -5490,9 +6948,10 @@ async function startServer() {
     }
     const others = (db.installmentPlans || []).filter((p) => p.tenantId !== tenantId);
     db.installmentPlans = [...others, ...incoming.map((p: InstallmentPlan) => ({ ...p, tenantId }))];
-    const nextRev = bumpTenantRevision(tenantId);
+    const reqClientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const nextRev = bumpTenantRevision(tenantId, { actorId: caller.id, clientId: reqClientId || undefined });
     saveStore();
-    broadcastTenantEvent(tenantId, 'state.updated', { revision: nextRev, keys: ['installmentPlans'], actorId: caller.id });
+    broadcastTenantEvent(tenantId, 'state.updated', { revision: nextRev, clientId: reqClientId, keys: ['installmentPlans'], actorId: caller.id });
     res.json({ success: true, revision: nextRev, count: incoming.length });
   });
 
@@ -5522,9 +6981,10 @@ async function startServer() {
     }
     const others = (db.quotations || []).filter((q) => String(q.tenantId || '') !== tenantId);
     db.quotations = [...others, ...incoming.map((q: Record<string, unknown>) => ({ ...q, tenantId }))];
-    const nextRev = bumpTenantRevision(tenantId);
+    const reqClientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const nextRev = bumpTenantRevision(tenantId, { actorId: caller.id, clientId: reqClientId || undefined });
     saveStore();
-    broadcastTenantEvent(tenantId, 'state.updated', { revision: nextRev, keys: ['quotations'], actorId: caller.id });
+    broadcastTenantEvent(tenantId, 'state.updated', { revision: nextRev, clientId: reqClientId, keys: ['quotations'], actorId: caller.id });
     res.json({ success: true, revision: nextRev, count: incoming.length });
   });
 
@@ -5547,9 +7007,10 @@ async function startServer() {
     }
     const others = (db.loyaltyTxs || []).filter((tx) => String(tx.tenantId || '') !== tenantId);
     db.loyaltyTxs = [...others, ...incoming.map((tx: Record<string, unknown>) => ({ ...tx, tenantId }))];
-    const nextRev = bumpTenantRevision(tenantId);
+    const reqClientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const nextRev = bumpTenantRevision(tenantId, { actorId: caller.id, clientId: reqClientId || undefined });
     saveStore();
-    broadcastTenantEvent(tenantId, 'state.updated', { revision: nextRev, keys: ['loyaltyTxs'], actorId: caller.id });
+    broadcastTenantEvent(tenantId, 'state.updated', { revision: nextRev, clientId: reqClientId, keys: ['loyaltyTxs'], actorId: caller.id });
     res.json({ success: true, revision: nextRev, count: incoming.length });
   });
 
@@ -5572,7 +7033,8 @@ async function startServer() {
         tenantId: rt.tenantId || tenantId,
       })),
     ];
-    const nextRev = bumpTenantRevision(tenantId);
+    const reqClientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const nextRev = bumpTenantRevision(tenantId, { actorId: caller.id, clientId: reqClientId || undefined });
     saveStore();
     res.json({ success: true, revision: nextRev, count: incoming.length });
   });
@@ -5601,10 +7063,12 @@ async function startServer() {
     }
     const others = (db.purchaseOrders || []).filter((po) => po.tenantId !== tenantId);
     db.purchaseOrders = [...others, ...(incoming as PurchaseOrder[]).map((po) => ({ ...po, tenantId }))];
-    const nextRev = bumpTenantRevision(tenantId);
+    const reqClientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const nextRev = bumpTenantRevision(tenantId, { actorId: caller.id, clientId: reqClientId || undefined });
     saveStore();
     broadcastTenantEvent(tenantId, 'state.updated', {
       revision: nextRev,
+      clientId: reqClientId,
       keys: ['purchaseOrders'],
       actorId: caller.id,
     });
@@ -5641,10 +7105,12 @@ async function startServer() {
       db.serialRecords = [...others, ...serialRecords.map((sr) => ({ ...sr, tenantId }))];
       updatedKeys.push('serialRecords');
     }
-    const nextRev = bumpTenantRevision(tenantId);
+    const reqClientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const nextRev = bumpTenantRevision(tenantId, { actorId: caller.id, clientId: reqClientId || undefined });
     saveStore();
     broadcastTenantEvent(tenantId, 'state.updated', {
       revision: nextRev,
+      clientId: reqClientId,
       keys: updatedKeys,
       actorId: caller.id,
     });
@@ -5757,10 +7223,12 @@ async function startServer() {
       db.storeDeliveryZones = [...existingOtherTenants, ...sanitized];
     }
 
-    const nextRev = bumpTenantRevision(tenantId);
+    const reqClientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const nextRev = bumpTenantRevision(tenantId, { actorId: caller.id, clientId: reqClientId || undefined });
     saveStore();
     broadcastTenantEvent(tenantId, 'state.updated', {
       revision: nextRev,
+      clientId: reqClientId,
       keys: ['storeDeliveryZones'],
       actorId: caller.id,
     });
@@ -5790,10 +7258,12 @@ async function startServer() {
     db.storeDeliveryZones = (db.storeDeliveryZones || []).filter(
       (z) => !(z.tenantId === tenantId && z.id === zoneId)
     );
-    const nextRev = bumpTenantRevision(tenantId);
+    const reqClientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const nextRev = bumpTenantRevision(tenantId, { actorId: caller.id, clientId: reqClientId || undefined });
     saveStore();
     broadcastTenantEvent(tenantId, 'state.updated', {
       revision: nextRev,
+      clientId: reqClientId,
       keys: ['storeDeliveryZones'],
       actorId: caller.id,
     });
@@ -5820,7 +7290,7 @@ async function startServer() {
     return crypto.timingSafeEqual(derived, keyBuf);
   };
 
-  const STORE_SESSION_SECRET_PATH = path.join(path.dirname(INSTALL_LOCK_PATH), 'store-session.secret');
+  const STORE_SESSION_SECRET_PATH = dataFilePaths.storeSessionSecretPath;
   let cachedStoreSessionSecret: string | null = null;
   const getStoreSessionSecret = (): string => {
     if (process.env.STORE_SESSION_SECRET && process.env.STORE_SESSION_SECRET.length >= 16) {
@@ -5828,8 +7298,13 @@ async function startServer() {
     }
     if (cachedStoreSessionSecret) return cachedStoreSessionSecret;
     try {
-      if (fs.existsSync(STORE_SESSION_SECRET_PATH)) {
-        const raw = fs.readFileSync(STORE_SESSION_SECRET_PATH, 'utf-8').trim();
+      const readableSecretPath = resolveReadableDataFile(
+        STORE_SESSION_SECRET_PATH,
+        LEGACY_DATA_DIR,
+        'store-session.secret'
+      );
+      if (readableSecretPath) {
+        const raw = fs.readFileSync(readableSecretPath, 'utf-8').trim();
         if (raw.length >= 32) {
           cachedStoreSessionSecret = raw;
           return raw;
@@ -6713,11 +8188,44 @@ async function startServer() {
     res.json({ success: true, order });
   });
 
+  // External RESTful API v1: Invoices list with filtering & pagination (invoices:read scope)
+  app.get('/api/v1/invoices', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId);
+    if (!caller || !requireApiScope(req, res, 'invoices:read')) return;
+
+    const branchScope =
+      caller.role !== 'super_admin' && caller.role !== 'tenant_admin' && caller.branchId && caller.branchId !== 'all'
+        ? caller.branchId
+        : String(req.query.branch_id || req.query.branchId || '').trim() || null;
+    const typeFilter = String(req.query.type || '').trim();
+    const statusFilter = String(req.query.status || '').trim();
+    const fromDate = String(req.query.from || '').trim();
+    const toDate = String(req.query.to || '').trim();
+    const page = Math.max(1, Number(req.query.page || 1));
+    const perPage = Math.min(100, Math.max(1, Number(req.query.per_page || 25)));
+
+    let list = db.invoices.filter((i) => i.tenantId === tenantId);
+    if (branchScope) list = list.filter((i) => i.branchId === branchScope);
+    if (typeFilter) list = list.filter((i) => i.type === typeFilter);
+    if (statusFilter) list = list.filter((i) => i.status === statusFilter);
+    if (fromDate) list = list.filter((i) => String(i.createdAt || '') >= fromDate);
+    if (toDate) list = list.filter((i) => String(i.createdAt || '') <= toDate);
+
+    const total = list.length;
+    const items = list.slice((page - 1) * perPage, page * perPage);
+    res.json({
+      success: true,
+      data: items,
+      meta: { page, perPage, total, totalPages: Math.ceil(total / perPage) },
+    });
+  });
+
   // External RESTful API v1: Products with pagination & filtering (protected; strips cost/warehouseQty for non-managers)
   app.get('/api/v1/products', rateLimiter, resolveTenant, (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const caller = requireVerifiedSession(req, res, tenantId);
-    if (!caller) return;
+    if (!caller || !requireApiScope(req, res, 'products:read')) return;
     const canSeeCost = ['super_admin', 'tenant_admin', 'branch_manager'].includes(caller.role);
     const search = String(req.query.q || '').trim().toLowerCase();
     const categoryId = String(req.query.category_id || '');
@@ -6737,21 +8245,68 @@ async function startServer() {
       list = list.filter(
         (p) =>
           p.name.toLowerCase().includes(search) ||
-          p.variants.some((v) => v.barcode.includes(search) || v.sku.toLowerCase().includes(search))
+          p.variants.some(
+            (v) =>
+              (v.barcode || '').toLowerCase().includes(search) ||
+              (v.sku || '').toLowerCase().includes(search) ||
+              (Array.isArray(v.variantUnits) &&
+                v.variantUnits.some((vu) => vu.barcode && vu.barcode.toLowerCase().includes(search)))
+          )
       );
     }
 
     const total = list.length;
     const rawItems = list.slice((page - 1) * perPage, page * perPage);
-    const items = canSeeCost
-      ? rawItems
-      : rawItems.map((p) => ({
-          ...p,
-          variants: (p.variants || []).map((v) => {
-            const { cost: _c, stockByWarehouse: _w, ...safeVariant } = v;
-            return safeVariant;
-          }),
-        }));
+    const items = rawItems.map((p) => {
+      const safeProd = canSeeCost
+        ? p
+        : {
+            ...p,
+            variants: (p.variants || []).map((v) => {
+              const { cost: _c, stockByWarehouse: _w, ...safeVariant } = v;
+              return safeVariant;
+            }),
+          };
+      if (!search) return safeProd;
+      const barcodeMatches: Array<{
+        variantId: string;
+        unitId?: string;
+        barcode: string;
+        isBase: boolean;
+      }> = [];
+      // Prioritize non-base variantUnits barcodes before variant base barcode
+      for (const v of p.variants || []) {
+        if (Array.isArray(v.variantUnits)) {
+          for (const vu of v.variantUnits) {
+            if (!vu || vu.isBase || !vu.barcode || vu.unitId === v.unitId) continue;
+            if (vu.barcode.toLowerCase().includes(search)) {
+              barcodeMatches.push({
+                variantId: v.id,
+                unitId: vu.unitId,
+                barcode: vu.barcode,
+                isBase: false,
+              });
+            }
+          }
+        }
+      }
+      for (const v of p.variants || []) {
+        if (v.barcode && v.barcode.toLowerCase().includes(search)) {
+          barcodeMatches.push({
+            variantId: v.id,
+            unitId: v.unitId,
+            barcode: v.barcode,
+            isBase: true,
+          });
+        }
+      }
+      if (barcodeMatches.length === 0) return safeProd;
+      return {
+        ...safeProd,
+        matchedUnitId: barcodeMatches[0].unitId,
+        barcodeMatches,
+      };
+    });
     const payload = {
       success: true,
       data: items,
@@ -6760,6 +8315,28 @@ async function startServer() {
     ttlCacheSet(cacheKey, payload, 60_000);
     res.setHeader('X-Cache', 'MISS');
     res.json(payload);
+  });
+
+  // P9-B: Dedicated purchase validation endpoint (rejects non-stockable products with 400 Bad Request)
+  app.post('/api/v1/purchases', rateLimiter, resolveTenant, (req, res) => {
+    const tenantId = (req as Request & { tenantId: string }).tenantId;
+    const caller = requireVerifiedSession(req, res, tenantId, ['super_admin', 'tenant_admin', 'branch_manager', 'warehouse']);
+    if (!caller) return;
+    const body = (req.body || {}) as { items?: Array<{ productId: string; productName?: string }> };
+    const items = Array.isArray(body.items) ? body.items : [];
+    const tenantProducts = db.products.filter((p) => p.tenantId === tenantId);
+    const bad = findNonStockablePurchaseItem(items, tenantProducts);
+    if (bad) {
+      res.status(400).json({
+        success: false,
+        error: 'NON_STOCKABLE_PRODUCT',
+        message: NON_STOCKABLE_PURCHASE_ERROR,
+        productId: bad.productId,
+        productName: bad.productName,
+      });
+      return;
+    }
+    res.json({ success: true, valid: true });
   });
 
   // =========================================================================
@@ -6924,20 +8501,28 @@ async function startServer() {
       res.status(404).json({ success: false, message: 'المنشأة غير موجودة.' });
       return;
     }
+    const syncedLegacyFormat = sanitized.cash === 'thermal' ? 'thermal' : 'a4';
+    const syncedLegacyPaper = sanitized.cash === 'dot_matrix' ? 'letter' : sanitized.cash;
     db.tenants[tenantIdx].settings = {
       ...db.tenants[tenantIdx].settings,
       printPreferences: sanitized,
+      printMargins: { ...sanitized.marginsMm },
+      defaultPrintFormat: syncedLegacyFormat,
+      defaultInvoicePaper: syncedLegacyPaper,
     };
     if (!db.storeSettings) db.storeSettings = {};
     const prevStore = db.storeSettings[tenantId] || { ...DEFAULT_STORE_SETTINGS };
     db.storeSettings[tenantId] = {
       ...prevStore,
       printPreferences: sanitized,
+      defaultInvoicePaper: syncedLegacyPaper,
     };
-    const rev = bumpTenantRevision(tenantId);
+    const reqClientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const rev = bumpTenantRevision(tenantId, { actorId: caller.id, clientId: reqClientId || undefined });
     saveStore();
     broadcastTenantEvent(tenantId, 'state.updated', {
       revision: rev,
+      clientId: reqClientId,
       keys: ['tenants', 'storeSettings'],
       actorId: caller.id,
     });
@@ -7036,10 +8621,12 @@ async function startServer() {
       undefined,
       'تحديث قواعد ترقيم الفواتير (يسري على الفواتير الجديدة فقط).'
     );
-    const nextRev = bumpTenantRevision(tenantId);
+    const reqClientId = String(req.headers['x-client-id'] || '').slice(0, 80);
+    const nextRev = bumpTenantRevision(tenantId, { actorId: caller.id, clientId: reqClientId || undefined });
     saveStore();
     broadcastTenantEvent(tenantId, 'state.updated', {
       revision: nextRev,
+      clientId: reqClientId,
       keys: ['tenants', 'storeSettings'],
       actorId: caller.id,
     });
@@ -7087,7 +8674,7 @@ async function startServer() {
   app.post('/api/v1/sales', rateLimiter, resolveTenant, async (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const callerUser = requireVerifiedSession(req, res, tenantId);
-    if (!callerUser) return;
+    if (!callerUser || !requireApiScope(req, res, 'invoices:write')) return;
 
     const idemKey = (req.headers['idempotency-key'] as string) || req.body?.uuid;
     if (idemKey && db.processedIdempotencyKeys[idemKey]) {
@@ -7349,16 +8936,56 @@ async function startServer() {
         branchId: savedInvoice.branchId || null,
         amount: savedInvoice.netTotal,
       });
+      triggerWebhookAsync(tenantId, 'invoice.return.created', {
+        id: savedInvoice.id,
+        invoiceNumber: savedInvoice.invoiceNumber,
+        type: savedInvoice.type,
+        netTotal: savedInvoice.netTotal,
+        branchId: savedInvoice.branchId,
+        createdAt: savedInvoice.createdAt,
+      });
+    } else if (savedInvoice.status !== 'voided' && String(savedInvoice.status) !== 'cancelled') {
+      triggerWebhookAsync(tenantId, 'invoice.created', {
+        id: savedInvoice.id,
+        invoiceNumber: savedInvoice.invoiceNumber,
+        type: savedInvoice.type,
+        netTotal: savedInvoice.netTotal,
+        branchId: savedInvoice.branchId,
+        createdAt: savedInvoice.createdAt,
+      });
+    }
+    if (savedInvoice.status === 'completed') {
+      for (const it of savedInvoice.items) {
+        const prod = db.products.find((p) => p.id === it.productId && p.tenantId === tenantId);
+        const variant = prod?.variants?.find((v) => v.id === it.variantId);
+        const qty = variant ? Number(variant.stockByBranch?.[savedInvoice.branchId] ?? 0) : null;
+        if (qty !== null && qty <= 5) {
+          triggerWebhookAsync(tenantId, 'stock.low', {
+            productId: prod!.id,
+            productName: prod!.name,
+            variantId: variant!.id,
+            branchId: savedInvoice.branchId,
+            qty,
+          });
+          dispatchP6Notification(tenantId, 'stock.low', {
+            title: `انخفاض مخزون: ${prod!.name}`,
+            body: `الرصيد المتاح في الفرع أصبح ${qty}`,
+            url: '/inventory',
+            branchId: savedInvoice.branchId || null,
+            qty,
+          });
+        }
+      }
     }
     saveStore();
     res.status(201).json({ success: true, data: savedInvoice });
   });
 
   // Offline Sync Queue Endpoint with Conflict Detection ("Server is Final Source of Truth")
-  app.post('/api/v1/sync', syncRateLimiter, resolveTenant, (req, res) => {
+  app.post('/api/v1/sync', syncRateLimiter, resolveTenant, async (req, res) => {
     const tenantId = (req as Request & { tenantId: string }).tenantId;
     const callerUser = requireVerifiedSession(req, res, tenantId);
-    if (!callerUser) return;
+    if (!callerUser || !requireApiScope(req, res, 'sync:write')) return;
     const isPrivileged =
       Boolean(callerUser) &&
       (callerUser!.role === 'super_admin' ||
@@ -7383,28 +9010,6 @@ async function startServer() {
       res.status(422).json({ success: false, message: 'تنسيق طابور المزامنة غير صالح.' });
       return;
     }
-
-    const generateUniqueOnlineInvoiceNumber = (inv: Invoice): string => {
-      const branch = db.branches.find((b) => b.id === inv.branchId && b.tenantId === tenantId);
-      const branchPrefix = (branch?.code || 'BR').split('-')[0];
-      const prefix = inv.type === 'return' ? `RET-INV-${branchPrefix}-` : `INV-${branchPrefix}-`;
-      const existingNums = new Set(db.invoices.filter((i) => i.tenantId === tenantId).map((i) => i.invoiceNumber));
-      let maxNum = 1000;
-      for (const numStr of existingNums) {
-        if (numStr.startsWith(prefix)) {
-          const tail = parseInt(numStr.slice(prefix.length).replace(/\D/g, ''), 10);
-          if (!Number.isNaN(tail) && tail >= maxNum) {
-            maxNum = tail;
-          }
-        }
-      }
-      let candidate = `${prefix}${maxNum + 1}`;
-      while (existingNums.has(candidate)) {
-        maxNum += 1;
-        candidate = `${prefix}${maxNum + 1}`;
-      }
-      return candidate;
-    };
 
     const mergeByIdForTenant = <T extends { id: string; tenantId: string }>(
       existing: T[],
@@ -7442,6 +9047,8 @@ async function startServer() {
       if (item.entityType === 'shift') {
         const shift = item.payload as Shift;
         const existingShift = db.shifts.find((s) => s.id === shift.id && s.tenantId === tenantId);
+        let transitionedToClosed = false;
+        let syncedShiftRef: Shift;
         if (!existingShift) {
           const newServerShift: Shift = {
             ...shift,
@@ -7450,6 +9057,17 @@ async function startServer() {
           };
           db.shifts.unshift(newServerShift);
           updatedShiftsMap.set(newServerShift.id, newServerShift);
+          syncedShiftRef = newServerShift;
+          if (newServerShift.status === 'closed') {
+            transitionedToClosed = true;
+          } else {
+            dispatchP6Notification(tenantId, 'shift.opened', {
+              title: 'فتح وردية جديدة (مزامنة)',
+              body: `تمت مزامنة فتح وردية ${newServerShift.userName || ''}.`,
+              url: '/shifts',
+              branchId: newServerShift.branchId || null,
+            });
+          }
         } else {
           if (shift.status === 'closed' && existingShift.status === 'open') {
             existingShift.status = 'closed';
@@ -7459,8 +9077,26 @@ async function startServer() {
             if (closeEv && !existingShift.events.some((e) => e.id === closeEv.id || e.type === 'closed')) {
               existingShift.events.push(closeEv);
             }
+            transitionedToClosed = true;
           }
           updatedShiftsMap.set(existingShift.id, existingShift);
+          syncedShiftRef = existingShift;
+        }
+        if (transitionedToClosed) {
+          triggerWebhookAsync(tenantId, 'shift.closed', {
+            id: syncedShiftRef.id,
+            branchId: syncedShiftRef.branchId,
+            userName: syncedShiftRef.userName,
+            totalSales: syncedShiftRef.totalSales,
+            closingCash: syncedShiftRef.closingCash,
+            closedAt: syncedShiftRef.closedAt,
+          });
+          dispatchP6Notification(tenantId, 'shift.closed', {
+            title: 'إغلاق الوردية (مزامنة)',
+            body: `تم إغلاق وردية ${syncedShiftRef.userName || ''} بإجمالي مبيعات ${syncedShiftRef.totalSales}`,
+            url: '/shifts',
+            branchId: syncedShiftRef.branchId || null,
+          });
         }
         touchedState = true;
         db.processedIdempotencyKeys[item.uuid] = { invoiceId: shift.id, createdAt: new Date().toISOString() };
@@ -7492,6 +9128,13 @@ async function startServer() {
           updatedShiftsMap.set(serverShift.id, serverShift);
         }
         touchedState = true;
+        dispatchP6Notification(tenantId, 'expense.threshold', {
+          title: `مصروف (مزامنة): ${savedExp.category}`,
+          body: `تمت مزامنة مصروف بقيمة ${savedExp.amount}`,
+          url: '/expenses',
+          branchId: savedExp.branchId || null,
+          amount: savedExp.amount,
+        });
         db.processedIdempotencyKeys[item.uuid] = { invoiceId: savedExp.id, createdAt: new Date().toISOString() };
         results.push({ uuid: item.uuid, status: 'synced', message: 'تمت مزامنة المصروف وربطه بالوردية بنجاح' });
       } else if (item.entityType === 'state_patch') {
@@ -7764,13 +9407,54 @@ async function startServer() {
           continue;
         }
 
-        const offlineNum = inv.offlineInvoiceNumber || inv.invoiceNumber;
-        let finalInvoiceNumber = inv.invoiceNumber;
+        const numberingType = resolveInvoiceTypeForNumbering({
+          type: inv.type,
+          invoiceCategory: inv.invoiceCategory,
+        });
+        const { rule: activeRule, isExplicitlyConfigured } = getInvoiceNumberingRuleFromSettings(
+          numberingType,
+          tenant?.settings,
+          db.storeSettings?.[tenantId]
+        );
+        const rawClientNum = String(inv.invoiceNumber || '').trim();
+        const offlineNum = String(inv.offlineInvoiceNumber || rawClientNum).trim();
+        const hasCollision =
+          rawClientNum.length > 0 &&
+          db.invoices.some((i) => i.tenantId === tenantId && i.invoiceNumber === rawClientNum);
+        const matchedDigits = rawClientNum ? extractDigitsMatchingRule(rawClientNum, activeRule) : null;
+        const conformsToRule = isExplicitlyConfigured ? matchedDigits !== null : rawClientNum.length > 0;
+
+        let finalInvoiceNumber = rawClientNum;
         let finalOfflineNumber: string | undefined = undefined;
 
-        if (!singleInvoiceNumberMode) {
-          finalOfflineNumber = offlineNum;
-          finalInvoiceNumber = generateUniqueOnlineInvoiceNumber(inv);
+        if (singleInvoiceNumberMode) {
+          if (!hasCollision && conformsToRule && rawClientNum) {
+            finalInvoiceNumber = rawClientNum;
+            if (matchedDigits) {
+              await runWithInvoiceNumberLock(tenantId, numberingType, async () => {
+                db.invoiceNumberSequences = db.invoiceNumberSequences || {};
+                db.invoiceNumberSequences[tenantId] = db.invoiceNumberSequences[tenantId] || {};
+                const prevLast = db.invoiceNumberSequences[tenantId][numberingType]?.lastNumber;
+                if (!prevLast || compareNumericStrings(matchedDigits, prevLast) > 0) {
+                  db.invoiceNumberSequences[tenantId][numberingType] = {
+                    lastNumber: matchedDigits,
+                    updatedAt: new Date().toISOString(),
+                  };
+                }
+              });
+            }
+          } else {
+            const allocated = await allocateNextInvoiceNumberAtomic(tenantId, numberingType);
+            finalInvoiceNumber = allocated.invoiceNumber;
+            finalOfflineNumber = offlineNum || undefined;
+            console.warn(
+              `[sync] Reassigned offline invoice ${offlineNum || inv.id} -> ${finalInvoiceNumber} (collision=${hasCollision}, conformsToRule=${conformsToRule})`
+            );
+          }
+        } else {
+          finalOfflineNumber = offlineNum || undefined;
+          const allocated = await allocateNextInvoiceNumberAtomic(tenantId, numberingType);
+          finalInvoiceNumber = allocated.invoiceNumber;
         }
 
         const syncedInv: Invoice = {
@@ -7939,6 +9623,18 @@ async function startServer() {
       }
     }
 
+    const delayedItemsCount = items.filter((it) => {
+      const ts = Date.parse(it.createdAt || '');
+      return Number.isFinite(ts) && Date.now() - ts > 30 * 60_000;
+    }).length;
+    if (delayedItemsCount > 0) {
+      dispatchP6Notification(tenantId, 'sync.pending_timeout', {
+        title: `تأخر مزامنة عمليات معلّقة (${delayedItemsCount})`,
+        body: `تم استلام ${delayedItemsCount} عملية كانت معلّقة لأكثر من 30 دقيقة.`,
+        url: '/notifications',
+        branchId: callerUser?.branchId || null,
+      });
+    }
     const conflictCount = results.filter((r) => r.status === 'conflict').length;
     if (conflictCount > 0) {
       dispatchP6Notification(tenantId, 'sync.failed', {
@@ -7950,6 +9646,50 @@ async function startServer() {
     }
     const nextRev = touchedState ? bumpTenantRevision(tenantId) : getTenantRevision(tenantId);
     saveStore();
+    for (const sInv of syncedInvoices) {
+      const evKey = sInv.type === 'return' ? 'invoice.return.created' : 'invoice.created';
+      triggerWebhookAsync(tenantId, evKey, {
+        id: sInv.id,
+        invoiceNumber: sInv.invoiceNumber,
+        offlineInvoiceNumber: sInv.offlineInvoiceNumber,
+        type: sInv.type,
+        netTotal: sInv.netTotal,
+        branchId: sInv.branchId,
+        createdAt: sInv.createdAt,
+      });
+      if (sInv.type === 'return') {
+        dispatchP6Notification(tenantId, 'invoice.return.created', {
+          title: `مرتجع مبيعات (مزامنة): ${sInv.invoiceNumber}`,
+          body: `تمت مزامنة فاتورة مرتجع بقيمة ${sInv.netTotal}`,
+          url: `/sales/invoice/${sInv.id}`,
+          branchId: sInv.branchId || null,
+          amount: sInv.netTotal,
+        });
+      }
+      if (sInv.status === 'completed') {
+        for (const it of sInv.items) {
+          const prod = db.products.find((p) => p.id === it.productId && p.tenantId === tenantId);
+          const variant = prod?.variants?.find((v) => v.id === it.variantId);
+          const qty = variant ? Number(variant.stockByBranch?.[sInv.branchId] ?? 0) : null;
+          if (qty !== null && qty <= 5) {
+            triggerWebhookAsync(tenantId, 'stock.low', {
+              productId: prod!.id,
+              productName: prod!.name,
+              variantId: variant!.id,
+              branchId: sInv.branchId,
+              qty,
+            });
+            dispatchP6Notification(tenantId, 'stock.low', {
+              title: `انخفاض مخزون: ${prod!.name}`,
+              body: `الرصيد المتاح في الفرع أصبح ${qty}`,
+              url: '/inventory',
+              branchId: sInv.branchId || null,
+              qty,
+            });
+          }
+        }
+      }
+    }
     if (touchedState) {
       broadcastTenantEvent(tenantId, 'state.updated', {
         revision: nextRev,
@@ -8224,7 +9964,11 @@ async function startServer() {
       installedAt: lock?.installedAt || null,
       appName: 'A33maly',
       nodeVersion: process.version,
+      dataDir: DATA_DIR,
+      resolvedFrom: effectiveDataDirState.resolvedFrom,
+      insideBuildDir: effectiveDataDirState.insideBuildDir,
       dataWritable,
+      fallbackActive: !dataDirState.writable && effectiveDataDirWritable,
       envWritable,
       distBuilt: fs.existsSync(path.resolve(__dirname, 'dist', 'index.html')),
       serverJsExists: fs.existsSync(path.resolve(__dirname, 'server.js')),
@@ -8370,6 +10114,7 @@ async function startServer() {
       if (!caller) return;
     }
     const body = req.body as {
+      reconnectExisting?: boolean;
       db?: Partial<DbConfigRecord>;
       company?: {
         name?: string;
@@ -8397,22 +10142,25 @@ async function startServer() {
       };
     };
 
+    const reconnectExisting = Boolean(body.reconnectExisting);
     const companyName = String(body.company?.name || '').trim();
     const adminName = String(body.admin?.name || '').trim();
     const adminEmail = String(body.admin?.email || '').trim();
     const adminPin = String(body.admin?.pin || '').trim();
     const adminPassword = String(body.admin?.password || '');
 
-    if (!companyName) {
-      res.status(422).json({ success: false, message: 'اسم الشركة مطلوب لإكمال التنصيب.' });
-      return;
-    }
-    if (!adminName || !adminEmail || !/^\d{4,6}$/.test(adminPin)) {
-      res.status(422).json({
-        success: false,
-        message: 'بيانات حساب السوبر أدمن مطلوبة (الاسم، البريد الإلكتروني، ورمز PIN من 4 إلى 6 أرقام).',
-      });
-      return;
+    if (!reconnectExisting) {
+      if (!companyName) {
+        res.status(422).json({ success: false, message: 'اسم الشركة مطلوب لإكمال التنصيب.' });
+        return;
+      }
+      if (!adminName || !adminEmail || !/^\d{4,6}$/.test(adminPin)) {
+        res.status(422).json({
+          success: false,
+          message: 'بيانات حساب السوبر أدمن مطلوبة (الاسم، البريد الإلكتروني، ورمز PIN من 4 إلى 6 أرقام).',
+        });
+        return;
+      }
     }
 
     const dbConfig: DbConfigRecord = {
@@ -8422,10 +10170,13 @@ async function startServer() {
       database: String(body.db?.database || 'a33maly_pos').trim(),
       username: String(body.db?.username || 'root').trim(),
       password: String(body.db?.password || ''),
-      prefix: String(body.db?.prefix || 'a33_').trim(),
+      prefix:
+        body.db?.prefix !== undefined ? String(body.db.prefix).trim() : 'a33_',
       socketPath: String(body.db?.socketPath || '').trim(),
     };
 
+    let existingRemoteStore: PersistedStore | null = null;
+    let existingRemoteLock: Partial<InstallLockRecord> | null = null;
     if (dbConfig.driver === 'mysql') {
       if (!dbConfig.database || !dbConfig.username) {
         res.status(422).json({
@@ -8445,9 +10196,128 @@ async function startServer() {
       if (dbConfig.host.toLowerCase() === 'localhost' && mysqlCheck.resolvedHost === '127.0.0.1') {
         dbConfig.host = '127.0.0.1';
       }
+      // Always inspect target MySQL before wiping — never destroy an existing installation!
+      try {
+        const remote = await loadStateFromMysql(dbConfig);
+        if (remote.storePayload) {
+          const parsedRemote = JSON.parse(remote.storePayload) as PersistedStore;
+          const normalized = normalizePersistedStore(parsedRemote).store;
+          if (hasMeaningfulStoreData(normalized)) {
+            existingRemoteStore = normalized;
+          }
+        }
+        if (remote.installLockPayload) {
+          const parsedLock = JSON.parse(remote.installLockPayload) as Partial<InstallLockRecord>;
+          if (parsedLock.installed) {
+            existingRemoteLock = parsedLock;
+          }
+        }
+      } catch {
+        // Fresh database without tables yet — safe to proceed
+      }
     }
 
-    // On fresh installation, guarantee a completely clean store with zero demo/seed data
+    const existingLocalData = hasMeaningfulStoreData(db);
+    const hasExistingData = Boolean(existingRemoteStore || existingRemoteLock?.installed || existingLocalData);
+
+    // Safe recovery path: reconnect to existing database/store WITHOUT overwriting a single row
+    if (reconnectExisting && hasExistingData) {
+      if (existingRemoteStore) {
+        db = existingRemoteStore;
+      }
+      const lock: InstallLockRecord = {
+        installed: true,
+        appName: existingRemoteLock?.appName || 'A33maly',
+        installedAt: existingRemoteLock?.installedAt || new Date().toISOString(),
+        dbDriver: dbConfig.driver,
+      };
+      const lockJson = JSON.stringify(lock, null, 2);
+      try {
+        if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+        fs.writeFileSync(DB_CONFIG_PATH, JSON.stringify(dbConfig, null, 2), 'utf-8');
+        fs.writeFileSync(INSTALL_LOCK_PATH, lockJson, 'utf-8');
+      } catch (err) {
+        console.warn('Warning writing local recovery config files:', err);
+      }
+
+      let existingEnv: Record<string, string> = {};
+      try {
+        if (fs.existsSync(ENV_PATH)) {
+          existingEnv = dotenv.parse(fs.readFileSync(ENV_PATH, 'utf-8'));
+        }
+      } catch {
+        existingEnv = {};
+      }
+      const mergedEnv: Record<string, string> = {
+        ...existingEnv,
+        NODE_ENV: 'production',
+        APP_NAME: 'A33maly',
+        INSTALLED: 'true',
+        DB_CONNECTION: dbConfig.driver,
+        DB_HOST: dbConfig.host,
+        DB_PORT: String(dbConfig.port),
+        DB_DATABASE: dbConfig.database,
+        DB_USERNAME: dbConfig.username,
+        DB_PASSWORD: dbConfig.password || '',
+        DB_PREFIX: dbConfig.prefix !== undefined ? dbConfig.prefix : 'a33_',
+        ALLOW_RUNTIME_BUILD: 'false',
+      };
+      if (dbConfig.socketPath) mergedEnv.DB_SOCKET = dbConfig.socketPath;
+      const formatRecoveryEnv = (k: string, v: string) => {
+        const s = String(v ?? '');
+        return s === '' || /[\s#"']/.test(s) ? `${k}="${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : `${k}=${s}`;
+      };
+      try {
+        fs.writeFileSync(
+          ENV_PATH,
+          `${Object.entries(mergedEnv).map(([k, v]) => formatRecoveryEnv(k, v)).join('\n')}\n`,
+          'utf-8'
+        );
+      } catch (err) {
+        console.warn('Warning writing recovered .env:', err);
+      }
+      for (const [k, v] of Object.entries(mergedEnv)) {
+        if (k === 'NODE_ENV') continue;
+        process.env[k] = v;
+      }
+      if (dbConfig.driver === 'mysql') {
+        mysqlInstalledFlag = true;
+      }
+      // Refresh local snapshot from existing DB without mutating MySQL rows
+      try {
+        if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+        fs.writeFileSync(STORE_PATH, JSON.stringify(db, null, 2), 'utf-8');
+      } catch {
+        // ignore
+      }
+      res.json({
+        success: true,
+        reconnected: true,
+        message: 'تمت إعادة الربط بالبيانات الموجودة بنجاح مع الاحتفاظ بجميع السجلات دون حذف أي شيء.',
+        data: {
+          installed: true,
+          installedAt: lock.installedAt,
+          reconnected: true,
+          tenantsCount: db.tenants.length,
+          invoicesCount: db.invoices.length,
+          productsCount: db.products.length,
+        },
+      });
+      return;
+    }
+
+    // Refuse destructive clean-store overwrite if existing data was found during an uninstalled boot!
+    if (!wasInstalled && hasExistingData) {
+      res.status(409).json({
+        success: false,
+        code: 'EXISTING_DATA_DETECTED',
+        message:
+          'تم اكتشاف بيانات قائمة بالفعل في قاعدة البيانات أو الخادم! لمنع حذف بياناتك، تم إيقاف إنشاء قاعدة فارغة. اضغط «إعادة الربط الآمن» لاستعادة النظام بجميع بياناته دون فقدان أي سجل.',
+      });
+      return;
+    }
+
+    // On truly fresh installation only (zero existing data locally or in MySQL), initialize a clean store
     if (!wasInstalled) {
       db = createCleanProductionStore(companyName);
     }
@@ -8596,7 +10466,7 @@ async function startServer() {
       DB_DATABASE: dbConfig.database,
       DB_USERNAME: dbConfig.username,
       DB_PASSWORD: dbConfig.password || '',
-      DB_PREFIX: dbConfig.prefix || 'a33_',
+      DB_PREFIX: dbConfig.prefix !== undefined ? dbConfig.prefix : 'a33_',
       SECURITY_HARDENING: 'true',
       SECURITY_LEGACY_MODE: 'false',
       SECURITY_STRICT_AUTH: 'true',
@@ -8759,8 +10629,20 @@ async function startServer() {
         const rel = path.relative(__dirname, filePath).replace(/\\/g, '/');
         zip.file(rel, fs.readFileSync(filePath));
       }
+      zip.file(
+        'PREBUILD_README.txt',
+        [
+          'A33maly Prebuilt Frontend Bundle (prebuilt-only)',
+          '-----------------------------------------------',
+          'This archive contains ONLY the compiled frontend static assets (dist/).',
+          'To generate a complete Hostinger Node.js release package (dist + server.js + app.js + public + package.json),',
+          'run `npm run package:release` in CI/local dev or download `/api/v1/hosting/package.zip` with ALLOW_RUNTIME_BUILD=true.',
+          '',
+        ].join('\n')
+      );
       const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
       res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('X-Package-Type', 'prebuilt-only');
       res.setHeader('Content-Disposition', 'attachment; filename="a33maly-prebuild-dist.zip"');
       res.send(buf);
     } catch (err) {
@@ -8813,18 +10695,23 @@ async function startServer() {
           }
         };
 
-        // Include ONLY compiled production frontend dist/ (exclude src/, root dev index.html, vite.config.ts, tsconfig.json)
+        // Include compiled frontend dist/ and static PWA public/ assets
         addFolderToZip('dist');
+        addFolderToZip('public');
 
-        // Add Hostinger Shared Hosting pure Node.js entry points (`server.js` + `app.js` for Phusion Passenger / hPanel)
+        // Add Hostinger Shared Hosting pure Node.js entry points (`server.js` + `app.js` matching repo `export default app`)
         zip.file('server.js', bundledServerCode);
-        zip.file('app.js', "if (!process.env.NODE_ENV) process.env.NODE_ENV = 'production';\nimport './server.js';\n");
+        const repoAppJsPath = path.resolve(__dirname, 'app.js');
+        const appJsContent = fs.existsSync(repoAppJsPath)
+          ? fs.readFileSync(repoAppJsPath, 'utf-8')
+          : "if (!process.env.NODE_ENV) process.env.NODE_ENV = 'production';\nimport app from './server.js';\n\nexport default app;\n";
+        zip.file('app.js', appJsContent);
 
         // Include complete MySQL DDL SQL file for Hostinger phpMyAdmin reference or manual import
         const mysqlTableCount = getMysqlTableCount('a33_');
         zip.file('database/a33maly_mysql_schema.sql', generateMysqlSchemaSql('a33_'));
 
-        // Hostinger-friendly .env.example including the 6 security flags
+        // Hostinger-friendly .env.example including the 6 security flags + external DATA_DIR
         zip.file(
           '.env.example',
           [
@@ -8832,6 +10719,7 @@ async function startServer() {
             'APP_NAME="A33maly"',
             'PORT=3000',
             'APP_URL="https://subdomain.example.com"',
+            'DATA_DIR=""',
             '',
             '# Hostinger Shared Hosting MySQL Settings (hPanel -> Databases -> MySQL Databases)',
             'DB_CONNECTION=mysql',
@@ -8859,7 +10747,7 @@ async function startServer() {
           version?: string;
           dependencies?: Record<string, string>;
         };
-        const serverRuntimeNames = ['dotenv', 'express', 'helmet', 'jszip', 'mysql2'];
+        const serverRuntimeNames = ['dotenv', 'express', 'helmet', 'jszip', 'mysql2', 'web-push'];
         const runtimeDeps: Record<string, string> = {};
         for (const depName of serverRuntimeNames) {
           if (pkg.dependencies?.[depName]) {

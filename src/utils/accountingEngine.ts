@@ -473,6 +473,8 @@ export interface AnalyticalAccounts {
     matchedTierLabel?: string;
     collectionBase: number;
     collectionItems: CommissionCollectionItem[];
+    includeCashInSalesCommission?: boolean;
+    salesCommissionBase?: number;
     creditCollections: number;
     underCollectionReceipts: number;
     otherReceipts: number;
@@ -738,6 +740,25 @@ export function computeAccountingSnapshot(params: {
     return true;
   };
 
+  // P9-D-2 (N-05): Exclude non-stockable products from COGS/Inventory double-entry postings.
+  const productStockableMap = new Map<string, boolean>(
+    products.map((p) => [p.id, p.isStockable !== false])
+  );
+  const isInvoiceItemStockable = (it: { productId?: string; isStockable?: boolean }): boolean => {
+    if (it.isStockable === false) return false;
+    if (it.productId && productStockableMap.has(it.productId)) {
+      return productStockableMap.get(it.productId) !== false;
+    }
+    return true;
+  };
+  const computeStockableInvoiceCogs = (
+    items: Array<{ productId?: string; isStockable?: boolean; cost: number; qty: number }>
+  ): number =>
+    items.reduce(
+      (sum, it) => (isInvoiceItemStockable(it) ? sum + Number(it.cost || 0) * Number(it.qty || 0) : sum),
+      0
+    );
+
   // Ledger accumulators
   const ledger: UnifiedLedgerEntry[] = [];
   const generalLedgerLines: GeneralLedgerLine[] = [];
@@ -895,7 +916,7 @@ export function computeAccountingSnapshot(params: {
         }
         const isSale = inv.type === 'sale';
         const sign = isSale ? 1 : -1;
-        const invCogs = inv.items.reduce((sum, it) => sum + it.cost * it.qty, 0);
+        const invCogs = computeStockableInvoiceCogs(inv.items);
         shiftCogs += sign * invCogs;
 
         let cashP = 0;
@@ -1516,7 +1537,7 @@ export function computeAccountingSnapshot(params: {
     const invDate = inv.invoiceDate || inv.createdAt;
     const invRef = inv.invoiceNumber;
     const entryId = `led_inst_inv_${inv.id}`;
-    const invCogs = inv.items.reduce((sum, it) => sum + Number(it.cost || 0) * Number(it.qty || 0), 0);
+    const invCogs = computeStockableInvoiceCogs(inv.items);
 
     let cashP = 0;
     let bankP = 0;
@@ -1745,7 +1766,7 @@ export function computeAccountingSnapshot(params: {
     const invDate = inv.invoiceDate || inv.createdAt;
     const invRef = inv.invoiceNumber;
     const entryId = `led_inst_ret_${inv.id}`;
-    const invCogs = inv.items.reduce((sum, it) => sum + Number(it.cost || 0) * Number(it.qty || 0), 0);
+    const invCogs = computeStockableInvoiceCogs(inv.items);
     const retNetSubtotal = Math.max(0, round(inv.subtotal - inv.discount));
 
     let cashP = 0;
@@ -2764,6 +2785,7 @@ export function computeAccountingSnapshot(params: {
 
   let inventoryCostValue = 0;
   for (const prod of products) {
+    if (prod.isStockable === false) continue;
     for (const v of prod.variants) {
       const qty =
         branchFilter === 'all'
@@ -3205,7 +3227,7 @@ export function computeAccountingSnapshot(params: {
     };
     const invVal = products.reduce(
       (sum, p) =>
-        p.branchIds.includes(b.id)
+        p.isStockable !== false && p.branchIds.includes(b.id)
           ? sum + p.variants.reduce((vs, vr) => vs + (vr.stockByBranch[b.id] ?? 0) * vr.cost, 0)
           : sum,
       0
@@ -3634,6 +3656,8 @@ export function computeAccountingSnapshot(params: {
         matchedTierLabel: breakdown.matchedTierLabel,
         collectionBase: breakdown.collectionBase,
         collectionItems: breakdown.collectionItems,
+        includeCashInSalesCommission: breakdown.includeCashInSalesCommission,
+        salesCommissionBase: breakdown.salesCommissionBase,
         creditCollections: round(acc.creditCollections),
         underCollectionReceipts: round(acc.underCollectionReceipts),
         otherReceipts: round(acc.otherReceipts),

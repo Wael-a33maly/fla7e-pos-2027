@@ -1,5 +1,5 @@
 import type { Category } from '../types/pos';
-import { exportStyledExcelWorkbook } from './excelExport';
+import { exportPlainCsv, exportStyledExcelWorkbook } from './excelExport';
 
 export interface RawCategoryImportRow {
   rowNumber: number;
@@ -340,4 +340,24 @@ export async function exportCategoriesTemplateExcel(tenantSlug: string): Promise
       },
     ],
   });
+}
+
+export function exportCategoriesCsv(
+  categories: Category[],
+  productCounts: Map<string, number>,
+  tenantSlug: string
+): void {
+  const parentNameMap = new Map(categories.map((c) => [c.id, c.name]));
+  exportPlainCsv(
+    `categories-${tenantSlug}.csv`,
+    ['المعرف', 'اسم الفئة', 'معرف الفئة الأب', 'الفئة الأب', 'الترتيب', 'عدد المنتجات'],
+    categories.map((c) => [
+      c.id,
+      c.name,
+      c.parentId || '',
+      c.parentId ? parentNameMap.get(c.parentId) || '' : 'رئيسية',
+      c.sortOrder,
+      productCounts.get(c.id) || 0,
+    ])
+  );
 }

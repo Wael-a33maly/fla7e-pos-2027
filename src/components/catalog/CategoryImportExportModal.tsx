@@ -24,7 +24,7 @@ interface CategoryImportModalProps {
 }
 
 export const CategoryImportModal: React.FC<CategoryImportModalProps> = ({ open, onClose }) => {
-  const { currentTenant, categories, upsertCategory, can, notifyToast } = usePos();
+  const { currentTenant, categories, upsertCategoriesBulk, can, notifyToast } = usePos();
   const canCatalog = can('catalog.manage');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [fileName, setFileName] = useState('');
@@ -74,6 +74,8 @@ export const CategoryImportModal: React.FC<CategoryImportModalProps> = ({ open, 
           ? err.message
           : 'تعذر قراءة الملف. تأكد من أنه ملف Excel (.xlsx) أو CSV صالح.'
       );
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
@@ -86,16 +88,14 @@ export const CategoryImportModal: React.FC<CategoryImportModalProps> = ({ open, 
     setImporting(true);
     try {
       const sorted = sortCategoriesParentsFirst(plan.rows);
-      sorted.forEach((row) => {
-        const cat: Category = {
-          id: row.resolvedId,
-          tenantId: currentTenant.id,
-          parentId: row.resolvedParentId,
-          name: row.name,
-          sortOrder: row.sortOrder,
-        };
-        upsertCategory(cat);
-      });
+      const batch: Category[] = sorted.map((row) => ({
+        id: row.resolvedId,
+        tenantId: currentTenant.id,
+        parentId: row.resolvedParentId,
+        name: row.name,
+        sortOrder: row.sortOrder,
+      }));
+      upsertCategoriesBulk(batch);
       notifyToast(
         'success',
         `تم استيراد ${sorted.length} فئة بنجاح (${plan.createCount} جديدة · ${plan.updateCount} محدثة${

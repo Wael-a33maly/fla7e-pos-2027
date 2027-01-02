@@ -279,6 +279,8 @@ export interface TenantSettings {
   offlineShiftAllowed: boolean;
   allowNegativeStock?: boolean;
   offlineSingleInvoiceNumber?: boolean;
+  /** P9-B: Enables variant-level multi-unit definitions across ProductForm, POS, Purchases, Barcode & Reports (default false). */
+  enableMultiUnit?: boolean;
   expenseCategories?: string[];
   scaleBarcodePrefixes?: string[];
   logoDataUrl?: string;
@@ -433,6 +435,18 @@ export interface Unit {
   shortName: string;
 }
 
+export interface VariantUnit {
+  id: string;
+  variantId: string;
+  unitId: string;
+  conversionFactor: number; // How many of this unit equal 1 base unit (base = 1)
+  priceOverride?: number | null; // Optional explicit price overriding variant.price / conversionFactor
+  barcode?: string | null; // Unique within variant
+  isBase: boolean;
+  isActive: boolean;
+  sortOrder: number;
+}
+
 export interface ProductVariant {
   id: string; // Immutable independent UID so deleting a variant never affects sibling barcodes
   sku: string;
@@ -449,6 +463,8 @@ export interface ProductVariant {
   salesRepCommission?: number; // Fixed commission amount paid to sales rep per unit sold (installments)
   showInStore?: boolean;
   isFeatured?: boolean;
+  /** P9-B: Optional variant-level units (only read/written when settings.enableMultiUnit=true). */
+  variantUnits?: VariantUnit[];
 }
 
 export interface Product {
@@ -465,6 +481,8 @@ export interface Product {
   showInStore?: boolean; // Appears in /store storefront
   storeBranchIds?: string[]; // Specific branches where it appears in /store (defaults to branchIds)
   isFeatured?: boolean;
+  /** P9-B: Product-level stock tracking flag (default true). Inherited by all variants. */
+  isStockable?: boolean;
   active: boolean;
   createdAt?: string;
   variants: ProductVariant[];
@@ -505,6 +523,8 @@ export interface SalesRepCommissionScheme {
   description?: string;
   collectionBasis?: CommissionCollectionBasis;
   collectionItems?: CommissionCollectionItem[];
+  /** Whether cash invoices are included in sales commission calculation (defaults to true for backward compatibility). */
+  includeCashInSalesCommission?: boolean;
   tiers: SalesRepCommissionTier[];
   active: boolean;
   createdAt: string;
@@ -557,6 +577,7 @@ export interface Customer {
   openingBalanceMode?: OpeningBalanceMode;
   openingBalanceDate?: string;
   openingBalanceInstallments?: OpeningBalanceInstallmentRow[];
+  isSystemCash?: boolean;
   createdAt: string;
 }
 
@@ -594,11 +615,16 @@ export interface InvoiceItem {
   productName: string;
   productNameEn?: string;
   variantName: string;
+  unitId?: string;
+  variantUnitId?: string;
   unitName: string;
+  conversionFactor?: number;
+  qtyBase?: number; // Entered qty converted to base unit (qty / conversionFactor)
   barcode: string;
   qty: number;
   unitPrice: number;
   cost: number;
+  isStockable?: boolean; // Snapshot of product.isStockable at sale time (default true)
   salesRepCommission?: number; // Snapshot of fixed per-unit sales rep commission at sale time
   lineTotal: number;
   batchId?: string;
@@ -702,6 +728,11 @@ export interface PurchaseInvoice {
     variantId: string;
     productName: string;
     variantName: string;
+    unitId?: string;
+    variantUnitId?: string;
+    unitName?: string;
+    conversionFactor?: number;
+    qtyBase?: number;
     qty: number;
     unitCost: number;
     lineTotal: number;
@@ -1063,9 +1094,13 @@ export interface ApiKeyRecord {
   name: string;
   prefix: string;
   tokenPreview: string;
+  keyHash?: string;
   scopes: string[];
+  rateLimitPerMin?: number;
   lastUsedAt: string | null;
+  active?: boolean;
   revoked: boolean;
+  revokedAt?: string | null;
   createdAt: string;
 }
 

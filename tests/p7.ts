@@ -7,6 +7,7 @@ import {
   resolvePreferredPrintMode,
   sanitizePrintPreferences,
 } from '../src/utils/invoicePrintA4';
+import { resolveEffectivePrintFormat } from '../src/services/printTemplates';
 import type { Invoice, Tenant } from '../src/types/pos';
 
 const BASE = process.env.TEST_BASE_URL || 'http://127.0.0.1:3000';
@@ -117,18 +118,32 @@ async function run() {
     assert.equal(formatPageMarginCss(cleaned.marginsMm), '0mm 12.3mm 40mm 0mm');
   });
 
-  await check('resolvePreferredPrintMode defaults credit to A4, allows Letter override, blocks thermal override on credit', () => {
+  await check('P7-4: resolvePreferredPrintMode defaults credit/collection from settings, allows any per-print override without mutating settings, and leaves cash unaffected', () => {
     const creditInv = makeSampleInvoice({ invoiceCategory: 'credit' });
+    const colInv = makeSampleInvoice({ invoiceCategory: 'cash_under_collection' });
     const cashInv = makeSampleInvoice({
       invoiceCategory: 'cash',
       payments: [{ paymentMethodId: 'pm_cash', methodName: 'نقدي', amount: 20 }],
     });
     const settings = { printPreferences: DEFAULT_PRINT_PREFERENCES };
-    assert.equal(resolvePreferredPrintMode(cashInv, settings), 'thermal');
+    // (a) Defaults come from printPreferences
     assert.equal(resolvePreferredPrintMode(creditInv, settings), 'a4');
+    assert.equal(resolvePreferredPrintMode(colInv, settings), 'a4');
+    // (b) Per-print overrides apply for ALL formats including thermal
     assert.equal(resolvePreferredPrintMode(creditInv, settings, 'letter'), 'letter');
     assert.equal(resolvePreferredPrintMode(creditInv, settings, 'dot_matrix'), 'dot_matrix');
-    assert.equal(resolvePreferredPrintMode(creditInv, settings, 'thermal'), 'a4');
+    assert.equal(resolvePreferredPrintMode(creditInv, settings, 'thermal'), 'thermal');
+    assert.equal(resolvePreferredPrintMode(colInv, settings, 'thermal'), 'thermal');
+    // (c) Re-opening without override returns the settings default unchanged
+    assert.equal(resolvePreferredPrintMode(creditInv, settings), 'a4');
+    assert.equal(resolvePreferredPrintMode(colInv, settings), 'a4');
+    // (d) Cash invoice remains unaffected
+    assert.equal(resolvePreferredPrintMode(cashInv, settings), 'thermal');
+    // SalesInvoiceView / PosTerminalView helper honors explicit override too
+    assert.equal(resolveEffectivePrintFormat(settings as any, 'credit'), 'a4');
+    assert.equal(resolveEffectivePrintFormat(settings as any, 'credit', 'thermal'), 'thermal');
+    assert.equal(resolveEffectivePrintFormat(settings as any, 'cash_under_collection', 'thermal'), 'thermal');
+    assert.equal(resolveEffectivePrintFormat(settings as any, 'cash'), 'thermal');
   });
 
   await check('A4/Letter/Dot-Matrix HTML emits dynamic @page margins without altering template widths', () => {

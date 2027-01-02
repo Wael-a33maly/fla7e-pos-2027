@@ -192,24 +192,40 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
 
   const arabicTafqeet = numberToArabicTafqeet(invoice.netTotal, currency, decimals);
 
+  const thermalPadTop = Math.min(effMargins.top, is58mm ? 3 : 4);
+  const thermalPadRight = Math.min(effMargins.right, is58mm ? 2.5 : 3.5);
+  const thermalPadBottom = Math.min(effMargins.bottom, is58mm ? 4 : 5);
+  const thermalPadLeft = Math.min(effMargins.left, is58mm ? 2.5 : 3.5);
+
   // Scoped print CSS matching selected paper size (A4 / Letter / 80mm / 58mm) and margins
   const printStyleCss = isThermal
     ? `@media print {
         @page invoice-thermal-page {
-          size: ${receiptWidth} auto;
+          size: ${receiptWidth} 297mm;
           margin: 0mm;
         }
         .invoice-print-thermal {
           page: invoice-thermal-page;
-          width: ${receiptWidth} !important;
+          width: 100% !important;
           max-width: ${receiptWidth} !important;
           min-height: 0 !important;
           height: auto !important;
           overflow: visible !important;
-          padding: ${effMargins.top}mm ${effMargins.right}mm ${effMargins.bottom}mm ${effMargins.left}mm !important;
+          padding: ${thermalPadTop}mm ${thermalPadRight}mm ${thermalPadBottom}mm ${thermalPadLeft}mm !important;
           margin: 0 auto !important;
           border: none !important;
           border-radius: 0 !important;
+          box-shadow: none !important;
+          color: #000000 !important;
+          background: #ffffff !important;
+          font-weight: 700 !important;
+          -webkit-print-color-adjust: exact !important;
+          print-color-adjust: exact !important;
+        }
+        .invoice-print-thermal * {
+          color: #000000 !important;
+          border-color: #000000 !important;
+          background-image: none !important;
           box-shadow: none !important;
         }
       }`
@@ -236,52 +252,62 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
       }`;
 
   // =========================================================================
-  // 1. THERMAL RECEIPT RENDERER (Calibrated cleanly for 80mm & 58mm)
+  // 1. THERMAL RECEIPT RENDERER (Crisp 1-bit monochrome, readable 80mm / 58mm)
   // =========================================================================
   if (isThermal) {
-    const rowPadY = is58mm ? Math.max(1.5, typo.tableCellPaddingY - 0.5) : typo.tableCellPaddingY;
-    const tHeaderFs = is58mm ? Math.max(7.5, typo.tableHeaderFontSize - 1) : typo.tableHeaderFontSize;
-    const tBodyFs = is58mm ? Math.max(7.5, typo.tableBodyFontSize - 1) : typo.tableBodyFontSize;
-    const tMetaFs = is58mm ? Math.max(7.5, typo.metaFontSize - 1) : typo.metaFontSize;
-    const tHeaderBoxFs = is58mm ? Math.max(8, typo.headerFontSize - 1) : typo.headerFontSize;
+    const rowPadY = is58mm ? Math.max(3.5, typo.tableCellPaddingY) : Math.max(4.5, typo.tableCellPaddingY);
+    const tHeaderFs = Math.max(is58mm ? 11 : 12, typo.tableHeaderFontSize);
+    const tBodyFs = Math.max(is58mm ? 11 : 12.5, typo.tableBodyFontSize);
+    const tMetaFs = Math.max(is58mm ? 10.5 : 12, typo.metaFontSize);
+    const tHeaderBoxFs = Math.max(is58mm ? 11.5 : 13, typo.headerFontSize);
+    const tTitleFs = Math.max(is58mm ? 13.5 : 16, typo.titleFontSize);
+    const tTotalsFs = Math.max(is58mm ? 12.5 : 14, typo.totalsFontSize);
+    const tFooterFs = Math.max(is58mm ? 10.5 : 11.5, typo.footerFontSize);
+    const tSubFs = Math.max(is58mm ? 9.5 : 10.5, tBodyFs - 1.5);
+
+    const showThermalLineNo = !is58mm && (tpl.showLineNumberColumn ?? false);
+    const showThermalUnitPrice = (tpl.showUnitPriceColumn ?? true) && !is58mm;
 
     return (
       <div
         dir="rtl"
         data-invoice-paper={`thermal-${receiptWidth}`}
         data-eff-margins={JSON.stringify(effMargins)}
-        className="invoice-print-thermal relative mx-auto w-full bg-white text-[#0f172a] border border-[#cbd5e1] shadow-[0_4px_20px_-6px_rgba(15,23,42,0.22)] print:border-0 print:shadow-none"
+        className="invoice-print-thermal relative mx-auto w-full bg-white text-black border border-black shadow-[0_4px_20px_-6px_rgba(15,23,42,0.22)] print:border-0 print:shadow-none"
         style={{
           fontFamily: fontFamilyCss,
           width: receiptWidth,
           maxWidth: receiptWidth,
-          paddingTop: `${effMargins.top}mm`,
-          paddingRight: `${effMargins.right}mm`,
-          paddingBottom: `${effMargins.bottom}mm`,
-          paddingLeft: `${effMargins.left}mm`,
+          paddingTop: `${thermalPadTop}mm`,
+          paddingRight: `${thermalPadRight}mm`,
+          paddingBottom: `${thermalPadBottom}mm`,
+          paddingLeft: `${thermalPadLeft}mm`,
           boxSizing: 'border-box',
+          color: '#000000',
+          backgroundColor: '#ffffff',
+          fontWeight: 700,
         }}
       >
         <style>{printStyleCss}</style>
 
-        {/* Top Accent Line */}
-        <div className="absolute inset-x-0 top-0 h-[3px]" style={{ backgroundColor: accent }} />
+        {/* Top Crisp Monochrome Bar */}
+        <div className="h-[3px] w-full bg-black mb-1.5" />
 
         {showMarginGuides && (
           <div
             aria-hidden="true"
             className="no-print pointer-events-none absolute border border-dashed border-teal-500/75"
             style={{
-              top: `${effMargins.top}mm`,
-              right: `${effMargins.right}mm`,
-              bottom: `${effMargins.bottom}mm`,
-              left: `${effMargins.left}mm`,
+              top: `${thermalPadTop}mm`,
+              right: `${thermalPadRight}mm`,
+              bottom: `${thermalPadBottom}mm`,
+              left: `${thermalPadLeft}mm`,
             }}
           />
         )}
 
-        <div className="space-y-1.5">
-          {/* A. Header: Logo Right + Arabic-Only Company Details Right-Aligned (No Duplication) */}
+        <div className="space-y-2">
+          {/* A. Header: Logo Right + Crisp Company Details */}
           {(() => {
             const thermalBranchName = tpl.showBranchInfo ? branch?.name?.trim() || '' : '';
             const thermalAddress = tpl.showBranchInfo
@@ -318,13 +344,13 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
 
             return (
               <div
-                className="flex items-stretch gap-2 border-b-2 pb-1.5"
-                style={{ borderColor: accent, fontSize: `${tHeaderBoxFs}px` }}
+                className="flex items-stretch gap-2 border-b-2 border-black pb-2"
+                style={{ fontSize: `${tHeaderBoxFs}px` }}
               >
                 {tpl.showLogo && (
                   <div className="shrink-0 self-stretch flex items-center justify-center">
                     <div
-                      className={`relative border border-[#cbd5e1] bg-white overflow-hidden h-full ${
+                      className={`relative border-[1.5px] border-black bg-white overflow-hidden h-full ${
                         is58mm ? 'w-11 min-h-[44px]' : 'w-14 min-h-[54px]'
                       }`}
                     >
@@ -332,23 +358,24 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
                         src={tenant.settings.logoDataUrl || '/icon.svg'}
                         alt={tenant.name}
                         className="absolute inset-0.5 w-[calc(100%-4px)] h-[calc(100%-4px)] object-contain"
+                        style={{ filter: 'grayscale(100%) contrast(155%)' }}
                       />
                     </div>
                   </div>
                 )}
 
-                <div className="flex-1 min-w-0 text-right flex flex-col justify-center space-y-0.5 leading-tight">
+                <div className="flex-1 min-w-0 text-right flex flex-col justify-center space-y-0.5 leading-snug">
                   <div
-                    className="font-extrabold leading-tight break-words"
-                    style={{ fontSize: `${tHeaderBoxFs + 2}px`, color: accent }}
+                    className="font-black leading-tight break-words text-black"
+                    style={{ fontSize: `${tHeaderBoxFs + 2.5}px` }}
                   >
                     {tenant.name}
                   </div>
 
                   {thermalBranchLine && (
                     <div
-                      className="text-[#334155] font-medium break-words"
-                      style={{ fontSize: `${Math.max(7.5, tHeaderBoxFs - 0.8)}px` }}
+                      className="text-black font-bold break-words"
+                      style={{ fontSize: `${Math.max(10.5, tHeaderBoxFs - 0.5)}px` }}
                     >
                       {thermalBranchLine}
                     </div>
@@ -356,19 +383,19 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
 
                   {(thermalPhone || thermalEmail) && (
                     <div
-                      className="text-[#475569] flex flex-wrap items-center justify-start gap-x-2 gap-y-0.5"
-                      style={{ fontSize: `${Math.max(7.5, tHeaderBoxFs - 1)}px` }}
+                      className="text-black font-bold flex flex-wrap items-center justify-start gap-x-2 gap-y-0.5"
+                      style={{ fontSize: `${Math.max(10.5, tHeaderBoxFs - 0.5)}px` }}
                     >
                       {thermalPhone && (
                         <span>
                           هاتف:{' '}
-                          <span dir="ltr" className="font-mono-tabular font-semibold text-[#0f172a]">
+                          <span dir="ltr" className="font-mono-tabular font-extrabold text-black">
                             {thermalPhone}
                           </span>
                         </span>
                       )}
                       {thermalEmail && (
-                        <span dir="ltr" className="text-[#1e293b] break-all">
+                        <span dir="ltr" className="text-black break-all font-bold">
                           {thermalEmail}
                         </span>
                       )}
@@ -378,8 +405,8 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
                   {((tpl.showTaxNumber && tenant.settings.companyTaxNumber) ||
                     (tpl.showCommercialReg && tenant.settings.companyCommercialReg)) && (
                     <div
-                      className="text-[#475569] font-mono-tabular flex flex-wrap items-center justify-start gap-x-2"
-                      style={{ fontSize: `${Math.max(7, tHeaderBoxFs - 1.2)}px` }}
+                      className="text-black font-bold font-mono-tabular flex flex-wrap items-center justify-start gap-x-2"
+                      style={{ fontSize: `${Math.max(10, tHeaderBoxFs - 1)}px` }}
                     >
                       {tpl.showTaxNumber && tenant.settings.companyTaxNumber && (
                         <span>ضريبي: {tenant.settings.companyTaxNumber}</span>
@@ -393,8 +420,8 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
                   {extraArLines.map((line, idx) => (
                     <div
                       key={idx}
-                      className="text-[#334155] whitespace-pre-line break-words"
-                      style={{ fontSize: `${Math.max(7.5, tHeaderBoxFs - 1)}px` }}
+                      className="text-black font-bold whitespace-pre-line break-words"
+                      style={{ fontSize: `${Math.max(10, tHeaderBoxFs - 1)}px` }}
                     >
                       {line}
                     </div>
@@ -405,21 +432,18 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
           })()}
 
           {/* B. Document Type Strip */}
-          <div
-            className="border border-[#94a3b8] px-1.5 py-1 text-center"
-            style={{ backgroundColor: `${accent}0D` }}
-          >
+          <div className="border-2 border-black bg-white px-2 py-1.5 text-center">
             <div
-              className="font-extrabold leading-tight"
-              style={{ color: accent, fontSize: `${is58mm ? Math.max(9.5, typo.titleFontSize - 1.5) : typo.titleFontSize}px` }}
+              className="font-black leading-tight text-black"
+              style={{ fontSize: `${tTitleFs}px` }}
             >
               {resolvedArTitle}
             </div>
             {resolvedEnTitle && (
               <div
                 dir="ltr"
-                className="font-bold tracking-wider uppercase text-[#475569] leading-tight"
-                style={{ fontSize: `${Math.max(7, typo.titleFontSize - 4)}px` }}
+                className="font-extrabold tracking-wider uppercase text-black leading-tight mt-0.5"
+                style={{ fontSize: `${Math.max(10, tTitleFs - 4)}px` }}
               >
                 {resolvedEnTitle}
               </div>
@@ -428,81 +452,99 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
 
           {tpl.headerNote?.trim() && (
             <div
-              className="border px-1.5 py-0.5 text-center font-semibold leading-snug"
-              style={{
-                borderColor: `${accent}50`,
-                backgroundColor: `${accent}08`,
-                color: accent,
-                fontSize: `${tMetaFs}px`,
-              }}
+              className="border-[1.5px] border-black bg-white px-2 py-1 text-center font-bold leading-snug text-black break-words"
+              style={{ fontSize: `${tMetaFs}px` }}
             >
               {tpl.headerNote}
             </div>
           )}
 
-          {/* C. Structured Customer & Invoice Metadata Grid */}
+          {/* C. High-Contrast Customer & Invoice Metadata Grid */}
           <table
-            className="w-full border-collapse border border-[#94a3b8] leading-tight"
-            style={{ fontSize: `${tMetaFs}px` }}
+            className="w-full border-collapse border-[1.5px] border-black leading-snug"
+            style={{ fontSize: `${tMetaFs}px`, tableLayout: 'fixed' }}
           >
             <tbody>
-              <tr className="border-b border-[#cbd5e1]">
-                <td className="bg-[#f1f5f9] px-1.5 py-0.5 font-bold text-[#334155] border-l border-[#cbd5e1] whitespace-nowrap">
+              <tr className="border-b border-black">
+                <td
+                  className="bg-white px-1.5 py-1 font-extrabold text-black border-l border-black whitespace-nowrap"
+                  style={{ width: is58mm ? '36%' : '32%' }}
+                >
                   رقم الفاتورة
                 </td>
-                <td className="px-1.5 py-0.5 font-mono-tabular font-bold text-[#0f172a]" dir="ltr">
+                <td className="px-1.5 py-1 font-mono-tabular font-black text-black break-words" dir="ltr">
                   {invoice.invoiceNumber}
                 </td>
               </tr>
-              <tr className="border-b border-[#cbd5e1]">
-                <td className="bg-[#f1f5f9] px-1.5 py-0.5 font-bold text-[#334155] border-l border-[#cbd5e1] whitespace-nowrap">
+              <tr className="border-b border-black">
+                <td className="bg-white px-1.5 py-1 font-extrabold text-black border-l border-black whitespace-nowrap">
                   التاريخ
                 </td>
-                <td className="px-1.5 py-0.5 tabular-nums text-[#0f172a]" dir="ltr">
+                <td className="px-1.5 py-1 tabular-nums font-bold text-black break-words" dir="ltr">
                   {invoice.invoiceDate || formatDateTimeEn(invoice.createdAt)}
                 </td>
               </tr>
               {tpl.showCustomerCard && (
-                <tr className="border-b border-[#cbd5e1]">
-                  <td className="bg-[#f1f5f9] px-1.5 py-0.5 font-bold text-[#334155] border-l border-[#cbd5e1] whitespace-nowrap">
+                <tr className="border-b border-black">
+                  <td className="bg-white px-1.5 py-1 font-extrabold text-black border-l border-black whitespace-nowrap">
                     العميل
                   </td>
-                  <td className="px-1.5 py-0.5 font-bold text-[#0f172a]">
+                  <td className="px-1.5 py-1 font-black text-black break-words">
                     {invoice.customerName || 'عميل نقدي'}
                     {(tpl.showCustomerPhone ?? true) && customerPhone !== '—' && (
-                      <span dir="ltr" className="block font-normal font-mono-tabular text-[#475569]">
+                      <span dir="ltr" className="block font-bold font-mono-tabular text-black">
                         {customerPhone}
                       </span>
                     )}
                   </td>
                 </tr>
               )}
+              {(tpl.showSalesRep ?? true) && salesRepDisplay !== '—' && (
+                <tr className="border-b border-black">
+                  <td className="bg-white px-1.5 py-1 font-extrabold text-black border-l border-black whitespace-nowrap">
+                    المندوب
+                  </td>
+                  <td className="px-1.5 py-1 font-bold text-black break-words">
+                    {salesRepDisplay}
+                  </td>
+                </tr>
+              )}
               {(tpl.showCashierName ?? true) && (
-                <tr className="border-b border-[#cbd5e1]">
-                  <td className="bg-[#f1f5f9] px-1.5 py-0.5 font-bold text-[#334155] border-l border-[#cbd5e1] whitespace-nowrap">
+                <tr className="border-b border-black">
+                  <td className="bg-white px-1.5 py-1 font-extrabold text-black border-l border-black whitespace-nowrap">
                     الكاشير / الدفع
                   </td>
-                  <td className="px-1.5 py-0.5 text-[#0f172a]">
-                    {invoice.userName} · <strong style={{ color: accent }}>{paymentMethodDisplay}</strong>
+                  <td className="px-1.5 py-1 font-bold text-black break-words">
+                    {invoice.userName} · <strong className="font-black">{paymentMethodDisplay}</strong>
+                  </td>
+                </tr>
+              )}
+              {tpl.showDueDate && invoice.dueDate && (
+                <tr className="border-b border-black">
+                  <td className="bg-white px-1.5 py-1 font-extrabold text-black border-l border-black whitespace-nowrap">
+                    الاستحقاق
+                  </td>
+                  <td className="px-1.5 py-1 font-mono-tabular font-bold text-black" dir="ltr">
+                    {invoice.dueDate}
                   </td>
                 </tr>
               )}
               {isReturn && invoice.parentInvoiceNumber && (
-                <tr className="border-b border-[#cbd5e1] bg-rose-50">
-                  <td className="px-1.5 py-0.5 font-bold text-rose-800 border-l border-[#cbd5e1] whitespace-nowrap">
+                <tr className="border-b border-black bg-white">
+                  <td className="px-1.5 py-1 font-extrabold text-black border-l border-black whitespace-nowrap">
                     أصل الفاتورة
                   </td>
-                  <td className="px-1.5 py-0.5 font-mono-tabular font-bold text-rose-800">
+                  <td className="px-1.5 py-1 font-mono-tabular font-black text-black break-words">
                     {invoice.parentInvoiceNumber}
                   </td>
                 </tr>
               )}
               {(tpl.showDeliveryInfo ?? true) && hasDeliveryInfo && (
                 <tr>
-                  <td className="bg-[#f1f5f9] px-1.5 py-0.5 font-bold text-[#334155] border-l border-[#cbd5e1] whitespace-nowrap">
+                  <td className="bg-white px-1.5 py-1 font-extrabold text-black border-l border-black whitespace-nowrap">
                     التوصيل
                   </td>
-                  <td className="px-1.5 py-0.5 text-[#0f172a]">
+                  <td className="px-1.5 py-1 font-bold text-black break-words">
                     {[
                       invoice.onlineOrderNumber ? `#${invoice.onlineOrderNumber}` : '',
                       invoice.deliveryDriverName || '',
@@ -516,80 +558,123 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
             </tbody>
           </table>
 
-          {/* D. Compact Thermal Products Table */}
-          <table className="invoice-print-table w-full border-collapse border border-[#94a3b8]">
+          {/* D. Monochrome Thermal Products Table (Fixed Layout — Zero Overflow) */}
+          <table
+            className="invoice-print-table w-full border-collapse border-[1.5px] border-black"
+            style={{ tableLayout: 'fixed' }}
+          >
             <thead>
               <tr
-                className="text-white"
-                style={{ backgroundColor: accent, fontSize: `${tHeaderFs}px` }}
+                className="bg-white text-black border-b-2 border-black font-black"
+                style={{ fontSize: `${tHeaderFs}px` }}
               >
-                {!is58mm && tpl.showLineNumberColumn && (
-                  <th className="py-1 px-1 text-center border-l border-white/20 whitespace-nowrap w-5">#</th>
+                {showThermalLineNo && (
+                  <th
+                    className="py-1.5 px-1 text-center border-l border-black whitespace-nowrap"
+                    style={{ width: '8%' }}
+                  >
+                    #
+                  </th>
                 )}
-                <th className="py-1 px-1 text-right border-l border-white/20">الصنف</th>
-                <th className="py-1 px-1 text-center border-l border-white/20 whitespace-nowrap">
+                <th
+                  className="py-1.5 px-1 text-right border-l border-black"
+                  style={{
+                    width: is58mm
+                      ? '50%'
+                      : showThermalLineNo
+                      ? showThermalUnitPrice
+                        ? '42%'
+                        : '58%'
+                      : showThermalUnitPrice
+                      ? '48%'
+                      : '64%',
+                  }}
+                >
+                  الصنف
+                </th>
+                <th
+                  className="py-1.5 px-1 text-center border-l border-black whitespace-nowrap"
+                  style={{ width: is58mm ? '20%' : '14%' }}
+                >
                   {is58mm ? 'ك' : 'الكمية'}
                 </th>
-                {(tpl.showUnitPriceColumn ?? true) && !is58mm && (
-                  <th className="py-1 px-1 text-left border-l border-white/20 whitespace-nowrap">السعر</th>
+                {showThermalUnitPrice && (
+                  <th
+                    className="py-1.5 px-1 text-left border-l border-black whitespace-nowrap"
+                    style={{ width: '17%' }}
+                  >
+                    السعر
+                  </th>
                 )}
-                <th className="py-1 px-1 text-left whitespace-nowrap">الإجمالي</th>
+                <th
+                  className="py-1.5 px-1 text-left whitespace-nowrap"
+                  style={{ width: is58mm ? '30%' : '19%' }}
+                >
+                  الإجمالي
+                </th>
               </tr>
             </thead>
             <tbody style={{ fontSize: `${tBodyFs}px` }}>
               {invoice.items.map((it, i) => (
-                <tr
-                  key={i}
-                  className={`border-b border-[#cbd5e1] ${i % 2 === 1 ? 'bg-[#f8fafc]' : 'bg-white'}`}
-                >
-                  {!is58mm && tpl.showLineNumberColumn && (
+                <tr key={i} className="border-b border-black bg-white">
+                  {showThermalLineNo && (
                     <td
-                      className="px-1 text-center tabular-nums text-[#64748b] border-l border-[#e2e8f0] whitespace-nowrap"
+                      className="px-1 text-center tabular-nums font-bold text-black border-l border-black whitespace-nowrap"
                       style={{ paddingTop: `${rowPadY}px`, paddingBottom: `${rowPadY}px` }}
                     >
                       {i + 1}
                     </td>
                   )}
                   <td
-                    className={`px-1 border-l border-[#e2e8f0] leading-tight ${
-                      typo.tableBoldItems ? 'font-bold' : 'font-semibold'
-                    }`}
+                    className="px-1 border-l border-black leading-snug font-extrabold text-black break-words"
                     style={{ paddingTop: `${rowPadY}px`, paddingBottom: `${rowPadY}px` }}
                   >
-                    <div className="text-[#0f172a]">
+                    <div className="text-black break-words">
                       {it.productName}
-                      {it.variantName ? <span className="font-normal text-[#475569]"> ({it.variantName})</span> : null}
+                      {it.variantName ? <span className="font-bold"> ({it.variantName})</span> : null}
                     </div>
                     {is58mm && (tpl.showUnitPriceColumn ?? true) && (
-                      <div className="text-[#64748b] font-normal tabular-nums" style={{ fontSize: `${Math.max(7, tBodyFs - 1)}px` }}>
+                      <div className="text-black font-bold tabular-nums" style={{ fontSize: `${tSubFs}px` }}>
                         سعر: {fmtNum(it.unitPrice)}
                       </div>
                     )}
                     {tpl.showBarcodeColumn && it.barcode && (
-                      <div className="font-mono-tabular font-normal text-[#64748b]" style={{ fontSize: `${Math.max(7, tBodyFs - 1.5)}px` }}>
+                      <div className="font-mono-tabular font-bold text-black break-all" style={{ fontSize: `${tSubFs}px` }}>
                         {it.barcode}
+                      </div>
+                    )}
+                    {(it.batchNumber || (it.serialNumbers && it.serialNumbers.length > 0)) && (
+                      <div className="font-mono-tabular font-bold text-black break-words" style={{ fontSize: `${tSubFs}px` }}>
+                        {[
+                          it.batchNumber ? `دفعة: ${it.batchNumber}` : '',
+                          it.serialNumbers?.length ? `S/N: ${it.serialNumbers.join(',')}` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </div>
                     )}
                   </td>
                   <td
-                    className="px-1 text-center tabular-nums border-l border-[#e2e8f0] whitespace-nowrap"
+                    className="px-1 text-center tabular-nums font-extrabold text-black border-l border-black break-words"
                     style={{ paddingTop: `${rowPadY}px`, paddingBottom: `${rowPadY}px` }}
                   >
                     {it.qty}
                     {tpl.showUnitColumn && it.unitName ? (
-                      <span className="text-[#475569] mr-0.5">{it.unitName}</span>
+                      <span className="block font-bold text-black" style={{ fontSize: `${tSubFs}px` }}>
+                        {it.unitName}
+                      </span>
                     ) : null}
                   </td>
-                  {(tpl.showUnitPriceColumn ?? true) && !is58mm && (
+                  {showThermalUnitPrice && (
                     <td
-                      className="px-1 text-left tabular-nums border-l border-[#e2e8f0] whitespace-nowrap"
+                      className="px-1 text-left tabular-nums font-bold text-black border-l border-black whitespace-nowrap"
                       style={{ paddingTop: `${rowPadY}px`, paddingBottom: `${rowPadY}px` }}
                     >
                       {fmtNum(it.unitPrice)}
                     </td>
                   )}
                   <td
-                    className="px-1 text-left tabular-nums font-bold text-[#0f172a] whitespace-nowrap"
+                    className="px-1 text-left tabular-nums font-black text-black whitespace-nowrap"
                     style={{ paddingTop: `${rowPadY}px`, paddingBottom: `${rowPadY}px` }}
                   >
                     {fmtNum(it.lineTotal)}
@@ -599,39 +684,36 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
             </tbody>
           </table>
 
-          {/* E. Totals & Payments Box */}
+          {/* E. High-Contrast Totals & Payments Box */}
           <div
-            className="border border-[#94a3b8] bg-[#f8fafc] px-1.5 py-1 space-y-0.5 invoice-keep-together"
-            style={{ fontSize: `${is58mm ? Math.max(8, typo.totalsFontSize - 1) : typo.totalsFontSize}px` }}
+            className="border-2 border-black bg-white px-2 py-2 space-y-1 invoice-keep-together text-black font-bold"
+            style={{ fontSize: `${tTotalsFs}px` }}
           >
-            <div className="flex justify-between text-[#475569]">
+            <div className="flex justify-between">
               <span>المجموع الفرعي:</span>
-              <span className="tabular-nums font-semibold text-[#0f172a]">{fmtMoney(invoice.subtotal)}</span>
+              <span className="tabular-nums font-extrabold">{fmtMoney(invoice.subtotal)}</span>
             </div>
             {showDiscountRow && (
-              <div className="flex justify-between text-[#92400e] font-semibold">
+              <div className="flex justify-between">
                 <span>الخصم:</span>
-                <span className="tabular-nums">-{fmtMoney(invoice.discount)}</span>
+                <span className="tabular-nums font-extrabold">-{fmtMoney(invoice.discount)}</span>
               </div>
             )}
             {showDeliveryFeeRow && (
-              <div className="flex justify-between text-[#334155]">
+              <div className="flex justify-between">
                 <span>رسوم التوصيل:</span>
-                <span className="tabular-nums font-semibold">{fmtMoney(invoice.deliveryFee || 0)}</span>
+                <span className="tabular-nums font-extrabold">{fmtMoney(invoice.deliveryFee || 0)}</span>
               </div>
             )}
             {showTaxRow && (
-              <div className="flex justify-between text-[#475569]">
+              <div className="flex justify-between">
                 <span>الضريبة:</span>
-                <span className="tabular-nums font-semibold">{fmtMoney(invoice.tax)}</span>
+                <span className="tabular-nums font-extrabold">{fmtMoney(invoice.tax)}</span>
               </div>
             )}
             <div
-              className="flex justify-between font-black pt-1 border-t border-[#94a3b8]"
-              style={{
-                color: accent,
-                fontSize: `${(is58mm ? typo.totalsFontSize : typo.totalsFontSize + 1.5)}px`,
-              }}
+              className="flex justify-between font-black pt-1.5 border-t-2 border-black text-black"
+              style={{ fontSize: `${tTotalsFs + 2.5}px` }}
             >
               <span>الصافي:</span>
               <span className="tabular-nums">{fmtMoney(invoice.netTotal)}</span>
@@ -641,23 +723,32 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
               invoice.payments.map((p, idx) => (
                 <div
                   key={idx}
-                  className="flex justify-between text-[#475569] border-t border-dotted border-[#cbd5e1] pt-0.5"
-                  style={{ fontSize: `${Math.max(7.5, typo.totalsFontSize - 1)}px` }}
+                  className="flex justify-between text-black border-t border-dashed border-black pt-1 font-bold"
+                  style={{ fontSize: `${Math.max(11, tTotalsFs - 1)}px` }}
                 >
                   <span>{isReturn ? `استرداد (${p.methodName}):` : `دفع (${p.methodName}):`}</span>
-                  <span className="tabular-nums font-semibold">{fmtMoney(p.amount)}</span>
+                  <span className="tabular-nums font-extrabold">{fmtMoney(p.amount)}</span>
                 </div>
               ))}
 
             {tpl.showTafqeet && (
               <div
-                className="border-t border-[#cbd5e1] pt-0.5 text-[#0f172a] font-bold leading-snug"
-                style={{ fontSize: `${Math.max(7.5, typo.totalsFontSize - 1.5)}px` }}
+                className="border-t border-black pt-1 text-black font-extrabold leading-snug break-words"
+                style={{ fontSize: `${Math.max(10.5, tTotalsFs - 1.5)}px` }}
               >
                 {arabicTafqeet}
               </div>
             )}
           </div>
+
+          {(tpl.showInvoiceNotes ?? true) && invoice.invoiceNotes?.trim() && (
+            <div
+              className="border border-black bg-white px-2 py-1 text-black font-bold leading-snug break-words"
+              style={{ fontSize: `${tFooterFs}px` }}
+            >
+              <strong>ملاحظات:</strong> {invoice.invoiceNotes}
+            </div>
+          )}
 
           {/* F. Thermal Footer */}
           {(tpl.showBarcodeFooter ||
@@ -667,30 +758,30 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
             tenant.settings.receiptFooter ||
             tpl.showSignatures) && (
             <div
-              className="flex flex-col items-center pt-1.5 border-t border-[#94a3b8] space-y-1 invoice-keep-together text-center"
-              style={{ fontSize: `${is58mm ? Math.max(7.5, typo.footerFontSize - 0.5) : typo.footerFontSize}px` }}
+              className="flex flex-col items-center pt-2 border-t-2 border-black space-y-2 invoice-keep-together text-center text-black font-bold"
+              style={{ fontSize: `${tFooterFs}px` }}
             >
               {tpl.showSignatures && (
                 <div className="grid grid-cols-2 gap-2 w-full pb-1">
                   <div>
-                    <div className="font-bold text-[#334155]">{tpl.signatureRightLabel || 'أمين الصندوق'}</div>
-                    <div className="border-b border-dashed border-[#94a3b8] mt-4" />
+                    <div className="font-extrabold text-black">{tpl.signatureRightLabel || 'أمين الصندوق'}</div>
+                    <div className="border-b border-dashed border-black mt-4" />
                   </div>
                   <div>
-                    <div className="font-bold text-[#334155]">{tpl.signatureLeftLabel || 'المستلم'}</div>
-                    <div className="border-b border-dashed border-[#94a3b8] mt-4" />
+                    <div className="font-extrabold text-black">{tpl.signatureLeftLabel || 'المستلم'}</div>
+                    <div className="border-b border-dashed border-black mt-4" />
                   </div>
                 </div>
               )}
               {tpl.showBarcodeFooter && (
-                <BarcodeSvg value={invoice.invoiceNumber} height={is58mm ? 26 : 32} width={is58mm ? 1.0 : 1.25} fontSize={9} />
+                <BarcodeSvg value={invoice.invoiceNumber} height={is58mm ? 34 : 40} width={is58mm ? 1.25 : 1.45} fontSize={11.5} fontWeight="bold" />
               )}
-              {tpl.showQrCode && <BarcodeSvg value={qrPayload} format="QR" height={is58mm ? 40 : 48} />}
+              {tpl.showQrCode && <BarcodeSvg value={qrPayload} format="QR" height={is58mm ? 50 : 60} />}
               {tpl.termsText && (
-                <p className="text-[#475569] whitespace-pre-line leading-snug">{tpl.termsText}</p>
+                <p className="text-black font-bold whitespace-pre-line leading-snug break-words">{tpl.termsText}</p>
               )}
               {(tpl.footerText || tenant.settings.receiptFooter) && (
-                <p className="font-bold text-[#0f172a]">{tpl.footerText || tenant.settings.receiptFooter}</p>
+                <p className="font-black text-black break-words">{tpl.footerText || tenant.settings.receiptFooter}</p>
               )}
             </div>
           )}
@@ -700,16 +791,64 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
   }
 
   // =========================================================================
-  // 1B. DOT-MATRIX LETTER PRINTER RENDERER (Monochrome #000/#fff, Fixed Tables, <= 190mm)
+  // 1B. DOT-MATRIX LETTER PRINTER RENDERER
+  //     Full Template Parity (Logo, Bilingual Header, Metadata, Delivery,
+  //     Collection, Items Columns, Totals, Tafqeet, Notes, Signatures,
+  //     Barcode & QR) with Crisp #000/#fff Dot-Matrix Precision (<= 190mm)
   // =========================================================================
   if (!isThermal && isLetter && dotMatrix) {
-    const docStatusLabel = isReturn
-      ? 'مرتجع مبيعات'
-      : category === 'credit'
-      ? 'فاتورة مبيعات آجلة (ذمة عميل)'
-      : category === 'cash_under_collection'
-      ? 'فاتورة نقدية تحت التحصيل'
-      : 'فاتورة مبيعات نقدية (مدفوع)';
+    const dmBorder = '1.5px solid #000000';
+    const dmHeavyBorder = '2px solid #000000';
+    const dmFont = '"Courier New", "Lucida Console", monospace';
+    const dmSigCount = tpl.signatureCount === 2 ? 2 : 3;
+
+    const dmArAddress = (branch?.address || tenant.settings.companyAddress || '').trim();
+    const dmBranchName = branch?.name?.trim() || '';
+    const dmArBranchAddressLine = [
+      dmBranchName && !dmArAddress.includes(dmBranchName) ? `الفرع: ${dmBranchName}` : '',
+      dmArAddress,
+    ]
+      .filter(Boolean)
+      .join(' — ');
+
+    const dmEnAddress = (
+      tenant.settings.companyAddressEn ||
+      branch?.address ||
+      tenant.settings.companyAddress ||
+      ''
+    ).trim();
+    const dmEnBranchAddressLine = [
+      dmBranchName && !dmEnAddress.includes(dmBranchName) ? `Branch: ${dmBranchName}` : '',
+      dmEnAddress,
+    ]
+      .filter(Boolean)
+      .join(' — ');
+
+    const dmPhone = (branch?.phone || tenant.settings.companyPhone || '').trim();
+    const dmEmail = (tenant.settings.companyEmail || '').trim();
+    const dmExtraAr = (tenant.settings.companyExtraAr || '').trim();
+    const dmExtraEn = (tenant.settings.companyExtraEn || '').trim();
+
+    const dmShowLineNo = tpl.showLineNumberColumn ?? true;
+    const dmShowBarcode = tpl.showBarcodeColumn ?? false;
+    const dmShowUnit = tpl.showUnitColumn ?? true;
+    const dmShowUnitPrice = tpl.showUnitPriceColumn ?? true;
+    const dmShowEnglishName = (tpl.showEnglishNameColumn ?? true) && showEnglish;
+    const dmShowNotes = (tpl.showInvoiceNotes ?? true) && Boolean(invoice.invoiceNotes?.trim() || invoice.invoiceNotesEn?.trim());
+
+    const dmColsCount =
+      2 +
+      (dmShowLineNo ? 1 : 0) +
+      (dmShowBarcode ? 1 : 0) +
+      (dmShowUnit ? 1 : 0) +
+      (dmShowUnitPrice ? 1 : 0) +
+      (dmShowEnglishName ? 1 : 0);
+
+    const dmSummaryCellsCount =
+      2 +
+      ((tpl.showDiscountColumn ?? true) ? 1 : 0) +
+      (showDeliveryFeeRow ? 1 : 0) +
+      (showTaxRow ? 1 : 0);
 
     return (
       <div
@@ -717,11 +856,12 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
         data-invoice-paper="letter"
         data-dot-matrix="true"
         data-eff-margins={JSON.stringify(effMargins)}
-        className="invoice-print-letter-dotmatrix mx-auto bg-white text-black p-2"
+        className="invoice-print-letter-dotmatrix relative mx-auto bg-white text-black p-2 border border-black print:border-0"
         style={{
-          fontFamily: '"Courier New", "Lucida Console", monospace',
-          fontSize: '10.5pt',
-          lineHeight: 1.35,
+          fontFamily: dmFont,
+          fontSize: `${Math.max(10, typo.tableBodyFontSize)}pt`,
+          fontWeight: 700,
+          lineHeight: 1.4,
           maxWidth: '190mm',
           width: '188mm',
           backgroundColor: '#ffffff',
@@ -729,114 +869,662 @@ export const InvoicePrintDocument: React.FC<InvoicePrintDocumentProps> = ({
           boxSizing: 'border-box',
         }}
       >
-        <style>{`@media print { @page dotmatrix-letter { size: letter portrait; margin: 10mm; } .invoice-print-letter-dotmatrix { page: dotmatrix-letter; max-width: 190mm !important; width: 100% !important; margin: 0 auto !important; } }`}</style>
-        <table className="w-full border-collapse mb-1.5" style={{ tableLayout: 'fixed' }}>
-          <tbody>
-            <tr>
-              <td className="border border-black px-1.5 py-1 text-right font-bold" style={{ width: '65%' }}>
-                {tenant.name}
-                {branch?.name ? ` - فرع: ${branch.name}` : ''}
-              </td>
-              <td className="border border-black px-1.5 py-1 text-left" dir="ltr" style={{ width: '35%' }}>
-                {branch?.phone || tenant.settings.companyPhone || ''}
-                {tenant.settings.companyTaxNumber ? ` | VAT: ${tenant.settings.companyTaxNumber}` : ''}
-              </td>
-            </tr>
-            <tr>
-              <td className="border border-black px-1.5 py-1 text-right font-bold">{docStatusLabel}</td>
-              <td className="border border-black px-1.5 py-1 text-left font-bold" dir="ltr">
-                # {invoice.invoiceNumber} · {invoice.invoiceDate || formatDateTimeEn(invoice.createdAt)}
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <style>{`@media print { @page dotmatrix-letter { size: letter portrait; margin: ${effMargins.top}mm ${effMargins.right}mm ${effMargins.bottom}mm ${effMargins.left}mm; } .invoice-print-letter-dotmatrix { page: dotmatrix-letter; max-width: 190mm !important; width: 100% !important; margin: 0 auto !important; padding: 0 !important; font-family: "Courier New", "Lucida Console", monospace !important; font-weight: 700 !important; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } .invoice-print-letter-dotmatrix * { font-family: "Courier New", "Lucida Console", monospace !important; color: #000000 !important; background: #ffffff !important; background-image: none !important; border-color: #000000 !important; font-weight: 700 !important; box-shadow: none !important; } }`}</style>
 
-        <table className="w-full border-collapse mb-1.5" style={{ tableLayout: 'fixed' }}>
+        {showMarginGuides && (
+          <div
+            aria-hidden="true"
+            className="no-print pointer-events-none absolute border border-dashed border-teal-500/80 z-20"
+            style={{
+              top: `${effMargins.top}mm`,
+              right: `${effMargins.right}mm`,
+              bottom: `${effMargins.bottom}mm`,
+              left: `${effMargins.left}mm`,
+            }}
+          >
+            <span className="absolute -top-4 right-1 bg-teal-700 text-white text-[9px] font-mono-tabular px-1.5 py-0.5 rounded-xs">
+              منطقة الطباعة ({effMargins.top}/{effMargins.right}/{effMargins.bottom}/{effMargins.left} مم · Letter Dot-Matrix)
+            </span>
+          </div>
+        )}
+
+        {/* 1. Full Monochrome Header (Supports Split & Centered Layouts + High-Contrast Logo + Bilingual Info) */}
+        <table className="w-full border-collapse mb-1.5" style={{ tableLayout: 'fixed', border: dmHeavyBorder }}>
           <tbody>
-            <tr>
-              <td className="border border-black px-1.5 py-1" style={{ width: '45%' }}>
-                <strong>العميل:</strong> {invoice.customerName || 'عميل نقدي'}
-              </td>
-              <td className="border border-black px-1.5 py-1" style={{ width: '30%' }}>
-                <strong>هاتف:</strong> <span dir="ltr">{customerPhone}</span>
-              </td>
-              <td className="border border-black px-1.5 py-1" style={{ width: '25%' }}>
-                <strong>الكاشير:</strong> {invoice.userName}
-              </td>
-            </tr>
-            {category === 'credit' ? (
+            {tpl.headerLayout === 'centered' ? (
               <tr>
-                <td className="border border-black px-1.5 py-1"><strong>الحالة:</strong> آجل مستحق</td>
-                <td className="border border-black px-1.5 py-1"><strong>الاستحقاق:</strong> {invoice.dueDate || '—'}</td>
-                <td className="border border-black px-1.5 py-1"><strong>المتبقي:</strong> {fmtMoney(remainingAmount)}</td>
-              </tr>
-            ) : category === 'cash_under_collection' ? (
-              <tr>
-                <td className="border border-black px-1.5 py-1"><strong>المحصّل:</strong> {fmtMoney(collectedAmount)} / {fmtMoney(remainingAmount)}</td>
-                <td className="border border-black px-1.5 py-1"><strong>المحصّل/المندوب:</strong> {salesRepDisplay}</td>
-                <td className="border border-black px-1.5 py-1"><strong>توقيع المستلم:</strong> ________</td>
+                <td className="px-2.5 py-2 text-center" style={{ border: dmBorder }}>
+                  {tpl.showLogo && (
+                    <div className="mb-1.5">
+                      <img
+                        src={tenant.settings.logoDataUrl || '/icon.svg'}
+                        alt={tenant.name}
+                        className="inline-block border border-black p-0.5 bg-white object-contain"
+                        style={{
+                          width: '62px',
+                          height: '62px',
+                          filter: 'grayscale(100%) contrast(175%)',
+                        }}
+                      />
+                    </div>
+                  )}
+                  <div style={{ fontSize: `${Math.max(13, typo.headerFontSize + 3)}pt`, fontWeight: 900 }}>
+                    {tenant.name}
+                  </div>
+                  {tenant.settings.companyNameEn && (
+                    <div dir="ltr" style={{ fontSize: '10.5pt', fontWeight: 800 }}>
+                      {tenant.settings.companyNameEn}
+                    </div>
+                  )}
+                  <div style={{ fontSize: '9.5pt' }}>
+                    {[
+                      tpl.showBranchInfo ? dmArBranchAddressLine : '',
+                      tpl.showBranchInfo && dmPhone ? `هاتف: ${dmPhone}` : '',
+                      tpl.showBranchInfo && dmEmail ? dmEmail : '',
+                      tpl.showTaxNumber && tenant.settings.companyTaxNumber
+                        ? `ضريبي: ${tenant.settings.companyTaxNumber}`
+                        : '',
+                      tpl.showCommercialReg && tenant.settings.companyCommercialReg
+                        ? `س.ت: ${tenant.settings.companyCommercialReg}`
+                        : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </div>
+                  {dmExtraAr && (
+                    <div className="whitespace-pre-line" style={{ fontSize: '9pt' }}>
+                      {dmExtraAr}
+                    </div>
+                  )}
+                  {dmExtraEn && (
+                    <div dir="ltr" className="whitespace-pre-line" style={{ fontSize: '9pt' }}>
+                      {dmExtraEn}
+                    </div>
+                  )}
+                </td>
               </tr>
             ) : (
               <tr>
-                <td colSpan={3} className="border border-black px-1.5 py-1">
-                  <strong>السداد:</strong> مدفوع ({paymentMethodDisplay})
+                {/* Arabic Details (Right) */}
+                <td
+                  className="px-2 py-1.5 text-right align-top"
+                  style={{ width: tpl.showLogo ? '41%' : '50%', border: dmBorder }}
+                >
+                  <div style={{ fontSize: `${Math.max(12, typo.headerFontSize + 2)}pt`, fontWeight: 900 }}>
+                    {tenant.name}
+                  </div>
+                  {tpl.showBranchInfo && dmArBranchAddressLine && (
+                    <div style={{ fontSize: '9.5pt' }}>{dmArBranchAddressLine}</div>
+                  )}
+                  {tpl.showBranchInfo && (dmPhone || dmEmail) && (
+                    <div style={{ fontSize: '9pt' }}>
+                      {dmPhone ? (
+                        <span>
+                          هاتف: <span dir="ltr">{dmPhone}</span>
+                        </span>
+                      ) : null}
+                      {dmPhone && dmEmail ? ' · ' : ''}
+                      {dmEmail ? <span dir="ltr">{dmEmail}</span> : null}
+                    </div>
+                  )}
+                  {((tpl.showCommercialReg && tenant.settings.companyCommercialReg) ||
+                    (tpl.showTaxNumber && tenant.settings.companyTaxNumber)) && (
+                    <div style={{ fontSize: '9pt' }}>
+                      {tpl.showCommercialReg && tenant.settings.companyCommercialReg
+                        ? `س.ت: ${tenant.settings.companyCommercialReg}`
+                        : ''}
+                      {tpl.showCommercialReg &&
+                      tenant.settings.companyCommercialReg &&
+                      tpl.showTaxNumber &&
+                      tenant.settings.companyTaxNumber
+                        ? ' · '
+                        : ''}
+                      {tpl.showTaxNumber && tenant.settings.companyTaxNumber
+                        ? `ضريبي: ${tenant.settings.companyTaxNumber}`
+                        : ''}
+                    </div>
+                  )}
+                  {dmExtraAr && (
+                    <div className="whitespace-pre-line" style={{ fontSize: '8.5pt' }}>
+                      {dmExtraAr}
+                    </div>
+                  )}
+                </td>
+
+                {/* Monochrome High-Contrast Logo (Center) */}
+                {tpl.showLogo && (
+                  <td
+                    className="px-1.5 py-1.5 text-center align-middle"
+                    style={{ width: '18%', border: dmBorder }}
+                  >
+                    <img
+                      src={tenant.settings.logoDataUrl || '/icon.svg'}
+                      alt={tenant.name}
+                      className="mx-auto border border-black p-0.5 bg-white object-contain"
+                      style={{
+                        width: '66px',
+                        height: '66px',
+                        filter: 'grayscale(100%) contrast(175%)',
+                      }}
+                    />
+                  </td>
+                )}
+
+                {/* English Details (Left) */}
+                <td
+                  className="px-2 py-1.5 text-left align-top"
+                  dir="ltr"
+                  style={{ width: tpl.showLogo ? '41%' : '50%', border: dmBorder }}
+                >
+                  <div style={{ fontSize: `${Math.max(11.5, typo.headerFontSize + 1.5)}pt`, fontWeight: 900 }}>
+                    {tenant.settings.companyNameEn || tenant.name}
+                  </div>
+                  {tpl.showBranchInfo && dmEnBranchAddressLine && (
+                    <div style={{ fontSize: '9.5pt' }}>{dmEnBranchAddressLine}</div>
+                  )}
+                  {tpl.showBranchInfo && (dmPhone || dmEmail) && (
+                    <div style={{ fontSize: '9pt' }}>
+                      {dmPhone ? `Tel: ${dmPhone}` : ''}
+                      {dmPhone && dmEmail ? ' · ' : ''}
+                      {dmEmail ? `Email: ${dmEmail}` : ''}
+                    </div>
+                  )}
+                  {((tpl.showCommercialReg && tenant.settings.companyCommercialReg) ||
+                    (tpl.showTaxNumber && tenant.settings.companyTaxNumber)) && (
+                    <div style={{ fontSize: '9pt' }}>
+                      {tpl.showCommercialReg && tenant.settings.companyCommercialReg
+                        ? `CR: ${tenant.settings.companyCommercialReg}`
+                        : ''}
+                      {tpl.showCommercialReg &&
+                      tenant.settings.companyCommercialReg &&
+                      tpl.showTaxNumber &&
+                      tenant.settings.companyTaxNumber
+                        ? ' · '
+                        : ''}
+                      {tpl.showTaxNumber && tenant.settings.companyTaxNumber
+                        ? `VAT: ${tenant.settings.companyTaxNumber}`
+                        : ''}
+                    </div>
+                  )}
+                  {dmExtraEn && (
+                    <div className="whitespace-pre-line" style={{ fontSize: '8.5pt' }}>
+                      {dmExtraEn}
+                    </div>
+                  )}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
 
-        <table className="w-full border-collapse mb-1.5 invoice-print-table" style={{ tableLayout: 'fixed' }}>
-          <thead>
+        {/* 2. Document Type Strip & Header Note */}
+        <table className="w-full border-collapse mb-1.5" style={{ tableLayout: 'fixed', border: dmHeavyBorder }}>
+          <tbody>
             <tr>
-              <th className="border border-black px-1.5 py-1 text-center" style={{ width: '7%' }}>#</th>
-              <th className="border border-black px-1.5 py-1 text-right" style={{ width: '45%' }}>الصنف</th>
-              <th className="border border-black px-1.5 py-1 text-center" style={{ width: '12%' }}>الوحدة</th>
-              <th className="border border-black px-1.5 py-1 text-center" style={{ width: '10%' }}>الكمية</th>
-              <th className="border border-black px-1.5 py-1 text-left" style={{ width: '13%' }}>السعر</th>
-              <th className="border border-black px-1.5 py-1 text-left" style={{ width: '13%' }}>الإجمالي</th>
+              <td className="px-2.5 py-1 text-right" style={{ width: '56%', border: dmBorder }}>
+                <div style={{ fontSize: `${Math.max(12.5, typo.titleFontSize - 2)}pt`, fontWeight: 900 }}>
+                  {resolvedArTitle}
+                </div>
+                {resolvedEnTitle && (
+                  <div dir="ltr" className="text-right" style={{ fontSize: '9pt', fontWeight: 800 }}>
+                    {resolvedEnTitle}
+                  </div>
+                )}
+              </td>
+              <td className="px-2.5 py-1 text-left" style={{ width: '44%', border: dmBorder }}>
+                <span className="inline-block border-2 border-black px-2 py-0.5" style={{ fontSize: '9.5pt', fontWeight: 900 }}>
+                  {collectionStatusLabel}
+                </span>
+                {tpl.watermarkText?.trim() && (
+                  <span className="mr-2 inline-block border border-black px-1.5 py-0.5" style={{ fontSize: '8.5pt' }}>
+                    {tpl.watermarkText}
+                  </span>
+                )}
+              </td>
+            </tr>
+            {tpl.headerNote?.trim() && (
+              <tr>
+                <td colSpan={2} className="px-2.5 py-1 text-center" style={{ border: dmBorder, fontSize: '9.5pt' }}>
+                  {tpl.headerNote}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+
+        {/* 3. Full Customer Details + Invoice Metadata + Delivery & Collection Strips */}
+        <table className="w-full border-collapse mb-1.5" style={{ tableLayout: 'fixed', border: dmBorder, fontSize: '9.5pt' }}>
+          <tbody>
+            <tr>
+              {tpl.showCustomerCard && (
+                <td className="p-0 align-top" style={{ width: '50%', border: dmBorder }}>
+                  <table className="w-full border-collapse" style={{ tableLayout: 'fixed' }}>
+                    <tbody>
+                      <tr>
+                        <td
+                          colSpan={2}
+                          className="px-2 py-0.5 text-right"
+                          style={{ borderBottom: dmHeavyBorder, fontWeight: 900 }}
+                        >
+                          بيانات العميل{showEnglish ? ' (CUSTOMER)' : ''}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="px-2 py-0.5" style={{ borderBottom: dmBorder }} colSpan={2}>
+                          <strong>الاسم:</strong> {invoice.customerName || 'عميل نقدي'}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="px-2 py-0.5" style={{ width: '50%', borderBottom: dmBorder, borderLeft: dmBorder }}>
+                          <strong>رقم الحساب:</strong> {customerAccountNo}
+                        </td>
+                        <td className="px-2 py-0.5" style={{ width: '50%', borderBottom: dmBorder }}>
+                          {(tpl.showCustomerPhone ?? true) ? (
+                            <>
+                              <strong>الهاتف:</strong> <span dir="ltr">{customerPhone}</span>
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="px-2 py-0.5" style={{ borderBottom: dmBorder, borderLeft: dmBorder }}>
+                          <strong>العنوان:</strong> {customerAddress}
+                        </td>
+                        <td className="px-2 py-0.5" style={{ borderBottom: dmBorder }}>
+                          {tpl.showCustomerBalance && typeof customerBalance === 'number' ? (
+                            <>
+                              <strong>الرصيد:</strong> {fmtMoney(customerBalance)}
+                            </>
+                          ) : (tpl.showSalesRep ?? true) ? (
+                            <>
+                              <strong>المندوب:</strong> {salesRepDisplay}
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                      </tr>
+                      {tpl.showCustomerBalance &&
+                        typeof customerBalance === 'number' &&
+                        (tpl.showSalesRep ?? true) && (
+                          <tr>
+                            <td colSpan={2} className="px-2 py-0.5">
+                              <strong>المندوب:</strong> {salesRepDisplay}
+                            </td>
+                          </tr>
+                        )}
+                    </tbody>
+                  </table>
+                </td>
+              )}
+
+              <td
+                className="p-0 align-top"
+                style={{ width: tpl.showCustomerCard ? '50%' : '100%', border: dmBorder }}
+              >
+                <table className="w-full border-collapse" style={{ tableLayout: 'fixed' }}>
+                  <tbody>
+                    <tr>
+                      <td
+                        colSpan={2}
+                        className="px-2 py-0.5 text-right"
+                        style={{ borderBottom: dmHeavyBorder, fontWeight: 900 }}
+                      >
+                        بيانات الفاتورة{showEnglish ? ' (INVOICE INFO)' : ''}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-2 py-0.5" style={{ width: '55%', borderBottom: dmBorder, borderLeft: dmBorder }}>
+                        <strong>رقم الفاتورة:</strong> <span dir="ltr">{invoice.invoiceNumber}</span>
+                      </td>
+                      <td className="px-2 py-0.5" style={{ width: '45%', borderBottom: dmBorder }}>
+                        <strong>العملة:</strong> {currency}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-2 py-0.5" style={{ borderBottom: dmBorder, borderLeft: dmBorder }}>
+                        <strong>التاريخ:</strong>{' '}
+                        <span dir="ltr">
+                          {invoice.invoiceDate && invoice.invoiceDate !== invoice.createdAt.slice(0, 10)
+                            ? invoice.invoiceDate
+                            : formatDateTimeEn(invoice.createdAt)}
+                        </span>
+                      </td>
+                      <td className="px-2 py-0.5" style={{ borderBottom: dmBorder }}>
+                        <strong>الدفع:</strong> {paymentMethodDisplay}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-2 py-0.5" style={{ borderBottom: dmBorder, borderLeft: dmBorder }}>
+                        {(tpl.showWarehouseInfo ?? true) ? (
+                          <>
+                            <strong>الفرع/المخزن:</strong> {invoice.warehouseName || branch?.name || '—'}
+                          </>
+                        ) : (
+                          <>
+                            <strong>المرجع:</strong> {invoice.offlineInvoiceNumber || '—'}
+                          </>
+                        )}
+                      </td>
+                      <td className="px-2 py-0.5" style={{ borderBottom: dmBorder }}>
+                        {(tpl.showCashierName ?? true) ? (
+                          <>
+                            <strong>أصدرها:</strong> {invoice.userName}
+                          </>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                    </tr>
+                    {((tpl.showDueDate && invoice.dueDate) ||
+                      invoice.parentInvoiceNumber ||
+                      (invoice.offlineInvoiceNumber && invoice.offlineInvoiceNumber !== invoice.invoiceNumber)) && (
+                      <tr>
+                        <td className="px-2 py-0.5" style={{ borderLeft: dmBorder }}>
+                          {invoice.parentInvoiceNumber ? (
+                            <>
+                              <strong>أصل الفاتورة:</strong> <span dir="ltr">{invoice.parentInvoiceNumber}</span>
+                            </>
+                          ) : invoice.offlineInvoiceNumber && invoice.offlineInvoiceNumber !== invoice.invoiceNumber ? (
+                            <>
+                              <strong>أوفلاين:</strong> <span dir="ltr">{invoice.offlineInvoiceNumber}</span>
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td className="px-2 py-0.5">
+                          {tpl.showDueDate && invoice.dueDate ? (
+                            <>
+                              <strong>الاستحقاق:</strong> <span dir="ltr">{invoice.dueDate}</span>
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        {/* Flush Delivery / Online Order Strip */}
+        {(tpl.showDeliveryInfo ?? true) && hasDeliveryInfo && (
+          <table className="w-full border-collapse mb-1.5" style={{ tableLayout: 'fixed', border: dmBorder, fontSize: '9pt' }}>
+            <tbody>
+              <tr>
+                <td className="px-2 py-1" style={{ width: '25%', border: dmBorder }}>
+                  <strong>رقم الطلب:</strong> {invoice.onlineOrderNumber || 'طلب متجر'}
+                </td>
+                <td className="px-2 py-1" style={{ width: '25%', border: dmBorder }}>
+                  <strong>السائق:</strong> {invoice.deliveryDriverName || '—'}
+                </td>
+                <td className="px-2 py-1" style={{ width: '25%', border: dmBorder }}>
+                  <strong>المنطقة:</strong> {invoice.deliveryZoneName || '—'}
+                </td>
+                <td className="px-2 py-1" style={{ width: '25%', border: dmBorder }}>
+                  <strong>التسليم:</strong> {invoice.driverCustodyPending ? 'عهدة قيد التسوية' : 'مُسلّم ومسوّى'}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        )}
+
+        {/* Flush Collection Banner */}
+        {tpl.showCollectionBanner && (
+          <table className="w-full border-collapse mb-1.5" style={{ tableLayout: 'fixed', border: dmBorder, fontSize: '9pt' }}>
+            <tbody>
+              <tr>
+                <td className="px-2 py-1" style={{ width: '28%', border: dmBorder }}>
+                  <strong>حالة التحصيل:</strong> {collectionStatusLabel}
+                </td>
+                <td className="px-2 py-1" style={{ width: '24%', border: dmBorder }}>
+                  <strong>القيمة:</strong> {fmtMoney(invoice.netTotal)}
+                </td>
+                <td className="px-2 py-1" style={{ width: '24%', border: dmBorder }}>
+                  <strong>المحصّل:</strong> {fmtMoney(collectedAmount)}
+                </td>
+                <td className="px-2 py-1" style={{ width: '24%', border: dmBorder }}>
+                  <strong>المتبقي:</strong> {fmtMoney(remainingAmount)}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        )}
+
+        {/* 4. Line Items Table (Full Template Columns & Batches/Serials) */}
+        <table className="w-full border-collapse mb-1.5 invoice-print-table" style={{ tableLayout: 'fixed', border: dmBorder }}>
+          <thead>
+            <tr style={{ fontSize: `${Math.max(9.5, typo.tableHeaderFontSize)}pt` }}>
+              {dmShowLineNo && (
+                <th className="px-1 py-1.5 text-center" style={{ width: '6%', border: dmBorder, borderBottom: dmHeavyBorder }}>
+                  #
+                </th>
+              )}
+              <th className="px-2 py-1.5 text-right" style={{ border: dmBorder, borderBottom: dmHeavyBorder }}>
+                المادة / الصنف
+              </th>
+              {dmShowBarcode && (
+                <th className="px-1.5 py-1.5 text-center" style={{ width: '14%', border: dmBorder, borderBottom: dmHeavyBorder }}>
+                  الباركود
+                </th>
+              )}
+              <th className="px-1 py-1.5 text-center" style={{ width: '9%', border: dmBorder, borderBottom: dmHeavyBorder }}>
+                الكمية
+              </th>
+              {dmShowUnit && (
+                <th className="px-1 py-1.5 text-center" style={{ width: '10%', border: dmBorder, borderBottom: dmHeavyBorder }}>
+                  الوحدة
+                </th>
+              )}
+              {dmShowUnitPrice && (
+                <th className="px-1.5 py-1.5 text-left" style={{ width: '12%', border: dmBorder, borderBottom: dmHeavyBorder }}>
+                  السعر
+                </th>
+              )}
+              <th className="px-1.5 py-1.5 text-left" style={{ width: '13%', border: dmBorder, borderBottom: dmHeavyBorder }}>
+                الإجمالي
+              </th>
+              {dmShowEnglishName && (
+                <th className="px-1.5 py-1.5 text-left" dir="ltr" style={{ width: '16%', border: dmBorder, borderBottom: dmHeavyBorder }}>
+                  Item Name
+                </th>
+              )}
             </tr>
           </thead>
           <tbody>
             {invoice.items.map((it, idx) => (
               <tr key={idx}>
-                <td className="border border-black px-1.5 py-1 text-center">{idx + 1}</td>
-                <td className="border border-black px-1.5 py-1 text-right">
-                  {it.productName}
+                {dmShowLineNo && (
+                  <td className="px-1 py-1 text-center" style={{ border: dmBorder }}>
+                    {idx + 1}
+                  </td>
+                )}
+                <td className="px-2 py-1 text-right break-words" style={{ border: dmBorder }}>
+                  <strong>{it.productName}</strong>
                   {it.variantName ? ` (${it.variantName})` : ''}
+                  {(it.batchNumber || (it.serialNumbers && it.serialNumbers.length > 0)) && (
+                    <div dir="ltr" style={{ fontSize: '8.5pt' }}>
+                      {[
+                        it.batchNumber ? `Batch: ${it.batchNumber}` : '',
+                        it.serialNumbers?.length ? `S/N: ${it.serialNumbers.join(', ')}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' | ')}
+                    </div>
+                  )}
                 </td>
-                <td className="border border-black px-1.5 py-1 text-center">{it.unitName || 'قطعة'}</td>
-                <td className="border border-black px-1.5 py-1 text-center">{it.qty}</td>
-                <td className="border border-black px-1.5 py-1 text-left">{fmtNum(it.unitPrice)}</td>
-                <td className="border border-black px-1.5 py-1 text-left font-bold">{fmtNum(it.lineTotal)}</td>
+                {dmShowBarcode && (
+                  <td className="px-1.5 py-1 text-center break-all" dir="ltr" style={{ border: dmBorder, fontSize: '9pt' }}>
+                    {it.barcode || '—'}
+                  </td>
+                )}
+                <td className="px-1 py-1 text-center" style={{ border: dmBorder }}>
+                  {it.qty}
+                </td>
+                {dmShowUnit && (
+                  <td className="px-1 py-1 text-center" style={{ border: dmBorder }}>
+                    {it.unitName || 'قطعة'}
+                  </td>
+                )}
+                {dmShowUnitPrice && (
+                  <td className="px-1.5 py-1 text-left" style={{ border: dmBorder }}>
+                    {fmtNum(it.unitPrice)}
+                  </td>
+                )}
+                <td className="px-1.5 py-1 text-left" style={{ border: dmBorder, fontWeight: 900 }}>
+                  {fmtNum(it.lineTotal)}
+                </td>
+                {dmShowEnglishName && (
+                  <td className="px-1.5 py-1 text-left break-words" dir="ltr" style={{ border: dmBorder, fontSize: '9pt' }}>
+                    {it.productNameEn || '—'}
+                  </td>
+                )}
               </tr>
             ))}
+            {invoice.items.length === 0 && (
+              <tr>
+                <td colSpan={dmColsCount} className="px-2 py-2 text-center" style={{ border: dmBorder }}>
+                  لا توجد أصناف
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
 
-        <table className="w-full border-collapse mb-1.5 invoice-keep-together" style={{ tableLayout: 'fixed' }}>
+        {/* 5. Totals, Tafqeet & Payments Breakdown */}
+        <table className="w-full border-collapse mb-1.5 invoice-keep-together" style={{ tableLayout: 'fixed', border: dmBorder }}>
           <tbody>
             <tr>
-              <td className="border border-black px-1.5 py-1" style={{ width: '25%' }}>المجموع: {fmtNum(invoice.subtotal)}</td>
-              <td className="border border-black px-1.5 py-1" style={{ width: '25%' }}>الخصم: {fmtNum(invoice.discount)}</td>
-              <td className="border border-black px-1.5 py-1" style={{ width: '25%' }}>الضريبة: {fmtNum(invoice.tax)}</td>
-              <td className="border border-black px-1.5 py-1 text-left font-bold" style={{ width: '25%' }}>
-                الصافي: {fmtMoney(invoice.netTotal)}
+              <td className="px-2 py-1" style={{ border: dmBorder }}>
+                <strong>المجموع:</strong> {fmtMoney(invoice.subtotal)}
+              </td>
+              {(tpl.showDiscountColumn ?? true) && (
+                <td className="px-2 py-1" style={{ border: dmBorder }}>
+                  <strong>الخصم:</strong> {fmtMoney(invoice.discount)}
+                </td>
+              )}
+              {showDeliveryFeeRow && (
+                <td className="px-2 py-1" style={{ border: dmBorder }}>
+                  <strong>التوصيل:</strong> {fmtMoney(invoice.deliveryFee || 0)}
+                </td>
+              )}
+              {showTaxRow && (
+                <td className="px-2 py-1" style={{ border: dmBorder }}>
+                  <strong>الضريبة:</strong> {fmtMoney(invoice.tax)}
+                </td>
+              )}
+              <td
+                className="px-2 py-1.5 text-left"
+                style={{ border: dmHeavyBorder, fontSize: '11.5pt', fontWeight: 900 }}
+              >
+                {isReturn ? 'صافي المرتجع:' : 'الصافي:'} {fmtMoney(invoice.netTotal)}
               </td>
             </tr>
+            {(tpl.showTafqeet ?? true) && (
+              <tr>
+                <td colSpan={dmSummaryCellsCount} className="px-2 py-1 text-right" style={{ border: dmBorder }}>
+                  <strong>المبلغ كتابةً:</strong> {arabicTafqeet} ({invoice.items.length} صنف)
+                </td>
+              </tr>
+            )}
+            {tpl.showPaymentsBreakdown && invoice.payments?.length > 0 && (
+              <tr>
+                <td colSpan={dmSummaryCellsCount} className="px-2 py-1 text-right" style={{ border: dmBorder, fontSize: '9.5pt' }}>
+                  <strong>{isReturn ? 'تفاصيل رد المبلغ:' : 'تفاصيل السداد:'}</strong>{' '}
+                  {invoice.payments.map((p) => `${p.methodName}: ${fmtMoney(p.amount)}`).join(' · ')}
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
 
-        <table className="w-full border-collapse invoice-keep-together" style={{ tableLayout: 'fixed' }}>
+        {/* 6. Notes, Terms, Recipient Line, Signatures, Footer Barcode & QR */}
+        {dmShowNotes && (
+          <table className="w-full border-collapse mb-1.5 invoice-keep-together" style={{ tableLayout: 'fixed', border: dmBorder, fontSize: '9.5pt' }}>
+            <tbody>
+              <tr>
+                <td className="px-2 py-1 text-right whitespace-pre-line" style={{ border: dmBorder }}>
+                  <strong>ملاحظات الفاتورة:</strong> {invoice.invoiceNotes?.trim() || '—'}
+                </td>
+                {showEnglish && (
+                  <td dir="ltr" className="px-2 py-1 text-left whitespace-pre-line" style={{ border: dmBorder }}>
+                    <strong>Notes:</strong> {invoice.invoiceNotesEn?.trim() || '—'}
+                  </td>
+                )}
+              </tr>
+            </tbody>
+          </table>
+        )}
+
+        <table className="w-full border-collapse invoice-keep-together" style={{ tableLayout: 'fixed', border: dmBorder }}>
           <tbody>
-            <tr>
-              <td className="border border-black px-1.5 py-1 text-right" style={{ width: '65%' }}>
-                {tpl.footerText || tenant.settings.receiptFooter || 'شكراً لتعاملكم معنا'}
-              </td>
-              <td className="border border-black px-1.5 py-1 text-left" style={{ width: '35%' }}>
-                التوقيع: _________________
-              </td>
-            </tr>
+            {tpl.termsText?.trim() && (
+              <tr>
+                <td colSpan={dmSigCount} className="px-2 py-1 text-right whitespace-pre-line" style={{ border: dmBorder, fontSize: '9pt' }}>
+                  <strong>الشروط والأحكام:</strong> {tpl.termsText}
+                </td>
+              </tr>
+            )}
+            {tpl.showSignatures && (tpl.showRecipientLine ?? true) && (
+              <tr>
+                <td colSpan={dmSigCount} className="px-2 py-1.5 text-right" style={{ border: dmBorder, fontSize: '9.5pt' }}>
+                  <strong>اسم المستلم{showEnglish ? ' (Recipient)' : ''}:</strong> __________________________________________
+                </td>
+              </tr>
+            )}
+            {tpl.showSignatures && (
+              <tr>
+                <td className="px-2 pt-2 pb-1 text-center" style={{ border: dmBorder }}>
+                  <div>{tpl.signatureRightLabel || 'مدير المبيعات'}</div>
+                  <div style={{ marginTop: '14px' }}>_______________</div>
+                  <div style={{ fontSize: '8.5pt' }}>الاسم والتوقيع</div>
+                </td>
+                {dmSigCount === 3 && (
+                  <td className="px-2 pt-2 pb-1 text-center" style={{ border: dmBorder }}>
+                    <div>{tpl.signatureCenterLabel || 'المندوب'}</div>
+                    <div style={{ marginTop: '14px' }}>_______________</div>
+                    <div style={{ fontSize: '8.5pt' }}>الاسم والتوقيع</div>
+                  </td>
+                )}
+                <td className="px-2 pt-2 pb-1 text-center" style={{ border: dmBorder }}>
+                  <div>{tpl.signatureLeftLabel || 'أمين المخازن'}</div>
+                  <div style={{ marginTop: '14px' }}>_______________</div>
+                  <div style={{ fontSize: '8.5pt' }}>التوقيع والختم</div>
+                </td>
+              </tr>
+            )}
+            {(tpl.showBarcodeFooter || tpl.showQrCode || tpl.footerText?.trim() || tenant.settings.receiptFooter?.trim()) && (
+              <tr>
+                <td className="px-2 py-1.5 text-right align-middle" style={{ border: dmBorder }}>
+                  {tpl.showBarcodeFooter && (
+                    <BarcodeSvg value={invoice.invoiceNumber} height={28} width={1.25} fontSize={9} fontWeight="bold" />
+                  )}
+                </td>
+                {dmSigCount === 3 && (
+                  <td className="px-2 py-1.5 text-center align-middle" style={{ border: dmBorder }}>
+                    {tpl.footerText?.trim() || tenant.settings.receiptFooter?.trim() || 'شكراً لتعاملكم معنا'}
+                  </td>
+                )}
+                <td className="px-2 py-1.5 text-left align-middle" style={{ border: dmBorder }}>
+                  {dmSigCount === 2 && (tpl.footerText?.trim() || tenant.settings.receiptFooter?.trim()) && (
+                    <div className="mb-1 text-center">
+                      {tpl.footerText?.trim() || tenant.settings.receiptFooter?.trim()}
+                    </div>
+                  )}
+                  {tpl.showQrCode && (
+                    <div className="inline-block">
+                      <BarcodeSvg value={qrPayload} format="QR" height={44} />
+                    </div>
+                  )}
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>

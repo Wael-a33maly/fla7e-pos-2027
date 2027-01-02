@@ -239,19 +239,55 @@ export const LabelDesignerView: React.FC = () => {
     setFutureHistory([]);
   }, []);
 
+  const hasRealProducts = useMemo(
+    () => products.some((p) => Array.isArray(p.variants) && p.variants.length > 0),
+    [products]
+  );
+
   const previewContext: LabelDataContext = useMemo(() => {
     const firstBatch = batchQueue[0];
-    const prod = products.find((p) => p.id === firstBatch?.productId) || products[0];
-    const variant = prod?.variants.find((v) => v.id === firstBatch?.variantId) || prod?.variants[0];
-    const catName = categories.find((c) => c.id === prod?.categoryId)?.name || 'عام';
+    const prod =
+      products.find((p) => p.id === firstBatch?.productId && p.variants?.length) ||
+      products.find((p) => Array.isArray(p.variants) && p.variants.length > 0);
+    const variant =
+      prod?.variants.find((v) => v.id === firstBatch?.variantId) || prod?.variants[0];
+    if (prod && variant) {
+      const catName = categories.find((c) => c.id === prod.categoryId)?.name || 'عام';
+      return {
+        tenant: currentTenant,
+        branchName: currentBranch.name,
+        categoryName: catName,
+        product: prod,
+        variant,
+      };
+    }
     return {
       tenant: currentTenant,
       branchName: currentBranch.name,
-      categoryName: catName,
-      product: prod,
-      variant,
+      categoryName: categories[0]?.name || 'عام',
+      product: {
+        id: 'sample_preview_prd',
+        tenantId: currentTenant.id,
+        categoryId: categories[0]?.id || 'cat_sample',
+        name: 'منتج تجريبي للمعاينة',
+        nameEn: 'Sample Preview Product',
+        branchIds: [currentBranch.id],
+        active: true,
+        variants: [],
+      },
+      variant: {
+        id: 'sample_preview_var',
+        sku: 'SAMPLE-001',
+        barcode: '6291000000012',
+        name: 'حبة قياسية',
+        unitId: 'unit_pcs',
+        cost: 5,
+        price: 12.5,
+        stockByBranch: { [currentBranch.id]: 10 },
+        lowStockThreshold: 2,
+      },
     };
-  }, [batchQueue, categories, currentBranch.name, currentTenant, products]);
+  }, [batchQueue, categories, currentBranch.id, currentBranch.name, currentTenant, products]);
 
   const batchContexts = useMemo(() => {
     return batchQueue
@@ -741,12 +777,112 @@ export const LabelDesignerView: React.FC = () => {
     );
   }
 
-  if (!activeTemplate || !previewContext.product || !previewContext.variant) {
-    return <div className="p-8 text-center text-sm text-slate-500">لا توجد قوالب أو منتجات للعرض.</div>;
+  const handleCreateDefaultLabelTemplates = () => {
+    const now = new Date().toISOString();
+    const tpl50: LabelTemplate = {
+      id: `tpl_50x30_${Date.now().toString(36)}`,
+      tenantId: currentTenant.id,
+      name: 'ملصق قياسي 50×30 مم',
+      widthMm: 50,
+      heightMm: 30,
+      columns: 1,
+      rows: 1,
+      gapXMm: 2,
+      gapYMm: 2,
+      dpi: 203,
+      isDefault: true,
+      branchId: 'all',
+      categoryId: 'all',
+      updatedAt: now,
+      elements: [
+        { id: 'el_t1', label: 'اسم الشركة', type: 'dynamic_field', dynamicField: 'tenant_name', xMm: 2, yMm: 1.5, wMm: 46, hMm: 4, fontFamily: 'Cairo', fontSizePt: 7, fontWeight: 'normal', color: '#334155', align: 'center', rotation: 0 },
+        { id: 'el_t2', label: 'اسم المنتج', type: 'dynamic_field', dynamicField: 'product_name', xMm: 2, yMm: 5.5, wMm: 46, hMm: 6, fontFamily: 'Cairo', fontSizePt: 9, fontWeight: 'bold', color: '#0f172a', align: 'center', rotation: 0 },
+        { id: 'el_t3', label: 'الباركود', type: 'barcode', dynamicField: 'barcode', barcodeFormat: 'CODE128', xMm: 3, yMm: 12, wMm: 44, hMm: 12, fontFamily: 'IBM Plex Mono', fontSizePt: 7.5, fontWeight: 'normal', color: '#0f172a', align: 'center', rotation: 0 },
+        { id: 'el_t4', label: 'السعر', type: 'dynamic_field', dynamicField: 'price', xMm: 2, yMm: 24, wMm: 46, hMm: 5, fontFamily: 'Cairo', fontSizePt: 10, fontWeight: 'bold', color: '#0f172a', align: 'center', rotation: 0 },
+      ],
+    };
+    const tpl38: LabelTemplate = {
+      id: `tpl_38x25_${Date.now().toString(36)}`,
+      tenantId: currentTenant.id,
+      name: 'ملصق مزدوج 38×25 مم',
+      widthMm: 38,
+      heightMm: 25,
+      columns: 2,
+      rows: 1,
+      gapXMm: 2,
+      gapYMm: 2,
+      dpi: 203,
+      isDefault: false,
+      branchId: 'all',
+      categoryId: 'all',
+      updatedAt: now,
+      elements: [
+        { id: 'el_s1', label: 'اسم المنتج', type: 'dynamic_field', dynamicField: 'product_name', xMm: 1.5, yMm: 1.5, wMm: 35, hMm: 5.5, fontFamily: 'Cairo', fontSizePt: 8, fontWeight: 'bold', color: '#0f172a', align: 'center', rotation: 0 },
+        { id: 'el_s2', label: 'الباركود', type: 'barcode', dynamicField: 'barcode', barcodeFormat: 'CODE128', xMm: 2, yMm: 7.5, wMm: 34, hMm: 11.5, fontFamily: 'IBM Plex Mono', fontSizePt: 7, fontWeight: 'normal', color: '#0f172a', align: 'center', rotation: 0 },
+        { id: 'el_s3', label: 'السعر', type: 'dynamic_field', dynamicField: 'price', xMm: 1.5, yMm: 19, wMm: 35, hMm: 4.5, fontFamily: 'Cairo', fontSizePt: 9, fontWeight: 'bold', color: '#0f172a', align: 'center', rotation: 0 },
+      ],
+    };
+    upsertLabelTemplate(tpl50);
+    upsertLabelTemplate(tpl38, { silent: true });
+    setSelectedTemplateId(tpl50.id);
+    setSelectedElId(tpl50.elements[0].id);
+    setSubTab('designer');
+    notifyToast('success', 'تم إنشاء قوالب الباركود الافتراضية (50×30 مم و 38×25 مم).');
+  };
+
+  if (!activeTemplate) {
+    return (
+      <div className="space-y-4">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-center space-y-3">
+          <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+            نظام طباعة الملصقات والباركود
+          </h1>
+          <p className="text-xs text-slate-500 max-w-md mx-auto">
+            لا توجد قوالب ملصقات محفوظة لهذه الشركة بعد. يمكنك إنشاء القوالب الافتراضية الجاهزة (50×30 مم و 38×25 مم) أو إنشاء قالب بمقاس مخصص مباشرة.
+          </p>
+          {canDesignLabels && (
+            <button
+              type="button"
+              data-testid="create-default-label-templates-btn"
+              onClick={handleCreateDefaultLabelTemplates}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold"
+            >
+              <Plus className="w-4 h-4" />
+              <span>إنشاء القوالب الافتراضية</span>
+            </button>
+          )}
+        </div>
+        <SavedLabelTemplatesPanel
+          templates={labelTemplates}
+          tenantId={currentTenant.id}
+          activeTemplateId=""
+          canDesign={canDesignLabels}
+          previewContext={previewContext}
+          onEditTemplate={(tplId) => {
+            switchTemplate(tplId);
+            setSubTab('designer');
+          }}
+          onSetDefault={(tplId) => setDefaultLabelTemplate(tplId)}
+          onDeleteTemplate={(tplId) => deleteLabelTemplate(tplId)}
+          onCreateTemplate={(tpl) => {
+            upsertLabelTemplate(tpl);
+            setSelectedTemplateId(tpl.id);
+            setSelectedElId(tpl.elements[0]?.id || null);
+            setSubTab('designer');
+          }}
+        />
+      </div>
+    );
   }
 
   return (
     <div className="space-y-5">
+      {!hasRealProducts && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-2.5 text-xs font-semibold text-amber-900 dark:text-amber-200 flex items-center gap-2 no-print">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>لا توجد منتجات ذات تباينات حالياً — تعرض المعاينة بيانات تجريبية حتى تتم إضافة منتجات في الكتالوج.</span>
+        </div>
+      )}
       {/* Main Workspace (hidden during print preview modal printing) */}
       <div className={showPrintPreviewModal ? 'space-y-5 no-print' : 'space-y-5'}>
         {/* Header */}

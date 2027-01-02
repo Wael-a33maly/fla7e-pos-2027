@@ -847,6 +847,9 @@
 
   #a33maly-print-root .a33maly-isolated-thermal {
     page: auto !important;
+    width: 100% !important;
+    max-width: 80mm !important;
+    box-sizing: border-box !important;
     margin: 0 auto !important;
     border: none !important;
     border-radius: 0 !important;
@@ -855,6 +858,10 @@
     height: auto !important;
     overflow: visible !important;
     background: #ffffff !important;
+  }
+
+  #a33maly-print-root .a33maly-isolated-thermal[data-invoice-paper='thermal-58mm'] {
+    max-width: 58mm !important;
   }
 
   #a33maly-print-root .a33maly-isolated-sheet {
@@ -1005,6 +1012,23 @@
     overflow: visible !important;
   }
 
+  .invoice-print-thermal {
+    color: #000000 !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    font-weight: 700 !important;
+  }
+
+  .invoice-print-thermal * {
+    color: #000000 !important;
+    border-color: #000000 !important;
+    background-image: none !important;
+    box-shadow: none !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
   .invoice-print-letter-dotmatrix {
     max-width: 190mm !important;
     width: 100% !important;
@@ -1013,16 +1037,27 @@
     color: #000000 !important;
     font-family: 'Courier New', 'Lucida Console', monospace !important;
     font-size: 10.5pt !important;
+    font-weight: 700 !important;
     box-shadow: none !important;
     border-radius: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
   .invoice-print-letter-dotmatrix * {
     background: #ffffff !important;
     background-image: none !important;
     color: #000000 !important;
+    border-color: #000000 !important;
+    font-weight: 700 !important;
     box-shadow: none !important;
     font-family: 'Courier New', 'Lucida Console', monospace !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .invoice-print-letter-dotmatrix table {
+    table-layout: fixed !important;
   }
 
   .a33maly-print-copy-break {

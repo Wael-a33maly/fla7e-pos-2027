@@ -607,13 +607,39 @@ export async function exportStyledExcelFromLegacyCsv(
   });
 }
 
+export function exportPlainCsv(
+  filename: string,
+  headers: string[],
+  rows: (string | number | boolean | null | undefined)[][]
+): void {
+  const esc = (v: unknown) => {
+    const s = String(v ?? '');
+    if (/[",\r\n;]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+    return s;
+  };
+  const lines = [
+    headers.map(esc).join(','),
+    ...rows.map((r) => headers.map((_, i) => esc(r[i])).join(',')),
+  ];
+  const csvContent = '\uFEFF' + lines.join('\r\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const safeName = filename.toLowerCase().endsWith('.csv') ? filename : `${filename}.csv`;
+  downloadBlob(blob, safeName);
+}
+
 // ============================================================
 // Import Parser (.xlsx via ExcelJS + RFC-4180 .csv)
 // ============================================================
 
 function unwrapExcelCellValue(value: unknown): string | number | boolean {
   if (value === null || value === undefined) return '';
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+  if (typeof value === 'number') {
+    if (Number.isInteger(value) && Math.abs(value) >= 1e11 && Math.abs(value) < Number.MAX_SAFE_INTEGER) {
+      return value.toFixed(0);
+    }
+    return value;
+  }
+  if (typeof value === 'string' || typeof value === 'boolean') {
     return value;
   }
   if (value instanceof Date) {
@@ -634,8 +660,19 @@ function unwrapExcelCellValue(value: unknown): string | number | boolean {
   return String(value);
 }
 
+function detectCsvDelimiter(text: string): string {
+  const firstLine = text.split(/\r?\n/, 1)[0] || '';
+  const commas = (firstLine.match(/,/g) || []).length;
+  const semis = (firstLine.match(/;/g) || []).length;
+  const tabs = (firstLine.match(/\t/g) || []).length;
+  if (tabs > commas && tabs > semis) return '\t';
+  if (semis > commas) return ';';
+  return ',';
+}
+
 function parseCsvText(csvText: string): Record<string, unknown>[] {
   const text = csvText.replace(/^\uFEFF/, '');
+  const delimiter = detectCsvDelimiter(text);
   const matrix: string[][] = [];
   let row: string[] = [];
   let field = '';
@@ -656,7 +693,7 @@ function parseCsvText(csvText: string): Record<string, unknown>[] {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ',') {
+    } else if (ch === delimiter) {
       row.push(field);
       field = '';
     } else if (ch === '\r') {
@@ -700,9 +737,12 @@ function detectHeaderRowIndex(rows: (string | number | boolean)[][]): number {
     const joined = rows[i].map((c) => String(c ?? '').trim()).join(' ');
     if (
       joined.includes('اسم المنتج') ||
+      joined.includes('اسم الفئة') ||
       joined.includes('اسم المنطقة') ||
       joined.includes('رسوم التوصيل') ||
       joined.toLowerCase().includes('product name') ||
+      joined.toLowerCase().includes('category name') ||
+      joined.includes('المنتج') && joined.includes('الباركود') ||
       joined.includes('الاسم')
     ) {
       return i;

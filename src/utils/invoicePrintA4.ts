@@ -58,16 +58,44 @@ export function formatPageMarginCss(margins?: Partial<PrintPageMargins> | null):
   return `${t}mm ${r}mm ${b}mm ${l}mm`;
 }
 
+export function resolveEffectivePrintPreferences(
+  settings?: Partial<TenantSettings> | null
+): PrintPreferences {
+  if (settings?.printPreferences && typeof settings.printPreferences === 'object') {
+    const mergedRaw: Partial<PrintPreferences> = {
+      ...settings.printPreferences,
+      marginsMm: settings.printPreferences.marginsMm || settings.printMargins,
+    };
+    return sanitizePrintPreferences(mergedRaw);
+  }
+  const legacyCash: InvoicePrintModeOption =
+    settings?.defaultInvoicePaper === 'letter'
+      ? 'letter'
+      : settings?.defaultInvoicePaper === 'a4' || settings?.defaultPrintFormat === 'a4'
+      ? settings?.paperSize === 'letter'
+        ? 'letter'
+        : 'a4'
+      : 'thermal';
+  const legacySheet: SheetPrintModeOption =
+    settings?.paperSize === 'letter' || settings?.defaultInvoicePaper === 'letter'
+      ? 'letter'
+      : 'a4';
+  return sanitizePrintPreferences({
+    cash: legacyCash,
+    credit: legacySheet,
+    cash_collection: legacySheet,
+    marginsMm: settings?.printMargins || DEFAULT_PRINT_PREFERENCES.marginsMm,
+  });
+}
+
 export function resolvePreferredPrintMode(
   invoice: Invoice | null | undefined,
   settings?: Partial<TenantSettings> | null,
   overrideMode?: InvoicePrintModeOption | null
 ): InvoicePrintModeOption {
-  const prefs = sanitizePrintPreferences(settings?.printPreferences);
+  const prefs = resolveEffectivePrintPreferences(settings);
   const cat = invoice ? resolveInvoiceCategoryForSheet(invoice) : 'cash';
-  const mandatorySheet = cat === 'credit' || cat === 'cash_collection';
   if (overrideMode) {
-    if (mandatorySheet && overrideMode === 'thermal') return prefs[cat];
     return overrideMode;
   }
   if (cat === 'credit') return prefs.credit;
@@ -151,16 +179,11 @@ export function resolveInitialInvoicePaper(params: {
   tenant: Tenant;
 }): DefaultInvoicePaperOption {
   const { invoice, tenant } = params;
+  const prefs = resolveEffectivePrintPreferences(tenant.settings);
   const settingsDefault: DefaultInvoicePaperOption =
-    tenant.settings?.defaultInvoicePaper ||
-    (tenant.settings?.defaultPrintFormat === 'a4'
-      ? tenant.settings?.paperSize === 'letter'
-        ? 'letter'
-        : 'a4'
-      : 'thermal');
+    prefs.cash === 'dot_matrix' ? 'letter' : prefs.cash;
 
   if (invoice) {
-    const prefs = sanitizePrintPreferences(tenant.settings?.printPreferences);
     const cat = resolveInvoiceCategoryForSheet(invoice);
     if (cat === 'credit' || cat === 'cash_collection') {
       const mode = prefs[cat];
@@ -172,12 +195,14 @@ export function resolveInitialInvoicePaper(params: {
     if (invoice.printFormat === 'a4') {
       return tenant.settings?.paperSize === 'letter' ? 'letter' : 'a4';
     }
+    return settingsDefault;
   }
   return getRememberedInvoicePaper(tenant.id, settingsDefault);
 }
 
-function buildDeterministicBarcodeSvg(code: string): string {
+function buildDeterministicBarcodeSvg(code: string, color = '#0f172a'): string {
   const safeText = escapeHtml(code);
+  const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : '#0f172a';
   const clean = String(code || '000000');
   const bars: string[] = [];
   let x = 4;
@@ -186,7 +211,7 @@ function buildDeterministicBarcodeSvg(code: string): string {
     for (let b = 0; b < 4; b += 1) {
       const w = ((ch >> b) & 1) === 1 ? 2.4 : 1.2;
       if (b % 2 === 0) {
-        bars.push(`<rect x="${x.toFixed(1)}" y="2" width="${w.toFixed(1)}" height="28" fill="#0f172a" />`);
+        bars.push(`<rect x="${x.toFixed(1)}" y="2" width="${w.toFixed(1)}" height="28" fill="${safeColor}" />`);
       }
       x += w + 1.1;
     }
@@ -194,7 +219,7 @@ function buildDeterministicBarcodeSvg(code: string): string {
   const width = Math.max(120, Math.ceil(x + 6));
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} 44" width="${Math.min(220, width)}" height="44" role="img" aria-label="${safeText}">
     ${bars.join('')}
-    <text x="${(width / 2).toFixed(1)}" y="41" text-anchor="middle" font-family="monospace" font-size="9" fill="#0f172a">${safeText}</text>
+    <text x="${(width / 2).toFixed(1)}" y="41" text-anchor="middle" font-family="monospace" font-size="9" fill="${safeColor}">${safeText}</text>
   </svg>`;
 }
 
@@ -446,7 +471,7 @@ export function buildInvoicePrintHtml(
 ): string {
   const copies = Math.max(1, Math.min(10, Math.round(options.copies ?? options.tenant.settings?.invoicePrintCopies ?? 1)));
   const marginCss = formatPageMarginCss(
-    options.marginsMm || sanitizePrintPreferences(options.tenant.settings?.printPreferences).marginsMm
+    options.marginsMm || resolveEffectivePrintPreferences(options.tenant.settings).marginsMm
   );
   const pageRule = paper === 'letter'
     ? `@page { size: letter portrait; margin: ${marginCss}; }`
@@ -568,10 +593,16 @@ function renderDotMatrixBodyHtml(
       ? 'فاتورة نقدية تحت التحصيل'
       : 'فاتورة مبيعات نقدية (مدفوع)';
 
+  const totalPaid = (invoice.payments || []).reduce((acc, p) => acc + Number(p.amount || 0), 0);
+  const changeAmount =
+    category === 'cash' && totalPaid > invoice.netTotal
+      ? Number((totalPaid - invoice.netTotal).toFixed(decimals))
+      : 0;
   const collectedAmount = Number(
     invoice.collectedAmount ?? (category === 'cash' ? invoice.netTotal : 0)
   );
   const remainingAmount = Math.max(0, Number((invoice.netTotal - collectedAmount).toFixed(decimals)));
+  const deliveryFee = Number(invoice.deliveryFee || 0);
   const repDisplay =
     options.salesRepName ||
     invoice.salesRepName ||
@@ -579,23 +610,47 @@ function renderDotMatrixBodyHtml(
     invoice.deliveryDriverName ||
     '—';
 
+  const includeLogo =
+    typeof options.includeLogo === 'boolean'
+      ? options.includeLogo
+      : tenant.settings?.invoicePrintLogo ?? true;
+  const rawLogoSrc = tenant.settings?.logoDataUrl || '';
+  const logoSrc =
+    includeLogo && (rawLogoSrc.startsWith('data:image/') || rawLogoSrc.startsWith('/'))
+      ? escapeHtml(rawLogoSrc)
+      : '';
+
   const branchLine = branch?.name ? ` - فرع: ${escapeHtml(branch.name)}` : '';
+  const addressLine = escapeHtml(branch?.address || tenant.settings?.companyAddress || '');
   const phoneLine = escapeHtml(branch?.phone || tenant.settings?.companyPhone || '');
   const taxNo = escapeHtml(tenant.settings?.companyTaxNumber || '');
+  const crNo = escapeHtml(tenant.settings?.companyCommercialReg || '');
+  const warehouseLine = escapeHtml(invoice.warehouseName || '');
+  const termsText = escapeHtml(options.termsText ?? '');
   const footerText = escapeHtml(
     options.footerText ?? tenant.settings?.receiptFooter ?? 'شكراً لتعاملكم معنا'
+  );
+  const companyEn = escapeHtml(tenant.settings?.companyNameEn || '');
+  const companyEmail = escapeHtml(tenant.settings?.companyEmail || '');
+  const arabicTafqeet = escapeHtml(
+    numberToArabicTafqeet(invoice.netTotal, tenant.settings?.currency || 'د.ك', decimals)
+  );
+  const paymentsLine = escapeHtml(
+    (invoice.payments || [])
+      .map((p) => `${p.methodName}: ${fmtNum(p.amount)}`)
+      .join(' + ') || (category === 'credit' ? 'آجل' : 'نقدي')
   );
 
   const itemRows = (invoice.items || [])
     .map(
       (item, idx) => `
       <tr>
-        <td style="width:7%;text-align:center;">${idx + 1}</td>
-        <td style="width:45%;text-align:right;">${escapeHtml(item.productName)}${
+        <td style="width:7%;text-align:center;"><strong>${idx + 1}</strong></td>
+        <td style="width:45%;text-align:right;"><strong>${escapeHtml(item.productName)}</strong>${
           item.variantName ? ` (${escapeHtml(item.variantName)})` : ''
-        }</td>
+        }${item.barcode ? `<br/><span style="font-size:9.5pt;">${escapeHtml(item.barcode)}</span>` : ''}</td>
         <td style="width:12%;text-align:center;">${escapeHtml(item.unitName || 'قطعة')}</td>
-        <td style="width:10%;text-align:center;">${Number(item.qty || 0)}</td>
+        <td style="width:10%;text-align:center;"><strong>${Number(item.qty || 0)}</strong></td>
         <td style="width:13%;text-align:left;">${fmtNum(item.unitPrice)}</td>
         <td style="width:13%;text-align:left;"><strong>${fmtNum(item.lineTotal)}</strong></td>
       </tr>`
@@ -616,24 +671,64 @@ function renderDotMatrixBodyHtml(
           <td><strong>توقيع المستلم:</strong> _____________</td>
         </tr>`
       : `<tr>
-          <td colspan="3"><strong>حالة الدفع:</strong> مدفوع بالكامل (${escapeHtml(
-            (invoice.payments || []).map((p) => `${p.methodName}: ${fmtNum(p.amount)}`).join(' + ') || 'نقدي'
-          )})</td>
+          <td colspan="3"><strong>حالة الدفع:</strong> مدفوع بالكامل (${paymentsLine})${
+            changeAmount > 0 ? ` | <strong>الباقي للعميل:</strong> ${fmtMoney(changeAmount)}` : ''
+          }</td>
         </tr>`;
+
+  const hasDeliveryStrip = Boolean(
+    invoice.onlineOrderNumber || invoice.deliveryDriverName || invoice.deliveryZoneName
+  );
+  const deliveryStripRow = hasDeliveryStrip
+    ? `<tr>
+        <td><strong>طلب التوصيل:</strong> ${escapeHtml(invoice.onlineOrderNumber || '—')}</td>
+        <td><strong>السائق:</strong> ${escapeHtml(invoice.deliveryDriverName || '—')}</td>
+        <td><strong>المنطقة:</strong> ${escapeHtml(invoice.deliveryZoneName || '—')}</td>
+      </tr>`
+    : '';
+
+  const customerBalanceCell =
+    typeof options.customerBalance === 'number'
+      ? ` | <strong>الرصيد:</strong> ${fmtMoney(options.customerBalance)}`
+      : '';
+
+  const notesRow =
+    invoice.invoiceNotes?.trim()
+      ? `<tr><td colspan="3"><strong>ملاحظات:</strong> ${escapeHtml(invoice.invoiceNotes)}</td></tr>`
+      : '';
+
+  const termsRow = termsText
+    ? `<tr><td colspan="3" style="font-size:9.5pt;"><strong>الشروط والأحكام:</strong> ${termsText}</td></tr>`
+    : '';
+
+  const logoCellHtml = logoSrc
+    ? `<td style="width:18%;text-align:center;vertical-align:middle;"><img src="${logoSrc}" alt="${escapeHtml(
+        tenant.name
+      )}" style="width:58px;height:58px;object-fit:contain;border:1.5px solid #000000;padding:2px;background:#ffffff;filter:grayscale(100%) contrast(170%);" /></td>`
+    : '';
 
   return `
     <section class="invoice-print-letter-dotmatrix" data-invoice-paper="letter" data-dot-matrix="true">
       <table class="dm-table dm-header">
         <tbody>
           <tr>
-            <td style="width:65%;text-align:right;"><strong>${escapeHtml(tenant.name)}</strong>${branchLine}</td>
-            <td style="width:35%;text-align:left;" dir="ltr">${phoneLine ? `Tel: ${phoneLine}` : ''} ${taxNo ? `| VAT: ${taxNo}` : ''}</td>
+            <td style="width:${logoSrc ? '47%' : '65%'};text-align:right;font-size:12pt;"><strong>${escapeHtml(tenant.name)}</strong>${branchLine}${
+              companyEn ? `<br/><span dir="ltr" style="font-size:9.5pt;">${companyEn}</span>` : ''
+            }${
+              addressLine ? `<br/><span style="font-size:9.5pt;">${addressLine}</span>` : ''
+            }</td>
+            ${logoCellHtml}
+            <td style="width:35%;text-align:left;font-size:9.5pt;" dir="ltr">${phoneLine ? `Tel: ${phoneLine}` : ''}${
+              companyEmail ? `<br/>${companyEmail}` : ''
+            }${
+              taxNo ? `<br/>VAT: ${taxNo}` : ''
+            }${crNo ? `<br/>CR: ${crNo}` : ''}</td>
           </tr>
           <tr>
-            <td style="text-align:right;"><strong>${escapeHtml(docTypeLabel)}</strong></td>
-            <td style="text-align:left;"><strong># ${escapeHtml(invoice.invoiceNumber)}</strong> | ${escapeHtml(
+            <td colspan="${logoSrc ? 2 : 1}" style="text-align:right;border-top:2px solid #000000;font-size:12pt;"><strong>${escapeHtml(docTypeLabel)}</strong></td>
+            <td style="text-align:left;border-top:2px solid #000000;"><strong># ${escapeHtml(invoice.invoiceNumber)}</strong><br/>${escapeHtml(
               invoice.invoiceDate || formatDateTimeEn(invoice.createdAt)
-            )}</td>
+            )}${warehouseLine ? `<br/>المخزن: ${warehouseLine}` : ''}</td>
           </tr>
         </tbody>
       </table>
@@ -641,23 +736,26 @@ function renderDotMatrixBodyHtml(
       <table class="dm-table dm-meta">
         <tbody>
           <tr>
-            <td style="width:45%;"><strong>العميل:</strong> ${escapeHtml(invoice.customerName || customer?.name || 'عميل نقدي')}</td>
+            <td style="width:45%;"><strong>العميل:</strong> ${escapeHtml(invoice.customerName || customer?.name || 'عميل نقدي')}${customerBalanceCell}</td>
             <td style="width:30%;"><strong>هاتف:</strong> <span dir="ltr">${escapeHtml(customer?.phone || '—')}</span></td>
             <td style="width:25%;"><strong>الكاشير:</strong> ${escapeHtml(invoice.userName)}</td>
           </tr>
+          ${customer?.address ? `<tr><td colspan="3"><strong>العنوان:</strong> ${escapeHtml(customer.address)}</td></tr>` : ''}
+          ${deliveryStripRow}
           ${categoryDetailRows}
+          ${notesRow}
         </tbody>
       </table>
 
       <table class="dm-table dm-items">
         <thead>
           <tr>
-            <th style="width:7%;text-align:center;">#</th>
-            <th style="width:45%;text-align:right;">الصنف</th>
-            <th style="width:12%;text-align:center;">الوحدة</th>
-            <th style="width:10%;text-align:center;">الكمية</th>
-            <th style="width:13%;text-align:left;">السعر</th>
-            <th style="width:13%;text-align:left;">الإجمالي</th>
+            <th style="width:7%;text-align:center;border-bottom:2px solid #000000;">#</th>
+            <th style="width:45%;text-align:right;border-bottom:2px solid #000000;">الصنف</th>
+            <th style="width:12%;text-align:center;border-bottom:2px solid #000000;">الوحدة</th>
+            <th style="width:10%;text-align:center;border-bottom:2px solid #000000;">الكمية</th>
+            <th style="width:13%;text-align:left;border-bottom:2px solid #000000;">السعر</th>
+            <th style="width:13%;text-align:left;border-bottom:2px solid #000000;">الإجمالي</th>
           </tr>
         </thead>
         <tbody>
@@ -668,19 +766,29 @@ function renderDotMatrixBodyHtml(
       <table class="dm-table dm-totals">
         <tbody>
           <tr>
-            <td style="width:25%;">المجموع: ${fmtNum(invoice.subtotal)}</td>
-            <td style="width:25%;">الخصم: ${fmtNum(invoice.discount)}</td>
-            <td style="width:25%;">الضريبة: ${fmtNum(invoice.tax)}</td>
-            <td style="width:25%;text-align:left;"><strong>الصافي: ${fmtMoney(invoice.netTotal)}</strong></td>
+            <td style="width:${deliveryFee > 0 ? '20%' : '25%'};"><strong>المجموع:</strong> ${fmtNum(invoice.subtotal)}</td>
+            <td style="width:${deliveryFee > 0 ? '18%' : '25%'};"><strong>الخصم:</strong> ${fmtNum(invoice.discount)}</td>
+            ${deliveryFee > 0 ? `<td style="width:19%;"><strong>التوصيل:</strong> ${fmtNum(deliveryFee)}</td>` : ''}
+            <td style="width:${deliveryFee > 0 ? '18%' : '25%'};"><strong>الضريبة:</strong> ${fmtNum(invoice.tax)}</td>
+            <td style="width:25%;text-align:left;font-size:12pt;border:2px solid #000000;"><strong>الصافي: ${fmtMoney(invoice.netTotal)}</strong></td>
+          </tr>
+          <tr>
+            <td colspan="${deliveryFee > 0 ? 5 : 4}" style="text-align:right;"><strong>المبلغ كتابةً:</strong> ${arabicTafqeet}</td>
           </tr>
         </tbody>
       </table>
 
       <table class="dm-table dm-footer">
         <tbody>
+          ${termsRow}
           <tr>
-            <td style="width:65%;text-align:right;">${footerText}</td>
-            <td style="width:35%;text-align:left;">التوقيع / الختم: _________________</td>
+            <td style="width:33%;text-align:center;padding-top:10px;"><strong>البائع / أمين الصندوق</strong><br/>_______________</td>
+            <td style="width:34%;text-align:center;padding-top:10px;"><strong>المندوب / المراجع</strong><br/>_______________</td>
+            <td style="width:33%;text-align:center;padding-top:10px;"><strong>المستلم / الختم</strong><br/>_______________</td>
+          </tr>
+          <tr>
+            <td style="text-align:right;">${buildDeterministicBarcodeSvg(invoice.invoiceNumber, '#000000')}</td>
+            <td colspan="2" style="text-align:center;"><strong>${footerText}</strong></td>
           </tr>
         </tbody>
       </table>
@@ -701,7 +809,7 @@ export function renderInvoiceLetterDotMatrix(
   ).join('<div class="copy-break"></div>');
 
   const marginCss = formatPageMarginCss(
-    options.marginsMm || sanitizePrintPreferences(options.tenant.settings?.printPreferences).marginsMm
+    options.marginsMm || resolveEffectivePrintPreferences(options.tenant.settings).marginsMm
   );
   return `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
@@ -710,7 +818,7 @@ export function renderInvoiceLetterDotMatrix(
   <title>${escapeHtml(invoice.invoiceNumber)} — Dot-Matrix Letter</title>
   <style>
     @page { size: letter portrait; margin: ${marginCss}; }
-    * { box-sizing: border-box; box-shadow: none !important; text-shadow: none !important; }
+    * { box-sizing: border-box; box-shadow: none !important; text-shadow: none !important; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     body {
       margin: 0;
       padding: 0;
@@ -718,7 +826,8 @@ export function renderInvoiceLetterDotMatrix(
       color: #000000;
       font-family: 'Courier New', 'Lucida Console', monospace;
       font-size: 10.5pt;
-      line-height: 1.35;
+      font-weight: 700;
+      line-height: 1.4;
       direction: rtl;
     }
     .invoice-print-letter-dotmatrix {
@@ -730,23 +839,26 @@ export function renderInvoiceLetterDotMatrix(
       color: #000000;
       font-family: 'Courier New', 'Lucida Console', monospace;
       font-size: 10.5pt;
+      font-weight: 700;
     }
     .dm-table {
       width: 100%;
       table-layout: fixed;
       border-collapse: collapse;
-      margin-bottom: 4px;
+      margin-bottom: 5px;
       background: #ffffff;
       color: #000000;
+      border: 1.5px solid #000000;
     }
     .dm-table th,
     .dm-table td {
-      border: 1px solid #000000;
-      padding: 3px 5px;
+      border: 1.5px solid #000000;
+      padding: 4px 6px;
       background: #ffffff;
       color: #000000;
       font-family: 'Courier New', 'Lucida Console', monospace;
-      font-size: 10pt;
+      font-size: 10.5pt;
+      font-weight: 700;
       word-wrap: break-word;
     }
     .dm-table thead { display: table-header-group; }

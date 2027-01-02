@@ -365,9 +365,25 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       branch_ids_json TEXT NOT NULL,
       warehouse_ids_json TEXT NULL,
       variants_json LONGTEXT NOT NULL,
+      is_stockable TINYINT(1) NOT NULL DEFAULT 1,
       active TINYINT(1) NOT NULL DEFAULT 1,
       INDEX idx_products_tenant (tenant_id),
       INDEX idx_products_cat (category_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+    `CREATE TABLE IF NOT EXISTS \`${p}variant_units\` (
+      id VARCHAR(120) NOT NULL PRIMARY KEY,
+      variant_id VARCHAR(120) NOT NULL,
+      unit_id VARCHAR(80) NOT NULL,
+      conversion_factor DECIMAL(18,6) NOT NULL,
+      price_override DECIMAL(18,4) NULL,
+      barcode VARCHAR(128) NULL,
+      is_base TINYINT(1) NOT NULL DEFAULT 0,
+      is_active TINYINT(1) NOT NULL DEFAULT 1,
+      sort_order INT NOT NULL DEFAULT 0,
+      UNIQUE KEY uq_variant_units_var_unit (variant_id, unit_id),
+      INDEX idx_variant_units_barcode (barcode),
+      INDEX idx_variant_units_var_active (variant_id, is_active)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
     `CREATE TABLE IF NOT EXISTS \`${p}payment_methods\` (
@@ -665,9 +681,12 @@ function getCreateTableStatements(rawPrefix?: string): string[] {
       name VARCHAR(255) NOT NULL,
       prefix VARCHAR(32) NOT NULL,
       token_preview VARCHAR(120) NOT NULL,
+      key_hash VARCHAR(128) NULL,
       scopes_json TEXT NOT NULL,
+      rate_limit_per_min INT NOT NULL DEFAULT 60,
       last_used_at VARCHAR(40) NULL,
       revoked TINYINT(1) NOT NULL DEFAULT 0,
+      revoked_at VARCHAR(40) NULL,
       created_at VARCHAR(40) NOT NULL,
       INDEX idx_apikeys_tenant (tenant_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
@@ -1145,6 +1164,7 @@ export async function ensureMysqlSchema(
   );
 
   await ensureColumn(connOrPool, `${p}products`, 'warehouse_ids_json', 'warehouse_ids_json TEXT NULL');
+  await ensureColumn(connOrPool, `${p}products`, 'is_stockable', 'is_stockable TINYINT(1) NOT NULL DEFAULT 1');
   await ensureColumn(connOrPool, `${p}invoices`, 'warehouse_id', 'warehouse_id VARCHAR(80) NULL');
   await ensureColumn(connOrPool, `${p}invoices`, 'warehouse_name', 'warehouse_name VARCHAR(255) NULL');
   await ensureColumn(connOrPool, `${p}purchases`, 'warehouse_id', 'warehouse_id VARCHAR(80) NULL');
@@ -1158,6 +1178,11 @@ export async function ensureMysqlSchema(
   await ensureColumn(connOrPool, `${p}store_orders`, 'driver_id', 'driver_id VARCHAR(100) NULL');
   await ensureColumn(connOrPool, `${p}store_orders`, 'linked_invoice_id', 'linked_invoice_id VARCHAR(100) NULL');
   await ensureColumn(connOrPool, `${p}store_orders`, 'linked_shift_id', 'linked_shift_id VARCHAR(100) NULL');
+
+  // P8-3: Server-side API key hash, rate-limit, and revocation timestamp
+  await ensureColumn(connOrPool, `${p}api_keys`, 'key_hash', 'key_hash VARCHAR(128) NULL');
+  await ensureColumn(connOrPool, `${p}api_keys`, 'rate_limit_per_min', 'rate_limit_per_min INT NOT NULL DEFAULT 60');
+  await ensureColumn(connOrPool, `${p}api_keys`, 'revoked_at', 'revoked_at VARCHAR(40) NULL');
   await ensureColumn(connOrPool, `${p}store_orders`, 'driver_settled_at', 'driver_settled_at VARCHAR(40) NULL');
   await ensureColumn(connOrPool, `${p}store_delivery_zones`, 'governorate', 'governorate VARCHAR(120) NULL');
   await ensureColumn(connOrPool, `${p}store_delivery_zones`, 'district', 'district VARCHAR(120) NULL');
@@ -1319,6 +1344,7 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       productBatchRows,
       serialRecordRows,
       invoiceSeqRows,
+      variantUnitRows,
     ] = await Promise.all([
       queryRows('branches'),
       queryRows('warehouses'),
@@ -1361,6 +1387,7 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
       queryRows('product_batches'),
       queryRows('serial_records'),
       queryRows('invoice_number_sequences'),
+      queryRows('variant_units'),
     ]);
 
     const coaByTenant = new Map<string, ChartAccountNode[]>();
@@ -1487,20 +1514,51 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
         name: String(u.name),
         shortName: String(u.short_name),
       })),
-      products: prodRows.map((pr) => ({
-        id: String(pr.id),
-        tenantId: String(pr.tenant_id),
-        categoryId: String(pr.category_id),
-        name: String(pr.name),
-        nameEn: pr.name_en ? String(pr.name_en) : undefined,
-        imageUrl: pr.image_url ? String(pr.image_url) : undefined,
-        branchIds: safeParseJson<string[]>(String(pr.branch_ids_json || '[]'), []),
-        warehouseIds: pr.warehouse_ids_json
-          ? safeParseJson<string[]>(String(pr.warehouse_ids_json), [])
-          : undefined,
-        variants: safeParseJson<Product['variants']>(String(pr.variants_json || '[]'), []),
-        active: Boolean(pr.active),
-      })),
+      products: (() => {
+        const vuByVariant = new Map<string, NonNullable<Product['variants'][number]['variantUnits']>>();
+        for (const r of variantUnitRows) {
+          const vid = String(r.variant_id || '');
+          if (!vid) continue;
+          const list = vuByVariant.get(vid) || [];
+          list.push({
+            id: String(r.id),
+            variantId: vid,
+            unitId: String(r.unit_id),
+            conversionFactor: Number(r.conversion_factor || 1),
+            priceOverride: r.price_override === null || r.price_override === undefined ? null : Number(r.price_override),
+            barcode: r.barcode ? String(r.barcode) : null,
+            isBase: Boolean(r.is_base),
+            isActive: r.is_active === undefined || r.is_active === null ? true : Boolean(r.is_active),
+            sortOrder: Number(r.sort_order || 0),
+          });
+          vuByVariant.set(vid, list);
+        }
+        return prodRows.map((pr) => {
+          const parsedVariants = safeParseJson<Product['variants']>(String(pr.variants_json || '[]'), []);
+          const variantsWithUnits = parsedVariants.map((v) => {
+            const dbUnits = vuByVariant.get(v.id);
+            if (dbUnits && dbUnits.length > 0) {
+              return { ...v, variantUnits: dbUnits };
+            }
+            return v;
+          });
+          return {
+            id: String(pr.id),
+            tenantId: String(pr.tenant_id),
+            categoryId: String(pr.category_id),
+            name: String(pr.name),
+            nameEn: pr.name_en ? String(pr.name_en) : undefined,
+            imageUrl: pr.image_url ? String(pr.image_url) : undefined,
+            branchIds: safeParseJson<string[]>(String(pr.branch_ids_json || '[]'), []),
+            warehouseIds: pr.warehouse_ids_json
+              ? safeParseJson<string[]>(String(pr.warehouse_ids_json), [])
+              : undefined,
+            variants: variantsWithUnits,
+            isStockable: pr.is_stockable === undefined || pr.is_stockable === null ? true : Boolean(pr.is_stockable),
+            active: Boolean(pr.active),
+          };
+        });
+      })(),
       paymentMethods: pmRows.map((pm) => ({
         id: String(pm.id),
         tenantId: String(pm.tenant_id),
@@ -1740,9 +1798,13 @@ async function reconstructStorePayloadFromTables(pool: Pool, p: string): Promise
         name: String(k.name),
         prefix: String(k.prefix),
         tokenPreview: String(k.token_preview),
+        ...(k.key_hash ? { keyHash: String(k.key_hash) } : {}),
         scopes: safeParseJson(String(k.scopes_json || '[]'), []),
+        rateLimitPerMin: Number(k.rate_limit_per_min || 60),
         lastUsedAt: k.last_used_at ? String(k.last_used_at) : null,
+        active: !Boolean(k.revoked),
         revoked: Boolean(k.revoked),
+        revokedAt: k.revoked_at ? String(k.revoked_at) : null,
         createdAt: String(k.created_at),
       })),
       webhooks: webhookRows.map((w) => ({
@@ -2087,7 +2149,7 @@ export async function saveStateToMysql(
     await upsertChunks(
       conn,
       `${p}products`,
-      ['id', 'tenant_id', 'category_id', 'name', 'name_en', 'image_url', 'branch_ids_json', 'warehouse_ids_json', 'variants_json', 'active'],
+      ['id', 'tenant_id', 'category_id', 'name', 'name_en', 'image_url', 'branch_ids_json', 'warehouse_ids_json', 'variants_json', 'is_stockable', 'active'],
       snapshot.products.map((pr) => [
         pr.id,
         pr.tenantId,
@@ -2098,6 +2160,7 @@ export async function saveStateToMysql(
         JSON.stringify(pr.branchIds || []),
         pr.warehouseIds ? JSON.stringify(pr.warehouseIds) : null,
         JSON.stringify(pr.variants || []),
+        pr.isStockable !== false ? 1 : 0,
         pr.active ? 1 : 0,
       ]),
       [
@@ -2109,10 +2172,54 @@ export async function saveStateToMysql(
         'branch_ids_json = VALUES(branch_ids_json)',
         'warehouse_ids_json = VALUES(warehouse_ids_json)',
         'variants_json = VALUES(variants_json)',
+        'is_stockable = VALUES(is_stockable)',
         'active = VALUES(active)',
       ]
     );
     await pruneMissingBySinglePk(conn, `${p}products`, 'id', snapshot.products.map((pr) => pr.id));
+
+    // 7b. Variant Units (kept empty when multi-unit is disabled and no variants define units)
+    const variantUnitTuples: Array<Array<string | number | null>> = [];
+    const variantUnitIds: string[] = [];
+    for (const pr of snapshot.products) {
+      for (const v of pr.variants || []) {
+        if (!Array.isArray(v.variantUnits) || v.variantUnits.length === 0) continue;
+        for (const vu of v.variantUnits) {
+          if (!vu?.id || !vu?.unitId) continue;
+          variantUnitIds.push(vu.id);
+          variantUnitTuples.push([
+            vu.id,
+            v.id,
+            vu.unitId,
+            Number(vu.conversionFactor || 1),
+            vu.priceOverride === null || vu.priceOverride === undefined ? null : Number(vu.priceOverride),
+            vu.barcode ? String(vu.barcode) : null,
+            vu.isBase ? 1 : 0,
+            vu.isActive !== false ? 1 : 0,
+            Number(vu.sortOrder || 0),
+          ]);
+        }
+      }
+    }
+    if (variantUnitTuples.length > 0) {
+      await upsertChunks(
+        conn,
+        `${p}variant_units`,
+        ['id', 'variant_id', 'unit_id', 'conversion_factor', 'price_override', 'barcode', 'is_base', 'is_active', 'sort_order'],
+        variantUnitTuples,
+        [
+          'variant_id = VALUES(variant_id)',
+          'unit_id = VALUES(unit_id)',
+          'conversion_factor = VALUES(conversion_factor)',
+          'price_override = VALUES(price_override)',
+          'barcode = VALUES(barcode)',
+          'is_base = VALUES(is_base)',
+          'is_active = VALUES(is_active)',
+          'sort_order = VALUES(sort_order)',
+        ]
+      );
+      await pruneMissingBySinglePk(conn, `${p}variant_units`, 'id', variantUnitIds);
+    }
 
     // 8. Payment Methods
     await upsertChunks(
@@ -2850,19 +2957,43 @@ export async function saveStateToMysql(
     await upsertChunks(
       conn,
       `${p}api_keys`,
-      ['id', 'tenant_id', 'name', 'prefix', 'token_preview', 'scopes_json', 'last_used_at', 'revoked', 'created_at'],
+      [
+        'id',
+        'tenant_id',
+        'name',
+        'prefix',
+        'token_preview',
+        'key_hash',
+        'scopes_json',
+        'rate_limit_per_min',
+        'last_used_at',
+        'revoked',
+        'revoked_at',
+        'created_at',
+      ],
       snapshot.apiKeys.map((k) => [
         k.id,
         k.tenantId,
         k.name,
         k.prefix,
         k.tokenPreview,
+        k.keyHash ?? null,
         JSON.stringify(k.scopes || []),
+        Number(k.rateLimitPerMin || 60),
         k.lastUsedAt ?? null,
-        k.revoked ? 1 : 0,
+        k.revoked || k.active === false ? 1 : 0,
+        k.revokedAt ?? null,
         k.createdAt,
       ]),
-      ['name = VALUES(name)', 'scopes_json = VALUES(scopes_json)', 'last_used_at = VALUES(last_used_at)', 'revoked = VALUES(revoked)']
+      [
+        'name = VALUES(name)',
+        'key_hash = VALUES(key_hash)',
+        'scopes_json = VALUES(scopes_json)',
+        'rate_limit_per_min = VALUES(rate_limit_per_min)',
+        'last_used_at = VALUES(last_used_at)',
+        'revoked = VALUES(revoked)',
+        'revoked_at = VALUES(revoked_at)',
+      ]
     );
     await pruneMissingBySinglePk(conn, `${p}api_keys`, 'id', snapshot.apiKeys.map((k) => k.id));
 

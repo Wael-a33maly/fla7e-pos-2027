@@ -45,33 +45,11 @@ function listFilesRecursive(dirPath, baseDir = dirPath) {
   return out.sort();
 }
 
-function verifyEnvKeysPresent(envPath) {
-  if (!fs.existsSync(envPath)) {
-    throw new Error('Missing local .env file — cannot build production release package.');
-  }
-  const content = fs.readFileSync(envPath, 'utf8');
-  const required = [
-    'APP_ENCRYPTION_KEY',
-    'VAPID_PUBLIC_KEY',
-    'VAPID_PRIVATE_KEY',
-    'ALLOW_RUNTIME_BUILD',
-    'NODE_ENV',
-  ];
-  const missing = required.filter((k) => {
-    const m = content.match(new RegExp(`^${k}=(.+)$`, 'm'));
-    return !m || !m[1].replace(/^["']|["']$/g, '').trim();
-  });
-  if (missing.length > 0) {
-    throw new Error(`Local .env missing required keys: ${missing.join(', ')}`);
-  }
-}
-
 function main() {
   const distDir = path.join(ROOT, 'dist');
   const serverJs = path.join(ROOT, 'server.js');
   const appJs = path.join(ROOT, 'app.js');
   const publicDir = path.join(ROOT, 'public');
-  const envPath = path.join(ROOT, '.env');
   const envExamplePath = path.join(ROOT, '.env.example');
   const checklistPath = path.join(ROOT, 'docs', 'deploy-checklist.md');
   const pkgPath = path.join(ROOT, 'package.json');
@@ -85,7 +63,6 @@ function main() {
     console.log('server.js missing — running npm run build:server...');
     execSync('npm run build:server', { cwd: ROOT, stdio: 'inherit' });
   }
-  verifyEnvKeysPresent(envPath);
 
   const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hostinger-release-'));
   try {
@@ -97,21 +74,26 @@ function main() {
     if (fs.existsSync(lockPath)) {
       fs.copyFileSync(lockPath, path.join(stageDir, 'package-lock.json'));
     }
-    fs.copyFileSync(envPath, path.join(stageDir, '.env'));
+    // IMPORTANT: Never copy local .env, data/, or backups/ into the release archive.
+    // Overwriting production .env or data/ wipes DB credentials & INSTALLED="true", causing the Setup Wizard to restart.
     fs.copyFileSync(envExamplePath, path.join(stageDir, '.env.example'));
     fs.mkdirSync(path.join(stageDir, 'docs'), { recursive: true });
     fs.copyFileSync(checklistPath, path.join(stageDir, 'docs', 'deploy-checklist.md'));
 
-    // Guardrail: verify forbidden paths did not slip in
+    // Guardrail: verify forbidden paths (including secrets, .env, runtime data, and backups) did not slip in
     const allFiles = listFilesRecursive(stageDir);
     const forbidden = allFiles.filter(
       (f) =>
+        f === '.env' ||
+        (f.startsWith('.env.') && f !== '.env.example') ||
+        f.startsWith('data/') ||
+        f.startsWith('backups/') ||
         f.startsWith('node_modules/') ||
         f.startsWith('tests/') ||
         f.startsWith('load-tests/') ||
         f.startsWith('.git/') ||
         /\.test\./i.test(f) ||
-        /^data\/.*\.secret$/i.test(f)
+        /\.secret$/i.test(f)
     );
     if (forbidden.length > 0) {
       throw new Error(`Forbidden files leaked into release stage: ${forbidden.join(', ')}`);

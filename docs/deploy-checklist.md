@@ -7,6 +7,7 @@
 
 2. **رفع الحزمة وفك الضغط**
    - ارفع ملف `deploy/hostinger-release-<timestamp>.tar.gz` إلى مجلد النطاق الفرعي وفك الضغط.
+   - الحزمة **لا تحتوي** `.env` ولا `data/` ولا `backups/` لحماية بياناتك وإعدادات قاعدة البيانات الحالية عند التحديث (لا تحذف `.env` أو مجلد `data/` على السيرفر).
    - تأكد من تعيين **Application Startup File** إلى `app.js` (أو `server.js`) و**Application Mode** إلى `Production`.
    - شغّل `Run NPM Install` (لا حاجة لـ `vite build` لأن `dist/` و`server.js` جاهزان داخل الحزمة).
 

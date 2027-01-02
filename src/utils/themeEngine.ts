@@ -82,19 +82,31 @@ const GOOGLE_FONT_QUERIES: Record<UiFontFamily, string> = {
 
 export function ensureUiFontLoaded(fontFamily: UiFontFamily): void {
   if (typeof document === 'undefined' || fontFamily === 'ibm_plex') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    document.documentElement.dataset.fontFallback = 'system';
+    return;
+  }
   if (document.head.querySelector(`link[data-ui-font="${fontFamily}"]`)) return;
   if (document.head.querySelector('link[data-ui-font-bundle="all"]')) return;
   const query = GOOGLE_FONT_QUERIES[fontFamily];
   if (!query) return;
   const link = document.createElement('link');
   link.rel = 'stylesheet';
+  link.crossOrigin = 'anonymous';
   link.dataset.uiFont = fontFamily;
   link.href = `https://fonts.googleapis.com/css2?family=${query}&display=swap`;
+  link.onerror = () => {
+    document.documentElement.dataset.fontFallback = 'system';
+  };
   document.head.appendChild(link);
 }
 
 export function preloadAllUiFonts(): void {
   if (typeof document === 'undefined') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    document.documentElement.dataset.fontFallback = 'system';
+    return;
+  }
   if (document.head.querySelector('link[data-ui-font-bundle="all"]')) return;
   const optionalFamilies = VALID_FONT_FAMILIES.filter((f) => f !== 'ibm_plex')
     .map((f) => `family=${GOOGLE_FONT_QUERIES[f]}`)
@@ -102,8 +114,12 @@ export function preloadAllUiFonts(): void {
   if (!optionalFamilies) return;
   const link = document.createElement('link');
   link.rel = 'stylesheet';
+  link.crossOrigin = 'anonymous';
   link.dataset.uiFontBundle = 'all';
   link.href = `https://fonts.googleapis.com/css2?${optionalFamilies}&display=swap`;
+  link.onerror = () => {
+    document.documentElement.dataset.fontFallback = 'system';
+  };
   document.head.appendChild(link);
 }
 

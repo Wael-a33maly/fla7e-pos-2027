@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Check,
   Eye,
@@ -36,6 +36,7 @@ import {
   TenantSettings,
 } from '../types/pos';
 import { printDocument } from '../utils/print';
+import { resolveEffectivePrintPreferences } from '../utils/invoicePrintA4';
 import { InvoicePrintDocument } from './InvoicePrintDocument';
 import { PrintPreferencesPanel } from './settings/PrintPreferencesPanel';
 
@@ -101,6 +102,12 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
   const [sampleSource, setSampleSource] = useState<string>('sample');
   const [showMarginGuides, setShowMarginGuides] = useState<boolean>(true);
   const [previewZoom, setPreviewZoom] = useState<number>(80);
+  const [previewDotMatrix, setPreviewDotMatrix] = useState<boolean>(
+    () =>
+      settingsForm.printPreferences?.cash === 'dot_matrix' ||
+      settingsForm.printPreferences?.credit === 'dot_matrix'
+  );
+  const previewPrintRef = useRef<HTMLDivElement>(null);
 
   const templatesMap = useMemo(
     () => mergeInvoicePrintTemplates(settingsForm.invoicePrintTemplates),
@@ -111,11 +118,12 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
   const meta = PRINT_TEMPLATE_LABELS[selectedKey];
   const currentPaperSize: InvoicePaperSize = settingsForm.paperSize === 'letter' ? 'letter' : 'a4';
 
+  const effectivePrefs = resolveEffectivePrintPreferences(settingsForm);
   const globalMargins: PrintPageMargins = {
-    top: clampMarginMm(settingsForm.printMargins?.top, DEFAULT_PRINT_MARGINS.top),
-    right: clampMarginMm(settingsForm.printMargins?.right, DEFAULT_PRINT_MARGINS.right),
-    bottom: clampMarginMm(settingsForm.printMargins?.bottom, DEFAULT_PRINT_MARGINS.bottom),
-    left: clampMarginMm(settingsForm.printMargins?.left, DEFAULT_PRINT_MARGINS.left),
+    top: clampMarginMm(effectivePrefs.marginsMm.top, DEFAULT_PRINT_MARGINS.top),
+    right: clampMarginMm(effectivePrefs.marginsMm.right, DEFAULT_PRINT_MARGINS.right),
+    bottom: clampMarginMm(effectivePrefs.marginsMm.bottom, DEFAULT_PRINT_MARGINS.bottom),
+    left: clampMarginMm(effectivePrefs.marginsMm.left, DEFAULT_PRINT_MARGINS.left),
   };
 
   const activeEffMargins = resolveEffectiveMargins(settingsForm, activeTemplate);
@@ -149,11 +157,16 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
 
   const updateGlobalMargin = (side: keyof PrintPageMargins, raw: string) => {
     const val = clampMarginMm(Number(raw), 0);
+    const nextMargins = {
+      ...globalMargins,
+      [side]: val,
+    };
     onChangeSettings({
       ...settingsForm,
-      printMargins: {
-        ...globalMargins,
-        [side]: val,
+      printMargins: nextMargins,
+      printPreferences: {
+        ...effectivePrefs,
+        marginsMm: nextMargins,
       },
     });
   };
@@ -401,12 +414,29 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
         settingsForm={settingsForm}
         onChangeSettings={onChangeSettings}
         onPreviewCategory={(cat) => {
-          const map: Record<'cash' | 'credit' | 'cash_collection', InvoicePrintTemplateKey> = {
-            cash: settingsForm.printPreferences?.cash === 'thermal' ? 'cash_thermal' : 'cash_a4',
-            credit: 'credit_a4',
-            cash_collection: 'cash_under_collection_a4',
-          };
-          setSelectedKey(map[cat]);
+          const prefMode = effectivePrefs[cat];
+          if (prefMode === 'thermal') {
+            setPreviewDotMatrix(false);
+            setSelectedKey('cash_thermal');
+          } else {
+            setSelectedKey(
+              cat === 'credit'
+                ? 'credit_a4'
+                : cat === 'cash_collection'
+                ? 'cash_under_collection_a4'
+                : 'cash_a4'
+            );
+            if (prefMode === 'dot_matrix') {
+              onChangeSettings({ ...settingsForm, paperSize: 'letter' });
+              setPreviewDotMatrix(true);
+            } else if (prefMode === 'letter') {
+              onChangeSettings({ ...settingsForm, paperSize: 'letter' });
+              setPreviewDotMatrix(false);
+            } else {
+              onChangeSettings({ ...settingsForm, paperSize: 'a4' });
+              setPreviewDotMatrix(false);
+            }
+          }
         }}
       />
       {/* Unified Print, Paper & System Controls Bar */}
@@ -435,7 +465,19 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
             </button>
             <button
               type="button"
-              onClick={() => printDocument(`معاينة-${sampleInvoice.invoiceNumber}`)}
+              onClick={() => {
+                const isThermalPreview = activeTemplate.paperType === 'thermal';
+                const marginCss = `${activeEffMargins.top}mm ${activeEffMargins.right}mm ${activeEffMargins.bottom}mm ${activeEffMargins.left}mm`;
+                printDocument(`معاينة-${sampleInvoice.invoiceNumber}`, {
+                  target: previewPrintRef.current,
+                  pageSize: isThermalPreview
+                    ? undefined
+                    : currentPaperSize === 'letter'
+                    ? 'letter portrait'
+                    : 'A4 portrait',
+                  pageMargin: isThermalPreview ? '0mm' : marginCss,
+                });
+              }}
               className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Printer className="w-3.5 h-3.5" />
@@ -506,15 +548,27 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
           </div>
 
           <div>
-            <label className="block mb-1 text-slate-500 font-semibold">صيغة الطباعة الافتراضية</label>
+            <label className="block mb-1 text-slate-500 font-semibold">صيغة الفاتورة النقدية</label>
             <select
-              value={settingsForm.defaultPrintFormat || 'thermal'}
-              onChange={(e) =>
+              value={effectivePrefs.cash === 'thermal' ? 'thermal' : 'a4'}
+              onChange={(e) => {
+                const nextFmt = e.target.value as 'thermal' | 'a4';
+                const nextCashMode =
+                  nextFmt === 'thermal'
+                    ? 'thermal'
+                    : currentPaperSize === 'letter'
+                    ? 'letter'
+                    : 'a4';
                 onChangeSettings({
                   ...settingsForm,
-                  defaultPrintFormat: e.target.value as 'thermal' | 'a4',
-                })
-              }
+                  defaultPrintFormat: nextFmt,
+                  defaultInvoicePaper: nextFmt === 'thermal' ? 'thermal' : currentPaperSize,
+                  printPreferences: {
+                    ...effectivePrefs,
+                    cash: nextCashMode,
+                  },
+                });
+              }}
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
             >
               <option value="thermal">إيصال حراري ({settingsForm.receiptWidth})</option>
@@ -542,19 +596,14 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
           </div>
         </div>
 
-        {/* P5-2 Default Invoice Paper, Copies & Logo Settings */}
+        {/* P5-2 Default Invoice Paper, Copies & Logo Settings (Synced with PrintPreferences) */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
           <div>
             <label className="block mb-1 text-slate-500 font-semibold">نوع الورق الافتراضي للفواتير</label>
             <select
               data-testid="default-invoice-paper-select"
               value={
-                settingsForm.defaultInvoicePaper ||
-                (settingsForm.defaultPrintFormat === 'a4'
-                  ? currentPaperSize === 'letter'
-                    ? 'letter'
-                    : 'a4'
-                  : 'thermal')
+                effectivePrefs.cash === 'dot_matrix' ? 'letter' : effectivePrefs.cash
               }
               onChange={(e) => {
                 const next = e.target.value as 'thermal' | 'a4' | 'letter';
@@ -563,6 +612,10 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
                   defaultInvoicePaper: next,
                   defaultPrintFormat: next === 'thermal' ? 'thermal' : 'a4',
                   paperSize: next === 'letter' ? 'letter' : next === 'a4' ? 'a4' : settingsForm.paperSize,
+                  printPreferences: {
+                    ...effectivePrefs,
+                    cash: next,
+                  },
                 });
               }}
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-semibold"
@@ -723,6 +776,11 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
                               defaultInvoicePaper: 'letter',
                               defaultPrintFormat: 'a4',
                               paperSize: 'letter',
+                              printPreferences: {
+                                ...effectivePrefs,
+                                credit: 'dot_matrix',
+                                cash_collection: 'dot_matrix',
+                              },
                             }
                           : {}),
                       });
@@ -1395,6 +1453,10 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
                               onChangeSettings({
                                 ...settingsForm,
                                 printMargins: { ...preset.margins },
+                                printPreferences: {
+                                  ...effectivePrefs,
+                                  marginsMm: { ...preset.margins },
+                                },
                               })
                             }
                             className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10.5px] font-semibold hover:border-teal-500"
@@ -1565,18 +1627,19 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
               <span>
                 معاينة حية (
                 {activeTemplate.paperType === 'a4'
-                  ? `${currentPaperSize === 'letter' ? 'Letter' : 'A4'} · هوامش ${activeEffMargins.top}/${activeEffMargins.right}/${activeEffMargins.bottom}/${activeEffMargins.left} مم`
+                  ? `${currentPaperSize === 'letter' ? (previewDotMatrix ? 'Letter Dot-Matrix' : 'Letter') : 'A4'} · هوامش ${activeEffMargins.top}/${activeEffMargins.right}/${activeEffMargins.bottom}/${activeEffMargins.left} مم`
                   : `حراري ${settingsForm.receiptWidth} · هوامش ${activeEffMargins.top}/${activeEffMargins.right}/${activeEffMargins.bottom}/${activeEffMargins.left} مم`}
                 )
               </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {/* Quick 3-Paper-Family Preview Switcher (A4 / Letter / 80mm / 58mm) */}
+              {/* Quick Paper-Family Preview Switcher (A4 / Letter / Dot-Matrix / 80mm / 58mm) */}
               <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
                 <button
                   type="button"
                   onClick={() => {
+                    setPreviewDotMatrix(false);
                     onChangeSettings({ ...settingsForm, paperSize: 'a4' });
                     if (selectedKey === 'cash_thermal') setSelectedKey('cash_a4');
                   }}
@@ -1591,11 +1654,12 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
                 <button
                   type="button"
                   onClick={() => {
+                    setPreviewDotMatrix(false);
                     onChangeSettings({ ...settingsForm, paperSize: 'letter' });
                     if (selectedKey === 'cash_thermal') setSelectedKey('cash_a4');
                   }}
                   className={`px-2.5 py-1 font-bold border-r border-slate-200 dark:border-slate-700 ${
-                    activeTemplate.paperType === 'a4' && currentPaperSize === 'letter'
+                    activeTemplate.paperType === 'a4' && currentPaperSize === 'letter' && !previewDotMatrix
                       ? 'bg-teal-700 text-white'
                       : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
                   }`}
@@ -1604,7 +1668,24 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
                 </button>
                 <button
                   type="button"
+                  data-testid="studio-preview-dot-matrix"
                   onClick={() => {
+                    setPreviewDotMatrix(true);
+                    onChangeSettings({ ...settingsForm, paperSize: 'letter' });
+                    if (selectedKey === 'cash_thermal') setSelectedKey('cash_a4');
+                  }}
+                  className={`px-2.5 py-1 font-bold border-r border-slate-200 dark:border-slate-700 ${
+                    activeTemplate.paperType === 'a4' && currentPaperSize === 'letter' && previewDotMatrix
+                      ? 'bg-teal-700 text-white'
+                      : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Dot-Matrix
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewDotMatrix(false);
                     onChangeSettings({ ...settingsForm, receiptWidth: '80mm' });
                     setSelectedKey('cash_thermal');
                   }}
@@ -1619,6 +1700,7 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
                 <button
                   type="button"
                   onClick={() => {
+                    setPreviewDotMatrix(false);
                     onChangeSettings({ ...settingsForm, receiptWidth: '58mm' });
                     setSelectedKey('cash_thermal');
                   }}
@@ -1691,16 +1773,20 @@ export const PrintTemplatesStudioPanel: React.FC<PrintTemplatesStudioPanelProps>
                   : undefined
               }
             >
-              <InvoicePrintDocument
-                invoice={sampleInvoice}
-                tenant={previewTenant}
-                branch={currentBranch}
-                customers={customers}
-                salesReps={salesReps}
-                overrideFormat={activeTemplate.paperType}
-                overrideTemplate={activeTemplate}
-                showMarginGuides={showMarginGuides}
-              />
+              <div ref={previewPrintRef}>
+                <InvoicePrintDocument
+                  invoice={sampleInvoice}
+                  tenant={previewTenant}
+                  branch={currentBranch}
+                  customers={customers}
+                  salesReps={salesReps}
+                  overrideFormat={activeTemplate.paperType}
+                  overridePaperSize={currentPaperSize}
+                  dotMatrix={activeTemplate.paperType === 'a4' && currentPaperSize === 'letter' && previewDotMatrix}
+                  overrideTemplate={activeTemplate}
+                  showMarginGuides={showMarginGuides}
+                />
+              </div>
             </div>
           </div>
         </div>

@@ -101,6 +101,7 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
   const [statusLoading, setStatusLoading] = useState(true);
   const [statusInfo, setStatusInfo] = useState<InstallStatusPayload | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>('');
+  const [existingDataDetected, setExistingDataDetected] = useState(false);
 
   // Step 2: Database configuration (Hostinger Shared Hosting MySQL-ready)
   const [dbDriver, setDbDriver] = useState<'file' | 'mysql' | 'postgres' | 'sqlite'>('mysql');
@@ -252,16 +253,19 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
     }
   };
 
-  const handleCompleteInstall = async () => {
+  const handleCompleteInstall = async (reconnectExisting = false) => {
     setErrorMsg('');
-    if (!companyName.trim()) {
-      setErrorMsg('يرجى إدخال اسم الشركة في الخطوة السابقة.');
-      setStep(3);
-      return;
-    }
-    if (!adminName.trim() || !adminEmail.trim() || !/^\d{4,6}$/.test(adminPin.trim())) {
-      setErrorMsg('يرجى إدخال اسم السوبر أدمن وبريده الإلكتروني ورمز PIN مكوّن من 4 إلى 6 أرقام.');
-      return;
+    if (!reconnectExisting) {
+      setExistingDataDetected(false);
+      if (!companyName.trim()) {
+        setErrorMsg('يرجى إدخال اسم الشركة في الخطوة السابقة.');
+        setStep(3);
+        return;
+      }
+      if (!adminName.trim() || !adminEmail.trim() || !/^\d{4,6}$/.test(adminPin.trim())) {
+        setErrorMsg('يرجى إدخال اسم السوبر أدمن وبريده الإلكتروني ورمز PIN مكوّن من 4 إلى 6 أرقام.');
+        return;
+      }
     }
 
     setInstalling(true);
@@ -277,6 +281,7 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
         method: 'POST',
         headers,
         body: JSON.stringify({
+          reconnectExisting,
           db: {
             driver: dbDriver,
             host: dbHost,
@@ -315,9 +320,13 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
       });
       const json = await res.json();
       if (!res.ok || !json.success) {
+        if (res.status === 409 && json.code === 'EXISTING_DATA_DETECTED') {
+          setExistingDataDetected(true);
+        }
         setErrorMsg(json.message || 'تعذر إكمال التنصيب.');
         return;
       }
+      setExistingDataDetected(false);
       setInstalledSuccess(true);
       setTimeout(() => {
         onCompleted();
@@ -396,9 +405,23 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
         {/* Body */}
         <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
           {errorMsg && (
-            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 flex items-center gap-2 font-semibold">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{errorMsg}</span>
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 space-y-2.5 font-semibold">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{errorMsg}</span>
+              </div>
+              {existingDataDetected && (
+                <button
+                  type="button"
+                  disabled={installing}
+                  onClick={() => handleCompleteInstall(true)}
+                  className="px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs transition disabled:opacity-60"
+                >
+                  {installing
+                    ? 'جارٍ إعادة الربط الآمن...'
+                    : 'إعادة الربط الآمن مع الاحتفاظ بجميع البيانات'}
+                </button>
+              )}
             </div>
           )}
 
@@ -1028,7 +1051,7 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
               <button
                 type="button"
                 disabled={installing}
-                onClick={handleCompleteInstall}
+                onClick={() => handleCompleteInstall(false)}
                 className="px-5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold flex items-center gap-1.5 disabled:opacity-50"
               >
                 {installing ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}

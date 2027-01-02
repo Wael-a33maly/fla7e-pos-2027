@@ -45,6 +45,12 @@ export const COLLECTION_ITEM_META: Record<
   },
 };
 
+export function resolveSchemeIncludeCashInSales(
+  scheme?: Pick<SalesRepCommissionScheme, 'includeCashInSalesCommission'> | null
+): boolean {
+  return scheme?.includeCashInSalesCommission !== false;
+}
+
 export function resolveSchemeCollectionItems(
   scheme?: Pick<SalesRepCommissionScheme, 'collectionBasis' | 'collectionItems'> | null
 ): CommissionCollectionItem[] {
@@ -56,6 +62,23 @@ export function resolveSchemeCollectionItems(
     return [...ALL_RECEIPT_VOUCHER_ITEMS];
   }
   return [...ALL_COLLECTION_ITEMS];
+}
+
+export function formatCashInvoicePolicySummary(
+  scheme?: Pick<SalesRepCommissionScheme, 'includeCashInSalesCommission' | 'collectionBasis' | 'collectionItems'> | null
+): string {
+  const includeSales = resolveSchemeIncludeCashInSales(scheme);
+  const includeCollection = resolveSchemeCollectionItems(scheme).includes('cash_invoices');
+  if (includeSales && includeCollection) {
+    return 'الفواتير النقدية: عمولة بيع + عمولة تحصيل';
+  }
+  if (includeSales) {
+    return 'الفواتير النقدية: عمولة بيع فقط';
+  }
+  if (includeCollection) {
+    return 'الفواتير النقدية: عمولة تحصيل فقط';
+  }
+  return 'الفواتير النقدية: مستبعدة من العمولة';
 }
 
 export function deriveCollectionBasis(items: CommissionCollectionItem[]): CommissionCollectionBasis {
@@ -101,9 +124,11 @@ export interface SalesRepCommissionBreakdown {
   schemeName?: string;
   collectionBasis: CommissionCollectionBasis;
   collectionItems: CommissionCollectionItem[];
+  includeCashInSalesCommission: boolean;
   matchedTier: SalesRepCommissionTier | null;
   matchedTierLabel: string;
   salesVolume: number;
+  salesCommissionBase: number;
   collectionBase: number;
   salesRate: number;
   collectionRate: number;
@@ -180,6 +205,11 @@ export function calculateSalesRepCommission(params: {
   const round = (n: number) => Number((Number.isFinite(n) ? n : 0).toFixed(decimals));
 
   const salesVolume = Math.max(0, round(netSales));
+  const includeCashInSalesCommission = resolveSchemeIncludeCashInSales(scheme);
+  const resolvedCashSales = Math.max(0, cashSales || 0);
+  const salesCommissionBase = includeCashInSalesCommission
+    ? salesVolume
+    : Math.max(0, round(salesVolume - resolvedCashSales));
   const collectionItems = resolveSchemeCollectionItems(scheme);
   const collectionBasis: CommissionCollectionBasis = scheme
     ? deriveCollectionBasis(collectionItems)
@@ -201,7 +231,7 @@ export function calculateSalesRepCommission(params: {
   let rawCollected = 0;
   const itemSet = new Set(collectionItems);
   if (itemSet.has('cash_invoices')) {
-    rawCollected += Math.max(0, cashSales || 0);
+    rawCollected += resolvedCashSales;
   }
   if (itemSet.has('credit_collections')) {
     rawCollected += resolvedCreditCollections;
@@ -222,9 +252,11 @@ export function calculateSalesRepCommission(params: {
         schemeName: scheme.name,
         collectionBasis,
         collectionItems,
+        includeCashInSalesCommission,
         matchedTier: null,
         matchedTierLabel: 'خارج نطاق الشرائح',
         salesVolume,
+        salesCommissionBase,
         collectionBase,
         salesRate: 0,
         collectionRate: 0,
@@ -240,7 +272,8 @@ export function calculateSalesRepCommission(params: {
     const collectionRate = Math.max(0, Number(matchedTier.collectionCommissionRate) || 0);
     const fixedBonus = round(Math.max(0, Number(matchedTier.fixedAmount) || 0));
 
-    const salesCommission = salesRate > 0 ? round((salesVolume * salesRate) / 100) : 0;
+    const salesCommission =
+      salesRate > 0 && salesCommissionBase > 0 ? round((salesCommissionBase * salesRate) / 100) : 0;
     const collectionCommission =
       collectionRate > 0 && collectionBase > 0 ? round((collectionBase * collectionRate) / 100) : 0;
     const totalCommission = round(salesCommission + collectionCommission + fixedBonus);
@@ -255,9 +288,11 @@ export function calculateSalesRepCommission(params: {
       schemeName: scheme.name,
       collectionBasis,
       collectionItems,
+      includeCashInSalesCommission,
       matchedTier,
       matchedTierLabel: matchedTier.label?.trim() || rangeLabel,
       salesVolume,
+      salesCommissionBase,
       collectionBase,
       salesRate,
       collectionRate,
@@ -277,9 +312,11 @@ export function calculateSalesRepCommission(params: {
     schemeName: undefined,
     collectionBasis: 'all_collected',
     collectionItems,
+    includeCashInSalesCommission: true,
     matchedTier: null,
     matchedTierLabel: fallbackRate > 0 ? `نسبة ثابتة (${fallbackRate}%)` : 'بدون شريحة (0%)',
     salesVolume,
+    salesCommissionBase: salesVolume,
     collectionBase,
     salesRate: fallbackRate,
     collectionRate: 0,

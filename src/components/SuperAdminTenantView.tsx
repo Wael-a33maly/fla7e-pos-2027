@@ -36,31 +36,37 @@ export const SuperAdminTenantView: React.FC = () => {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">لوحة السوبر أدمن — إدارة الشركات (Landlord)</h1>
+        <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">لوحة السوبر أدمن — إدارة الشركة والفروع</h1>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          إنشاء الشركات، التبديل بين Shared DB و Separate DB، إدارة الاشتراكات، النسخ الاحتياطي، وإعادة الضبط الانتقائية
+          النسخ الاحتياطي، إدارة المنشأة الرئيسية، وإعادة الضبط الانتقائية
         </p>
+      </div>
+
+      <div
+        data-testid="single-company-mode-banner"
+        className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
+      >
+        <div className="font-bold">وضع شركة واحدة — قنوات تعدد الشركات معطّلة</div>
+        <div className="text-amber-800 dark:text-amber-300">
+          يعمل النظام حالياً بمعمارية شركة واحدة متعددة الفروع؛ إنشاء شركات إضافية معطّل لحماية استقرار البيانات.
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!name.trim() || !slug.trim()) return;
-            await createNewTenant(name.trim(), slug.trim().toLowerCase(), plan, isolation);
-            setName('');
-            setSlug('');
           }}
-          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 text-xs h-fit"
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 text-xs h-fit opacity-60"
         >
-          <h3 className="font-bold text-sm">إنشاء شركة جديدة (Tenant)</h3>
+          <h3 className="font-bold text-sm">إنشاء شركة جديدة (معطّل)</h3>
           <input
             type="text"
             placeholder="اسم الشركة"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            required
-            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+            disabled
+            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 cursor-not-allowed"
           />
           <input
             type="text"
@@ -68,13 +74,14 @@ export const SuperAdminTenantView: React.FC = () => {
             placeholder="slug (e.g. alraya)"
             value={slug}
             onChange={(e) => setSlug(e.target.value)}
-            required
-            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular"
+            disabled
+            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono-tabular cursor-not-allowed"
           />
           <select
             value={plan}
             onChange={(e) => setPlan(e.target.value as Tenant['plan'])}
-            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+            disabled
+            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 cursor-not-allowed"
           >
             <option value="starter">Starter</option>
             <option value="growth">Growth</option>
@@ -83,14 +90,19 @@ export const SuperAdminTenantView: React.FC = () => {
           <select
             value={isolation}
             onChange={(e) => setIsolation(e.target.value as IsolationMode)}
-            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+            disabled
+            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 cursor-not-allowed"
           >
             <option value="shared_db">Shared DB + tenant_id (الافتراضي لهوستنجر)</option>
             <option value="separate_db">Separate DB لكل شركة (stancl/tenancy)</option>
           </select>
-          <button type="submit" className="w-full py-2.5 rounded-lg bg-teal-700 text-white font-semibold flex items-center justify-center gap-1.5">
+          <button
+            type="submit"
+            disabled
+            className="w-full py-2.5 rounded-lg bg-slate-400 text-white font-semibold flex items-center justify-center gap-1.5 cursor-not-allowed"
+          >
             <Plus className="w-4 h-4" />
-            <span>إنشاء الشركة</span>
+            <span>وضع شركة واحدة — الإنشاء معطّل</span>
           </button>
         </form>
 

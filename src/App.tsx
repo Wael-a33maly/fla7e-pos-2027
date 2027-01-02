@@ -3,7 +3,7 @@ import { registerSW } from 'virtual:pwa-register';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SidebarNav } from './components/SidebarNav';
 import { TopStatusBar } from './components/TopStatusBar';
-import { BellRing, LayoutDashboard, Menu, Package, Receipt, ShoppingCart } from 'lucide-react';
+import { AlertTriangle, BellRing, LayoutDashboard, Menu, Package, Receipt, ShoppingCart } from 'lucide-react';
 import { ViewSkeleton } from './components/ui/SharedUi';
 import { PosProvider, usePos } from './context/PosContext';
 import { readStorageString, writeStorageString } from './utils/storage';
@@ -11,11 +11,10 @@ import { startContinuousOrderAlert } from './utils/storeHelpers';
 import { GlobalSearchableSelect } from './components/ui/GlobalSearchableSelect';
 import { FiscalYearSwitcherBar } from './components/accounting/FiscalYearSwitcherBar';
 import { InstallPrompt } from './components/InstallPrompt';
+import { resolveEffectivePrintPreferences } from './utils/invoicePrintA4';
+import { LoginModal } from './components/LoginModal';
 
 // Route-level code splitting: keeps /store, /login, and initial workspace load fast
-const LoginModal = lazy(() =>
-  import('./components/LoginModal').then((m) => ({ default: m.LoginModal }))
-);
 const PosTerminalView = lazy(() =>
   import('./components/PosTerminalView').then((m) => ({ default: m.PosTerminalView }))
 );
@@ -137,6 +136,10 @@ const WorkspaceShell: React.FC = () => {
     toasts,
     dismissToast,
     isLoggedIn,
+    sessionBootChecking,
+    sessionBootState,
+    sessionBootError,
+    forceManualLogin,
     currentUser,
     currentTenant,
     storeSettings,
@@ -245,10 +248,16 @@ const WorkspaceShell: React.FC = () => {
     }
   }, [currentTenant.id, currentTenant.name, currentTenant.settings.logoDataUrl, serverInstalled]);
 
-  // Dynamic @page rule syncing user-selected paper size (A4 / Letter) and print margins in mm
+  // Dynamic @page rule syncing user-selected paper size (A4 / Letter) and printPreferences margins in mm
   useEffect(() => {
-    const paperSize = currentTenant.settings.paperSize === 'letter' ? 'letter' : 'A4';
-    const m = currentTenant.settings.printMargins;
+    const prefs = resolveEffectivePrintPreferences(currentTenant.settings);
+    const paperSize =
+      currentTenant.settings.paperSize === 'letter' ||
+      prefs.credit === 'letter' ||
+      prefs.credit === 'dot_matrix'
+        ? 'letter'
+        : 'A4';
+    const m = prefs.marginsMm;
     const clampMargin = (val: number | undefined, fallback: number) => {
       const n = Number(val);
       if (!Number.isFinite(n)) return fallback;
@@ -274,8 +283,10 @@ const WorkspaceShell: React.FC = () => {
     }
     styleEl.textContent = `@media print { @page { size: ${paperSize} portrait; margin: ${top}mm ${right}mm ${bottom}mm ${left}mm; } }`;
   }, [
+    currentTenant.settings,
     currentTenant.settings.paperSize,
     currentTenant.settings.printMargins,
+    currentTenant.settings.printPreferences,
     currentTenant.settings.receiptWidth,
   ]);
 
@@ -363,8 +374,51 @@ const WorkspaceShell: React.FC = () => {
   const isDriverOnly = isLoggedIn && currentUser.role === 'driver';
   const isPosScreen = activeTab === 'pos';
 
-  if (import.meta.env?.PROD && serverInstalled === null) {
-    return <ViewLoadingFallback />;
+  if (sessionBootState === 'error') {
+    return (
+      <div className="min-h-screen w-full flex items-center justify-center bg-slate-950 text-slate-100 p-4" dir="rtl">
+        <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl text-center space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center mx-auto text-rose-400">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <div>
+            <h3 className="text-base font-extrabold text-slate-100">تعذر بدء الجلسة الإدارية</h3>
+            <p className="text-xs text-slate-400 mt-1">{sessionBootError || 'تعذر الاتصال بالخادم — تحقق من الشبكة أو صلاحية الجلسة.'}</p>
+          </div>
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold transition-colors"
+            >
+              إعادة المحاولة
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                forceManualLogin();
+              }}
+              className="w-full sm:w-auto px-4 py-2.5 rounded-xl border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition-colors"
+            >
+              تسجيل الدخول يدوياً
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if ((import.meta.env?.PROD && serverInstalled === null) || sessionBootChecking) {
+    return (
+      <div className="min-h-screen w-full flex items-center justify-center bg-slate-950 text-slate-100" dir="rtl">
+        <div className="flex flex-col items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-teal-600/20 border border-teal-500/40 flex items-center justify-center">
+            <div className="w-5 h-5 rounded-full border-2 border-teal-400 border-t-transparent animate-spin" />
+          </div>
+          <p className="text-xs font-bold text-slate-300">جاري تجهيز بوابة الدخول...</p>
+        </div>
+      </div>
+    );
   }
 
   if (serverInstalled === false) {
@@ -381,6 +435,15 @@ const WorkspaceShell: React.FC = () => {
     );
   }
 
+  if (!isLoggedIn) {
+    return (
+      <div className="ui-app-canvas h-screen h-dvh w-full overflow-hidden bg-slate-950 text-slate-100">
+        <LoginModal onSuccess={() => {}} />
+        <InstallPrompt enabled={currentTenant.settings.pwaInstallPromptEnabled !== false} />
+      </div>
+    );
+  }
+
   const mobileNavItems = [
     { id: 'dashboard', label: 'الرئيسية', tab: 'dashboard' as const, icon: LayoutDashboard, show: true },
     { id: 'pos', label: 'البيع POS', tab: 'pos' as const, icon: ShoppingCart, show: can('pos.sell') },
@@ -391,12 +454,6 @@ const WorkspaceShell: React.FC = () => {
 
   return (
     <div className="ui-app-canvas h-screen h-dvh w-full flex overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Elegant Login Screen if user is not logged in */}
-      {!isLoggedIn && (
-        <Suspense fallback={null}>
-          <LoginModal onSuccess={() => {}} />
-        </Suspense>
-      )}
 
       {!isPosScreen && !isDriverOnly && (
         <SidebarNav

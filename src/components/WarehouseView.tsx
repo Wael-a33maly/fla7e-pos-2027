@@ -28,6 +28,7 @@ import { Product, ProductVariant, WarehouseInvoice, WarehouseInvoiceType } from 
 import { isDateInLockedPeriod } from '../utils/accountingCore';
 import { formatDateEn, formatDateTimeEn, formatTimeEn } from '../utils/formatters';
 import { getVariantWarehouseStock, resolveDefaultWarehouseForBranch } from '../utils/warehouseHelpers';
+import { isProductStockable, NON_STOCKABLE_WAREHOUSE_MSG } from '../utils/variantUnits';
 import { BarcodeSvg } from './BarcodeSvg';
 import { CameraBarcodeModal } from './CameraBarcodeModal';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
@@ -319,6 +320,7 @@ export const WarehouseView: React.FC = () => {
     const targetWhId = activeWarehouseIdForFilter !== 'all' ? activeWarehouseIdForFilter : undefined;
 
     products.forEach((product) => {
+      if (!isProductStockable(product)) return;
       const assignedToBranch = product.branchIds.includes(activeBranchId);
       const assignedToWh = targetWhId
         ? Array.isArray(product.warehouseIds)
@@ -407,6 +409,10 @@ export const WarehouseView: React.FC = () => {
 
   const addDraftVariant = (opt: (typeof branchVariantOptions)[number]) => {
     const { product, variant, currentStock } = opt;
+    if (!isProductStockable(product)) {
+      notifyToast('error', NON_STOCKABLE_WAREHOUSE_MSG);
+      return;
+    }
     const existingIdx = draftItems.findIndex((i) => i.productId === product.id && i.variantId === variant.id);
 
     if (existingIdx >= 0) {

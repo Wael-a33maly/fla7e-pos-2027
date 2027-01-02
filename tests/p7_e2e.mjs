@@ -46,10 +46,12 @@ async function run() {
       }
     });
 
-    await check('Load app and sign in via PIN form (usr_super)', async () => {
-      await page.goto(BASE, { waitUntil: 'networkidle' });
+    await check('Load app and verify LoginModal appears immediately without Dashboard flash before sign-in', async () => {
+      await page.goto(BASE, { waitUntil: 'domcontentloaded' });
       const pinInput = page.locator('input[type="password"], input[inputmode="numeric"]').first();
       await pinInput.waitFor({ state: 'visible', timeout: 15000 });
+      const sidebarCountBeforeLogin = await page.locator('aside').count();
+      assert.equal(sidebarCountBeforeLogin, 0, 'Sidebar/Dashboard must NOT mount before authentication succeeds');
       await pinInput.fill('1000');
       await page.locator('button[type="submit"]').first().click();
       await page.waitForTimeout(1500);
@@ -114,12 +116,39 @@ async function run() {
       await reprintBtn.click();
       const modal = page.locator('[data-testid="invoice-print-modal"]').first();
       await modal.waitFor({ state: 'visible', timeout: 5000 });
-      assert.ok(await page.locator('[data-testid="print-mode-a4"]').isVisible());
-      assert.ok(await page.locator('[data-testid="print-mode-letter"]').isVisible());
-      assert.ok(await page.locator('[data-testid="print-mode-dot-matrix"]').isVisible());
+      // (a) All 4 mode buttons are visible and enabled (unlocked)
+      for (const id of ['print-mode-thermal', 'print-mode-a4', 'print-mode-letter', 'print-mode-dot-matrix']) {
+        const modeBtn = page.locator(`[data-testid="${id}"]`);
+        assert.ok(await modeBtn.isVisible(), `${id} should be visible`);
+        assert.ok(await modeBtn.isEnabled(), `${id} should be enabled`);
+      }
+      const defaultHint = (await page.locator('[data-testid="print-modal-default-hint"]').textContent()) || '';
+      assert.ok(defaultHint.includes('الافتراضي:'), `Expected default hint, got: ${defaultHint}`);
+      // (b) Override to Letter, Dot-Matrix & Thermal for this print session
+      await page.locator('[data-testid="print-mode-letter"]').click();
+      const titleAfterLetter = (await modal.locator('h3').textContent()) || '';
+      assert.ok(titleAfterLetter.includes('Letter'), `Expected Letter preview title, got: ${titleAfterLetter}`);
+      await page.locator('[data-testid="print-mode-dot-matrix"]').click();
+      const dmSheet = modal.locator('[data-dot-matrix="true"]').first();
+      await dmSheet.waitFor({ state: 'visible', timeout: 5000 });
+      await page.locator('[data-testid="print-mode-thermal"]').click();
+      const titleAfterThermal = (await modal.locator('h3').textContent()) || '';
+      assert.ok(titleAfterThermal.includes('الحرارية'), `Expected Thermal preview title, got: ${titleAfterThermal}`);
       const copies = page.locator('[data-testid="print-copies-input"]').first();
       await copies.fill('3');
       assert.equal(await copies.inputValue(), '3');
+      // (c) Close and reopen modal -> must reset to configured default (not stuck on override)
+      await modal.locator('button[aria-label="إغلاق المعاينة"]').click();
+      await modal.waitFor({ state: 'hidden', timeout: 5000 });
+      await reprintBtn.click();
+      await modal.waitFor({ state: 'visible', timeout: 5000 });
+      const reopenedTitle = (await modal.locator('h3').textContent()) || '';
+      const reopenedHint = (await page.locator('[data-testid="print-modal-default-hint"]').textContent()) || '';
+      if (reopenedHint.includes('الافتراضي: A4')) {
+        assert.ok(reopenedTitle.includes('(A4)'), `Expected reopened credit/sheet modal to reset to A4, got: ${reopenedTitle}`);
+      } else if (reopenedHint.includes('الافتراضي: حراري')) {
+        assert.ok(reopenedTitle.includes('الحرارية'), `Expected reopened cash modal to reset to thermal, got: ${reopenedTitle}`);
+      }
       await modal.locator('button[aria-label="إغلاق المعاينة"]').click();
       await modal.waitFor({ state: 'hidden', timeout: 5000 });
     });

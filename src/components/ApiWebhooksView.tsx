@@ -1,6 +1,17 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Code2, ExternalLink, Key, Play, Plus, RefreshCw, ShieldOff, Trash2, Webhook } from 'lucide-react';
+import { Check, Code2, Copy, ExternalLink, Key, Play, Plus, RefreshCw, ShieldOff, Trash2, Webhook, X } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import type { ApiKeyRecord } from '../types/pos';
+
+const AVAILABLE_API_SCOPES = [
+  'invoices:read',
+  'invoices:write',
+  'products:read',
+  'products:write',
+  'reports:read',
+  'sync:write',
+  'webhooks:manage',
+];
 
 interface ServerWebhookItem {
   id: string;
@@ -36,6 +47,7 @@ interface ServerDeadLetter {
 const DEFAULT_EVENTS = [
   'invoice.created',
   'invoice.cancelled',
+  'invoice.return.created',
   'shift.closed',
   'stock.low',
   'purchase.created',
@@ -43,9 +55,22 @@ const DEFAULT_EVENTS = [
 ];
 
 export const ApiWebhooksView: React.FC = () => {
-  const { currentTenant, currentUser, apiKeys, createApiKey, revokeApiKey, can } = usePos();
+  const { currentTenant, currentUser, can, notifyToast } = usePos();
 
   const [keyName, setKeyName] = useState('');
+  const [selectedScopes, setSelectedScopes] = useState<string[]>([
+    'products:read',
+    'invoices:read',
+    'invoices:write',
+    'sync:write',
+    'reports:read',
+  ]);
+  const [rateLimitPerMin, setRateLimitPerMin] = useState<number>(60);
+  const [serverApiKeys, setServerApiKeys] = useState<ApiKeyRecord[]>([]);
+  const [createdRawKey, setCreatedRawKey] = useState<string>('');
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [creatingKey, setCreatingKey] = useState(false);
+
   const [whUrl, setWhUrl] = useState('');
   const [selectedEvents, setSelectedEvents] = useState<string[]>(['invoice.created', 'shift.closed', 'stock.low']);
   const [serverWebhooks, setServerWebhooks] = useState<ServerWebhookItem[]>([]);
@@ -68,6 +93,18 @@ export const ApiWebhooksView: React.FC = () => {
     };
   }, [currentTenant.id, currentUser?.id]);
 
+  const loadApiKeys = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/admin/api-keys', { headers: authHeaders() });
+      if (res.ok) {
+        const json = await res.json();
+        setServerApiKeys(Array.isArray(json.data) ? json.data : []);
+      }
+    } catch {
+      // ignore offline
+    }
+  }, [authHeaders]);
+
   const loadWebhookData = useCallback(async () => {
     try {
       const [whRes, delRes] = await Promise.all([
@@ -89,8 +126,9 @@ export const ApiWebhooksView: React.FC = () => {
   }, [authHeaders]);
 
   useEffect(() => {
+    void loadApiKeys();
     void loadWebhookData();
-  }, [loadWebhookData]);
+  }, [loadApiKeys, loadWebhookData]);
 
   if (!can('api.manage')) {
     return (
@@ -100,6 +138,56 @@ export const ApiWebhooksView: React.FC = () => {
       </div>
     );
   }
+
+  const handleCreateApiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!keyName.trim() || creatingKey) return;
+    setCreatingKey(true);
+    try {
+      const res = await fetch('/api/v1/admin/api-keys', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          name: keyName.trim(),
+          scopes: selectedScopes,
+          rateLimitPerMin: Math.max(1, Number(rateLimitPerMin || 60)),
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success && json.rawKey) {
+        setCreatedRawKey(json.rawKey);
+        setCopiedKey(false);
+        setKeyName('');
+        await loadApiKeys();
+        notifyToast('success', 'تم إصدار مفتاح API على الخادم بنجاح.');
+      } else {
+        notifyToast('error', json.message || 'تعذر إصدار مفتاح API.');
+      }
+    } catch {
+      notifyToast('error', 'تعذر الاتصال بالخادم.');
+    } finally {
+      setCreatingKey(false);
+    }
+  };
+
+  const handleRevokeApiKey = async (id: string) => {
+    try {
+      const res = await fetch(`/api/v1/admin/api-keys/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      if (res.ok) {
+        await loadApiKeys();
+        notifyToast('warning', 'تم إبطال مفتاح API فوراً.');
+      }
+    } catch {
+      notifyToast('error', 'تعذر إبطال مفتاح API.');
+    }
+  };
+
+  const toggleScope = (scope: string) => {
+    setSelectedScopes((prev) => (prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope]));
+  };
 
   const runApiTest = async () => {
     setIsTesting(true);
@@ -233,51 +321,168 @@ export const ApiWebhooksView: React.FC = () => {
       {/* API Keys & Webhooks */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-4 text-xs">
-          <div className="flex items-center gap-2 font-bold text-sm">
-            <Key className="w-4 h-4 text-teal-700" />
-            <span>مفاتيح API لتطبيقات الجوال</span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-bold text-sm">
+              <Key className="w-4 h-4 text-teal-700" />
+              <span>مفاتيح API الفعلية (SHA-256)</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadApiKeys()}
+              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              title="تحديث"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
           </div>
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!keyName.trim()) return;
-              createApiKey(keyName.trim(), ['products:read', 'invoices:write', 'sync:write', 'reports:read']);
-              setKeyName('');
-            }}
-            className="flex gap-2"
-          >
-            <input
-              type="text"
-              placeholder="اسم التطبيق أو الجهاز..."
-              value={keyName}
-              onChange={(e) => setKeyName(e.target.value)}
-              required
-              className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-            />
-            <button type="submit" className="px-3 py-2 rounded-lg bg-slate-900 dark:bg-slate-700 text-white font-semibold flex items-center gap-1">
-              <Plus className="w-3.5 h-3.5" />
-              <span>إصدار</span>
-            </button>
+          <form onSubmit={handleCreateApiKey} className="space-y-2.5">
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                placeholder="اسم التطبيق أو الجهاز..."
+                value={keyName}
+                onChange={(e) => setKeyName(e.target.value)}
+                required
+                className="flex-1 min-w-[160px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+              />
+              <input
+                type="number"
+                min={1}
+                max={6000}
+                value={rateLimitPerMin}
+                onChange={(e) => setRateLimitPerMin(Number(e.target.value || 60))}
+                title="الحد الأقصى للطلبات في الدقيقة"
+                className="w-24 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 font-mono-tabular"
+              />
+              <button
+                type="submit"
+                disabled={creatingKey}
+                className="px-3 py-2 rounded-lg bg-slate-900 dark:bg-slate-700 text-white font-semibold flex items-center gap-1 disabled:opacity-60"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>إصدار</span>
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {AVAILABLE_API_SCOPES.map((sc) => (
+                <label
+                  key={sc}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2 py-1 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={selectedScopes.includes(sc)}
+                    onChange={() => toggleScope(sc)}
+                    className="accent-teal-700"
+                  />
+                  <span dir="ltr" className="font-mono-tabular text-[10px]">
+                    {sc}
+                  </span>
+                </label>
+              ))}
+            </div>
           </form>
 
-          <div className="divide-y divide-slate-100 dark:divide-slate-800">
-            {apiKeys.map((k) => (
-              <div key={k.id} className="py-2.5 flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-bold">{k.name}</div>
-                  <div dir="ltr" className="text-[11px] text-slate-400 font-mono-tabular">{k.tokenPreview}</div>
-                </div>
-                {k.revoked ? (
-                  <span className="text-rose-600 font-semibold">ملغى</span>
-                ) : (
-                  <button onClick={() => revokeApiKey(k.id)} className="text-rose-600 hover:underline inline-flex items-center gap-1">
-                    <ShieldOff className="w-3.5 h-3.5" />
-                    <span>إلغاء فوري</span>
-                  </button>
-                )}
+          {createdRawKey && (
+            <div
+              data-testid="api-key-once-modal"
+              className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-amber-900 dark:text-amber-200">
+                  احفظ المفتاح الآن — لن يظهر مرة أخرى
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCreatedRawKey('')}
+                  className="p-1 rounded hover:bg-amber-200/50"
+                  aria-label="إغلاق"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
-            ))}
+              <div className="flex items-center gap-2">
+                <code
+                  dir="ltr"
+                  className="flex-1 bg-slate-950 text-emerald-300 font-mono-tabular text-[11px] px-2.5 py-2 rounded-lg break-all select-all"
+                >
+                  {createdRawKey}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(createdRawKey);
+                    setCopiedKey(true);
+                  }}
+                  className="px-2.5 py-2 rounded-lg bg-slate-900 text-white font-semibold inline-flex items-center gap-1 shrink-0"
+                >
+                  {copiedKey ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedKey ? 'تم النسخ' : 'نسخ'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-right border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-500">
+                  <th className="py-2 pl-2">الاسم والبادئة</th>
+                  <th className="py-2 px-2">الصلاحيات</th>
+                  <th className="py-2 px-2">آخر استخدام</th>
+                  <th className="py-2 pr-2 text-left">الحالة</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {serverApiKeys.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="py-4 text-center text-slate-400">
+                      لا توجد مفاتيح API مسجلة على الخادم بعد.
+                    </td>
+                  </tr>
+                ) : (
+                  serverApiKeys.map((k) => {
+                    const isRevoked = Boolean(k.revoked || k.active === false);
+                    return (
+                      <tr key={k.id}>
+                        <td className="py-2.5 pl-2">
+                          <div className="font-bold">{k.name}</div>
+                          <div dir="ltr" className="text-[11px] text-slate-400 font-mono-tabular">
+                            {k.prefix || k.tokenPreview} · {k.rateLimitPerMin || 60}/min
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-2">
+                          <div dir="ltr" className="text-[10px] text-slate-500 font-mono-tabular max-w-[160px] truncate" title={(k.scopes || []).join(', ')}>
+                            {(k.scopes || []).join(', ')}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-2 text-[10px] text-slate-500 font-mono-tabular" dir="ltr">
+                          {k.lastUsedAt ? k.lastUsedAt.slice(0, 16).replace('T', ' ') : '—'}
+                        </td>
+                        <td className="py-2.5 pr-2 text-left">
+                          {isRevoked ? (
+                            <span className="text-rose-600 font-semibold">ملغى</span>
+                          ) : (
+                            <div className="inline-flex items-center gap-2">
+                              <span className="text-emerald-600 font-semibold">نشط</span>
+                              <button
+                                type="button"
+                                onClick={() => void handleRevokeApiKey(k.id)}
+                                className="text-rose-600 hover:underline inline-flex items-center gap-1"
+                              >
+                                <ShieldOff className="w-3.5 h-3.5" />
+                                <span>إلغاء فوري</span>
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
           </div>
         </div>
 

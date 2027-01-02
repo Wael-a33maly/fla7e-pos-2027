@@ -18,6 +18,7 @@ import {
   getVariantWarehouseStock,
   roundQty,
 } from '../utils/warehouseHelpers';
+import { convertQtyToBase, isProductStockable } from '../utils/variantUnits';
 import { printDocument } from '../utils/print';
 
 type ReportSubTab = 'summary' | 'items' | 'transfers' | 'alerts';
@@ -184,6 +185,7 @@ export const WarehouseReportView: React.FC = () => {
       let negativeCount = 0;
 
       products.forEach((p) => {
+        if (!isProductStockable(p)) return;
         const assigned = Array.isArray(p.warehouseIds)
           ? p.warehouseIds.includes(wh.id)
           : p.branchIds.includes(wh.branchId);
@@ -369,6 +371,7 @@ export const WarehouseReportView: React.FC = () => {
       );
 
       products.forEach((p) => {
+        if (!isProductStockable(p)) return;
         const assigned = Array.isArray(p.warehouseIds)
           ? p.warehouseIds.includes(wh.id)
           : p.branchIds.includes(wh.branchId);
@@ -410,7 +413,9 @@ export const WarehouseReportView: React.FC = () => {
           whPur.forEach((pur) => {
             const sign = pur.type === 'purchase' ? 1 : -1;
             pur.items.forEach((it) => {
-              if (it.variantId === v.id) purchasedQty += sign * it.qty;
+              if (it.variantId === v.id) {
+                purchasedQty += sign * (it.qtyBase ?? convertQtyToBase(it.qty, it.conversionFactor));
+              }
             });
           });
 
@@ -418,7 +423,9 @@ export const WarehouseReportView: React.FC = () => {
           whInv.forEach((inv) => {
             const sign = inv.type === 'sale' ? 1 : -1;
             inv.items.forEach((it) => {
-              if (it.variantId === v.id) soldQty += sign * it.qty;
+              if (it.variantId === v.id) {
+                soldQty += sign * (it.qtyBase ?? convertQtyToBase(it.qty, it.conversionFactor));
+              }
             });
           });
 

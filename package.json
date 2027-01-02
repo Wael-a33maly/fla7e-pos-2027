@@ -28,6 +28,7 @@
     "package:release": "node scripts/package-release.mjs"
   },
   "dependencies": {
+    "@types/web-push": "^3.6.4",
     "@zxing/browser": "^0.2.1",
     "chart.js": "^4.6.3",
     "dexie": "^4.4.7",
@@ -45,7 +46,8 @@
     "react": "^19.0.1",
     "react-chartjs-2": "^6.0.0",
     "react-dom": "^19.0.1",
-    "uuid": "^14.0.3"
+    "uuid": "^14.0.3",
+    "web-push": "^4.0.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

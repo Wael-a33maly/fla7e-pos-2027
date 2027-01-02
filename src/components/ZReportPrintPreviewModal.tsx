@@ -110,7 +110,7 @@ export const ZReportPrintPreviewModal: React.FC<ZReportPrintPreviewModalProps> =
             onClick={() =>
               printDocument(`Z-Report-${shift.id}`, {
                 target: sheetRef.current,
-                pageSize: paperFormat === 'thermal' ? '80mm auto' : 'A4 portrait',
+                pageSize: paperFormat === 'thermal' ? undefined : 'A4 portrait',
                 pageMargin: paperFormat === 'thermal' ? '0mm' : '10mm',
                 onAfterPrint: () => {
                   if (mode === 'close' || shift.status === 'closed') {
@@ -141,9 +141,10 @@ export const ZReportPrintPreviewModal: React.FC<ZReportPrintPreviewModalProps> =
         <div
           ref={sheetRef}
           dir="rtl"
-          className={`zreport-paper-sheet bg-white text-slate-900 shadow-md border border-slate-300 print:border-0 print:shadow-none ${
+          data-invoice-paper={paperFormat === 'thermal' ? 'thermal-80mm' : 'a4'}
+          className={`zreport-paper-sheet bg-white text-black shadow-md border border-slate-300 print:border-0 print:shadow-none ${
             paperFormat === 'thermal'
-              ? 'w-full max-w-[80mm] rounded-md p-3.5 text-[11px] leading-relaxed font-medium'
+              ? 'w-full max-w-[80mm] rounded-md p-2.5 text-[12px] leading-relaxed font-semibold'
               : 'w-full max-w-[820px] rounded-xl p-8 text-xs leading-relaxed'
           }`}
         >

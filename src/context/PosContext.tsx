@@ -8,8 +8,13 @@ import {
   syncOfflineUserCredentialConfig,
 } from '../services/offlineAuth';
 import { DEFAULT_ROLE_TEMPLATES, ROLE_PERMISSIONS, hasPermission } from '../services/permissions';
-import { enqueueOfflineOperation, getPendingSyncItems, processSyncQueue } from '../services/syncEngine';
-import { mergeInvoicePrintTemplates, resolveInvoiceCategory } from '../services/printTemplates';
+import { enqueueOfflineOperation, getPendingSyncItems } from '../services/syncEngine';
+import {
+  enqueueStatePatchOperation,
+  flushSyncQueueBatch,
+  persistTenantStatePatch,
+} from '../services/syncService';
+import { mergeInvoicePrintTemplates, resolveEffectivePrintFormat, resolveInvoiceCategory } from '../services/printTemplates';
 import { evaluateShiftCloseSyncGuard, SYNC_MANUAL_DEBOUNCE_MS } from '../utils/syncUiHelpers';
 import {
   SW_BG_SYNC_FLUSH_EVENT,
@@ -59,6 +64,15 @@ import {
 } from '../utils/themeEngine';
 import { getShiftCloseBlockers, isCashStoreOrder, isOrderInDriverCustody } from '../utils/driverHelpers';
 import { normalizeProductImages } from '../utils/productImage';
+import { ensureSystemCashCustomer, isSystemCashCustomer } from '../utils/cashCustomer';
+import {
+  convertQtyToBase,
+  findNonStockablePurchaseItem,
+  isProductStockable,
+  NON_STOCKABLE_PURCHASE_ERROR,
+  NON_STOCKABLE_WAREHOUSE_MSG,
+  roundStockQty,
+} from '../utils/variantUnits';
 import {
   AccountingVoucher,
   ApiKeyRecord,
@@ -174,6 +188,10 @@ interface PosContextValue {
   currentUser: User;
   switchUser: (userId: string) => void;
   isLoggedIn: boolean;
+  sessionBootChecking: boolean;
+  sessionBootState: 'checking' | 'ok' | 'error';
+  sessionBootError: string | null;
+  forceManualLogin: () => void;
   login: (userId: string, serverSessionId?: string, fiscalArchiveId?: string | null, refreshToken?: string) => void;
   logout: () => void;
   isSuperAdmin: boolean;
@@ -419,6 +437,7 @@ interface PosContextValue {
   deleteProduct: (productId: string) => void;
   deleteVariantSafely: (productId: string, variantId: string) => void;
   upsertCategory: (cat: Category) => void;
+  upsertCategoriesBulk: (cats: Category[]) => void;
   deleteCategory: (catId: string) => void;
   upsertUnit: (unit: Unit) => void;
   deleteUnit: (unitId: string) => void;
@@ -680,11 +699,23 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [currentUserId, setCurrentUserId] = useState<string>(
     () => localStorage.getItem('mizan_current_user_id') || (IS_PROD_BUILD ? '' : INITIAL_SEED.users[0].id)
   );
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() =>
-    IS_PROD_BUILD
-      ? localStorage.getItem('mizan_logged_in') === '1' && Boolean(localStorage.getItem('mizan_session_id'))
-      : localStorage.getItem('mizan_logged_in') !== '0'
+  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(
+    () => localStorage.getItem('mizan_logged_in') === '1' && Boolean(localStorage.getItem('mizan_session_id'))
   );
+  const [sessionBootChecking, setSessionBootChecking] = useState<boolean>(
+    () =>
+      localStorage.getItem('mizan_logged_in') === '1' &&
+      Boolean(localStorage.getItem('mizan_session_id')) &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+  );
+  const [sessionBootState, setSessionBootState] = useState<'checking' | 'ok' | 'error'>(() =>
+    localStorage.getItem('mizan_logged_in') === '1' &&
+    Boolean(localStorage.getItem('mizan_session_id')) &&
+    (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ? 'checking'
+      : 'ok'
+  );
+  const [sessionBootError, setSessionBootError] = useState<string | null>(null);
   const sessionIdRef = useRef<string>(localStorage.getItem('mizan_session_id') || '');
   const refreshTokenRef = useRef<string>('');
   const sessionRegisteredRef = useRef<boolean>(false);
@@ -795,6 +826,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const knownNewOrderIdsRef = useRef<Set<string>>(new Set());
   const storeOrdersInitializedRef = useRef<boolean>(false);
   const stateRevisionRef = useRef<number>(0);
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
   const clientIdRef = useRef<string>(`cli_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`);
 
   const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
@@ -1030,7 +1062,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setProducts(prodRec.products);
             setPaymentMethods(d?.paymentMethods || []);
             setSalesReps(d?.salesReps || []);
-            setCustomers(d?.customers || []);
+            setCustomers(ensureSystemCashCustomer(d?.customers || [], d?.tenant?.id || currentTenantId).customers);
             setShifts(d?.shifts || []);
             setInvoices(d?.invoices || []);
             setSuppliers(d?.suppliers || []);
@@ -1190,7 +1222,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setProducts(prodRec.products);
           setPaymentMethods(d.paymentMethods || []);
           setSalesReps(d.salesReps || []);
-          setCustomers(d.customers || []);
+          setCustomers(ensureSystemCashCustomer(d.customers || [], d?.tenant?.id || currentTenantId).customers);
           setShifts(d.shifts || []);
           setInvoices(d.invoices || []);
           setSuppliers(d.suppliers || []);
@@ -1474,7 +1506,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (u.length) setUnits(u);
     if (pm.length) setPaymentMethods(pm);
     if (sr.length) setSalesReps(sr);
-    if (cu.length) setCustomers(cu);
+    if (cu.length) {
+      const cashTid = cu[0]?.tenantId || currentTenant?.id || 'tenant_main';
+      setCustomers(ensureSystemCashCustomer(cu, cashTid).customers);
+    }
     if (sup.length) setSuppliers(sup);
     if (sh.length) setShifts(sh);
     if (inv.length) setInvoices(inv);
@@ -1739,19 +1774,27 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const forceRemoteLogout = useCallback(
     (activeDeviceLabel?: string, customMessage?: string) => {
       markSessionVerified(false);
+      setSessionBootChecking(false);
+      setSessionBootState('error');
+      const msg =
+        customMessage ||
+        `تم تسجيل الدخول بحسابك من جهاز آخر${activeDeviceLabel ? ` (${activeDeviceLabel})` : ''}، لذا تم تسجيل خروجك تلقائياً.`;
+      setSessionBootError(msg);
       sessionIdRef.current = '';
       refreshTokenRef.current = '';
       localStorage.removeItem('mizan_session_id');
       localStorage.setItem('mizan_logged_in', '0');
       setIsLoggedIn(false);
-      notifyToast(
-        'warning',
-        customMessage ||
-          `تم تسجيل الدخول بحسابك من جهاز آخر${activeDeviceLabel ? ` (${activeDeviceLabel})` : ''}، لذا تم تسجيل خروجك تلقائياً.`
-      );
+      notifyToast('warning', msg);
     },
     [markSessionVerified, notifyToast]
   );
+
+  const forceManualLogin = useCallback(() => {
+    forceRemoteLogout(undefined, 'يرجى تسجيل الدخول يدوياً.');
+    setSessionBootState('ok');
+    setSessionBootError(null);
+  }, [forceRemoteLogout]);
 
   const refreshServerSession = useCallback(
     async (userId?: string): Promise<boolean> => {
@@ -1895,26 +1938,61 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [currentTenant.id, currentUserId, deviceId, forceRemoteLogout, isOnline, markSessionVerified, notifyToast]
   );
 
+  // Clear boot check when offline/logged out or after safety timeout so offline mode never hangs
+  useEffect(() => {
+    if (!sessionBootChecking) return;
+    if (!isLoggedIn || !isOnline) {
+      setSessionBootChecking(false);
+      setSessionBootState('ok');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (sessionBootChecking) {
+        setSessionBootChecking(false);
+        setSessionBootState('error');
+        setSessionBootError('تعذر الاتصال بالخادم — انتهت مهلة التحقق من الجلسة (10 ثوانٍ).');
+      }
+    }, 10000);
+    return () => window.clearTimeout(timer);
+  }, [isLoggedIn, isOnline, sessionBootChecking]);
+
   // Restore/validate active session on mount using refresh cookie (never unauthenticated login-session or blind 401 refresh)
   useEffect(() => {
-    if (!isLoggedIn || !currentUserId || !currentTenantId) return;
+    if (!isLoggedIn) {
+      setSessionBootChecking(false);
+      setSessionBootState('ok');
+      return;
+    }
+    if (!currentUserId || !currentTenantId) return;
     if (!sessionIdRef.current) {
-      if (!isOnline) return;
+      if (!isOnline) {
+        setSessionBootChecking(false);
+        setSessionBootState('ok');
+        return;
+      }
       fetch(`/api/v1/auth/session-status?userId=${encodeURIComponent(currentUserId)}`, {
         credentials: 'include',
       })
         .then((r) => (r.ok ? r.json() : null))
-        .then((json) => {
+        .then(async (json) => {
           if (json?.canRefresh || refreshTokenRef.current) {
-            void refreshServerSession(currentUserId);
+            await refreshServerSession(currentUserId);
+            setSessionBootState('ok');
+            setSessionBootError(null);
           } else {
             markSessionVerified(false);
             localStorage.setItem('mizan_logged_in', '0');
             setIsLoggedIn(false);
+            setSessionBootState('error');
+            setSessionBootError('انتهت الجلسة — سجّل الدخول مجدداً.');
           }
         })
         .catch(() => {
-          // Offline / transient error: keep local UI ready
+          setSessionBootState('error');
+          setSessionBootError('تعذر الاتصال بالخادم — تحقق من الشبكة أو الاتصال.');
+        })
+        .finally(() => {
+          setSessionBootChecking(false);
         });
       return;
     }
@@ -1924,27 +2002,41 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         { credentials: 'include' }
       )
         .then((r) => (r.ok ? r.json() : null))
-        .then((json) => {
+        .then(async (json) => {
           if (!json) {
             sessionRegisteredRef.current = true;
+            setSessionBootState('ok');
+            setSessionBootError(null);
             return;
           }
           if (!json.valid) {
             if (json.reason === 'replaced_by_other_device') {
-              forceRemoteLogout(json.activeDeviceLabel);
+              forceRemoteLogout(json.activeDeviceLabel, 'تم تسجيل الدخول من جهاز آخر — سجّل الدخول مجدداً.');
             } else if (json.canRefresh || refreshTokenRef.current) {
-              void refreshServerSession(currentUserId);
+              await refreshServerSession(currentUserId);
+              setSessionBootState('ok');
+              setSessionBootError(null);
             } else {
-              forceRemoteLogout(undefined, 'انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول.');
+              forceRemoteLogout(undefined, 'انتهت الجلسة — سجّل الدخول مجدداً.');
             }
           } else {
             markSessionVerified(true);
+            setSessionBootState('ok');
+            setSessionBootError(null);
             void hydrateTenant(currentTenantId, undefined, { userId: currentUserId, sessionId: sessionIdRef.current });
           }
         })
         .catch(() => {
           markSessionVerified(true);
+          setSessionBootState('ok');
+          setSessionBootError(null);
+        })
+        .finally(() => {
+          setSessionBootChecking(false);
         });
+    } else {
+      setSessionBootChecking(false);
+      setSessionBootState('ok');
     }
   }, [currentTenantId, currentUserId, forceRemoteLogout, hydrateTenant, isLoggedIn, isOnline, markSessionVerified, refreshServerSession]);
 
@@ -2033,6 +2125,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       localStorage.setItem('mizan_logged_in', '1');
       localStorage.setItem('mizan_current_user_id', userId);
+      setSessionBootChecking(false);
       setIsLoggedIn(true);
       if (found?.role === 'driver') {
         setActiveTab('driver_portal');
@@ -2061,6 +2154,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const uid = currentUserId;
     const sid = sessionIdRef.current;
     markSessionVerified(false);
+    setSessionBootChecking(false);
     sessionIdRef.current = '';
     refreshTokenRef.current = '';
     activeFiscalArchiveIdRef.current = null;
@@ -2240,20 +2334,14 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       partial: Record<string, unknown>,
       options?: { deletedIds?: Record<string, string[]>; actionLabel?: string }
     ) => {
-      await enqueueOfflineOperation({
-        uuid: uuidv4(),
+      await enqueueStatePatchOperation({
         tenantId: currentTenant.id,
-        entityType: 'state_patch',
-        payload: {
-          patch: partial,
-          expectedRevision: stateRevisionRef.current,
-          deletedIds: options?.deletedIds,
-          actionLabel: options?.actionLabel,
-        },
         deviceId,
-        createdAt: new Date().toISOString(),
+        expectedRevision: stateRevisionRef.current,
+        partial,
+        options,
+        onSyncQueueRefreshed: refreshSyncQueue,
       });
-      await refreshSyncQueue(currentTenant.id);
     },
     [currentTenant.id, deviceId, refreshSyncQueue]
   );
@@ -2264,81 +2352,37 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       options?: { deletedIds?: Record<string, string[]>; actionLabel?: string }
     ) => {
       const archiveId = activeFiscalArchiveIdRef.current;
-      if (archiveId) {
-        if (!isOnline) {
-          notifyToast('error', 'يلزم الاتصال بالخادم لحفظ التعديلات داخل ملف السنة المالية المغلقة.');
-          return;
-        }
-        try {
-          const res = await fetch(
-            `/api/v1/admin/fiscal-archives/${encodeURIComponent(archiveId)}/state`,
-            {
-              method: 'PUT',
-              headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-              body: JSON.stringify(partial),
-            }
-          );
-          if (res.status === 401) {
-            const errJson = await res.json().catch(() => ({}));
-            if (errJson?.code === 'SESSION_REPLACED') {
-              forceRemoteLogout(errJson.activeDeviceLabel);
-            }
-            return;
-          }
-          if (!res.ok) {
-            const errJson = await res.json().catch(() => ({}));
-            notifyToast('error', errJson?.message || 'تعذّر حفظ التعديل داخل ملف السنة المالية المغلقة.');
-            return;
-          }
-          const okJson = await res.json().catch(() => null);
-          if (okJson && Number.isFinite(Number(okJson.revision))) {
-            stateRevisionRef.current = Number(okJson.revision);
-          }
-        } catch {
-          notifyToast('error', 'فشل الاتصال بالخادم أثناء الحفظ في ملف السنة المالية المغلقة.');
-        }
+      const exec = () =>
+        persistTenantStatePatch({
+          tenantId: currentTenant.id,
+          deviceId,
+          clientId: clientIdRef.current,
+          expectedRevision: stateRevisionRef.current,
+          archiveId,
+          isOnline,
+          partial,
+          options,
+          getAuthHeaders,
+          onRevisionUpdated: (nextRev) => {
+            stateRevisionRef.current = archiveId
+              ? nextRev
+              : Math.max(stateRevisionRef.current, nextRev);
+          },
+          onSessionReplaced: forceRemoteLogout,
+          onSyncQueueRefreshed: refreshSyncQueue,
+          onConflictWarning: (msg) => notifyToast('info', msg),
+          onErrorToast: (msg) => notifyToast('error', msg),
+          onCachePartial: syncPartialToOfflineCache,
+        });
+      if (archiveId || !isOnline) {
+        await exec();
         return;
       }
-      void syncPartialToOfflineCache(partial, options?.deletedIds);
-      if (!isOnline) {
-        await enqueueStatePatchOffline(partial, options);
-        return;
-      }
-      try {
-        const headers: Record<string, string> = getAuthHeaders({
-          'Content-Type': 'application/json',
-          'X-Client-ID': clientIdRef.current,
-        });
-        if (stateRevisionRef.current > 0) {
-          headers['X-Expected-Revision'] = String(stateRevisionRef.current);
-        }
-        const res = await fetch('/api/v1/tenant-state', {
-          method: 'PUT',
-          headers,
-          body: JSON.stringify(partial),
-        });
-        if (res.status === 401) {
-          const errJson = await res.json().catch(() => ({}));
-          if (errJson?.code === 'SESSION_REPLACED') {
-            forceRemoteLogout(errJson.activeDeviceLabel);
-          }
-        } else if (res.ok) {
-          const okJson = await res.json().catch(() => null);
-          if (okJson && Number.isFinite(Number(okJson.revision))) {
-            stateRevisionRef.current = Number(okJson.revision);
-          }
-          if (okJson?.conflictWarning) {
-            notifyToast('info', String(okJson.conflictWarning));
-          }
-        } else if (res.status >= 500) {
-          await enqueueStatePatchOffline(partial, options);
-        }
-      } catch {
-        // Offline / transient network failure: preserve mutation in sync queue
-        await enqueueStatePatchOffline(partial, options);
-      }
+      const queued = persistQueueRef.current.then(exec, exec);
+      persistQueueRef.current = queued.catch(() => {});
+      await queued;
     },
-    [enqueueStatePatchOffline, forceRemoteLogout, getAuthHeaders, isOnline, notifyToast, syncPartialToOfflineCache]
+    [currentTenant.id, deviceId, forceRemoteLogout, getAuthHeaders, isOnline, notifyToast, refreshSyncQueue, syncPartialToOfflineCache]
   );
 
   const savePurchaseOrders = useCallback(
@@ -2602,68 +2646,66 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncInFlightRef.current = true;
       setIsSyncing(true);
       try {
-        const res = await processSyncQueue(currentTenant.id, getAuthHeaders());
-        await refreshSyncQueue(currentTenant.id);
-        const remaining = await getPendingSyncItems(currentTenant.id);
-        if (res.sessionReplaced) {
+        const outcome = await flushSyncQueueBatch({
+          tenantId: currentTenant.id,
+          isOnline,
+          isManualTrigger,
+          currentFailureCount: syncFailureCountRef.current,
+          getAuthHeaders,
+          onRefreshQueue: refreshSyncQueue,
+        });
+        if (outcome.sessionReplaced) {
           syncFailureCountRef.current = 0;
-          forceRemoteLogout(res.activeDeviceLabel);
+          forceRemoteLogout(outcome.activeDeviceLabel);
           return {
             ok: false,
             syncedCount: 0,
-            pendingCount: remaining.length,
-            errorMessage: 'تم استبدال الجلسة من جهاز آخر.',
+            pendingCount: outcome.pendingCount,
+            errorMessage: outcome.errorMessage,
           };
         }
-        if (res.conflicts.length > 0) {
-          setConflicts(res.conflicts);
-          void offlineDb.conflicts
-            .where('tenantId')
-            .equals(currentTenant.id)
-            .delete()
-            .then(() => offlineDb.conflicts.bulkPut(res.conflicts))
-            .catch(() => {});
-          const unresolvedCount = res.conflicts.filter((c) => !c.resolved).length;
-          if (unresolvedCount > 0) {
-            notifyToast('warning', `تم رصد ${unresolvedCount} تعارض أثناء المزامنة (الخادم هو المصدر النهائي).`);
+        if (outcome.conflicts.length > 0) {
+          setConflicts(outcome.conflicts);
+          if (outcome.unresolvedConflictCount > 0) {
+            notifyToast(
+              'warning',
+              `تم رصد ${outcome.unresolvedConflictCount} تعارض أثناء المزامنة (الخادم هو المصدر النهائي).`
+            );
           }
         }
-        if (res.errorMessage) {
-          syncFailureCountRef.current += 1;
-          setLastSyncError(res.errorMessage);
-          const backoffMs = Math.min(60_000, 5_000 * Math.pow(2, syncFailureCountRef.current - 1));
-          nextAutoSyncAllowedAtRef.current = Date.now() + backoffMs;
-          if (isManualTrigger || syncFailureCountRef.current === 1) {
-            notifyToast('error', res.errorMessage);
-            triggerNotification('sync.failed', 'فشل مزامنة العمليات', res.errorMessage, 'dashboard');
+        if (outcome.errorMessage && !outcome.ok && outcome.syncedCount === 0 && outcome.nextFailureCount > 0 && !outcome.shouldHydrate && !outcome.offline) {
+          // Server/network sync error path (non-empty errorMessage without partial success hydration)
+          syncFailureCountRef.current = outcome.nextFailureCount;
+          setLastSyncError(outcome.errorMessage);
+          nextAutoSyncAllowedAtRef.current = outcome.nextAutoSyncAllowedAt;
+          if (isManualTrigger || outcome.nextFailureCount === 1) {
+            notifyToast('error', outcome.errorMessage);
+            triggerNotification('sync.failed', 'فشل مزامنة العمليات', outcome.errorMessage, 'dashboard');
           }
           return {
             ok: false,
-            syncedCount: res.syncedCount,
-            pendingCount: remaining.length,
-            errorMessage: res.errorMessage,
+            syncedCount: outcome.syncedCount,
+            pendingCount: outcome.pendingCount,
+            errorMessage: outcome.errorMessage,
           };
         }
         syncFailureCountRef.current = 0;
         nextAutoSyncAllowedAtRef.current = 0;
         setLastSyncError(null);
         setLastSyncAt(new Date().toISOString());
-        if (res.syncedCount > 0 || res.duplicateCount > 0 || res.conflicts.length > 0) {
-          if (res.syncedCount > 0) {
-            notifyToast('success', `تمت مزامنة ${res.syncedCount} عملية معلّقة مع الخادم بنجاح.`);
+        if (outcome.shouldHydrate) {
+          if (outcome.syncedCount > 0) {
+            notifyToast('success', `تمت مزامنة ${outcome.syncedCount} عملية معلّقة مع الخادم بنجاح.`);
           }
           await hydrateTenant(currentTenant.id);
-        } else if (isManualTrigger) {
+        } else if (isManualTrigger && outcome.ok) {
           notifyToast('success', 'تمت المزامنة — السجل محدث بالكامل.');
         }
         return {
-          ok: remaining.length === 0,
-          syncedCount: res.syncedCount,
-          pendingCount: remaining.length,
-          errorMessage:
-            remaining.length > 0
-              ? `ما زالت توجد ${remaining.length} عملية لم تكتمل مزامنتها.`
-              : undefined,
+          ok: outcome.ok,
+          syncedCount: outcome.syncedCount,
+          pendingCount: outcome.pendingCount,
+          errorMessage: outcome.errorMessage,
         };
       } finally {
         syncInFlightRef.current = false;
@@ -3144,11 +3186,12 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (draft.type === 'sale' && !allowNegative) {
         for (const item of draft.items) {
           const prod = products.find((p) => p.id === item.productId);
+          if (!isProductStockable(prod)) continue;
           const v = prod?.variants.find((vr) => vr.id === item.variantId);
           const available = v ? getVariantWarehouseStock(v, saleWhId, draft.branchId, warehouses) : 0;
           const requestedQty = draft.items
             .filter((it) => it.productId === item.productId && it.variantId === item.variantId)
-            .reduce((s, it) => s + it.qty, 0);
+            .reduce((s, it) => s + (it.qtyBase ?? convertQtyToBase(it.qty, it.conversionFactor)), 0);
           if (requestedQty > available + 0.0001) {
             notifyToast(
               'error',
@@ -3183,8 +3226,26 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? (draft.offlineInvoiceNumber || draft.invoiceNumber)
         : undefined;
 
+      const cashEnsuredForInv = ensureSystemCashCustomer(customers, currentTenant.id);
+      const effectiveCategoryForInv = draft.invoiceCategory || 'cash';
+      const shouldLinkCashCustomer =
+        !draft.customerId && effectiveCategoryForInv === 'cash';
+      const resolvedCustomerId = shouldLinkCashCustomer
+        ? cashEnsuredForInv.cashCustomer.id
+        : draft.customerId;
+      const resolvedCustomerName = shouldLinkCashCustomer
+        ? cashEnsuredForInv.cashCustomer.name
+        : draft.customerName;
+      const resolvedRepObj = draft.salesRepId
+        ? salesReps.find((r) => r.id === draft.salesRepId)
+        : undefined;
+
       const fullInvoice: Invoice = {
         ...draft,
+        customerId: resolvedCustomerId,
+        customerName: resolvedCustomerName,
+        salesRepId: resolvedRepObj?.id || draft.salesRepId,
+        salesRepName: resolvedRepObj?.name || draft.salesRepName,
         invoiceDate: effectiveInvoiceDate,
         warehouseId: saleWhId,
         warehouseName: saleWhName,
@@ -3209,15 +3270,19 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         : undefined;
 
       // Update inventory locally (warehouse-scoped + synced branch total) & check low/negative stock
+      // Non-stockable products bypass stock deduction/restoration & low-stock alerts completely.
       const nextProducts = products.map((prod) => {
+        if (!isProductStockable(prod)) return prod;
         const matchingItems = fullInvoice.items.filter((it) => it.productId === prod.id);
         if (!matchingItems.length) return prod;
         return {
           ...prod,
           variants: prod.variants.map((v) => {
-            const qtyTotal = matchingItems
-              .filter((it) => it.variantId === v.id)
-              .reduce((s, it) => s + it.qty, 0);
+            const qtyTotal = roundStockQty(
+              matchingItems
+                .filter((it) => it.variantId === v.id)
+                .reduce((s, it) => s + (it.qtyBase ?? convertQtyToBase(it.qty, it.conversionFactor)), 0)
+            );
             if (!qtyTotal) return v;
             const delta = fullInvoice.type === 'return' ? qtyTotal : -qtyTotal;
             const applied = applyWarehouseStockChange(
@@ -3277,12 +3342,13 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...invoices.filter((x) => x.uuid !== uuid && x.id !== fullInvoice.id && (x.id !== draft.parentInvoiceId || draft.type === 'return')),
       ];
 
-      let nextCustomers = customers;
+      let nextCustomers = cashEnsuredForInv.customers;
       if (fullInvoice.customerId) {
         const deltaSpent = fullInvoice.type === 'return' ? -fullInvoice.netTotal : fullInvoice.netTotal;
-        const deltaPts = Math.round(deltaSpent * 10);
-        nextCustomers = customers.map((c) => {
+        nextCustomers = nextCustomers.map((c) => {
           if (c.id !== fullInvoice.customerId) return c;
+          // Do not accumulate shared loyalty points on the fixed system cash customer
+          const deltaPts = isSystemCashCustomer(c) ? 0 : Math.round(deltaSpent * 10);
           const updatedCustomer: Customer = {
             ...c,
             totalSpent: Math.max(0, Number((c.totalSpent + deltaSpent).toFixed(3))),
@@ -3302,9 +3368,12 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const batchDeltas = new Map<string, number>();
       const serialUpdates = new Map<string, 'sold' | 'in_stock'>();
       for (const it of fullInvoice.items) {
+        const prod = products.find((p) => p.id === it.productId);
+        if (!isProductStockable(prod)) continue;
         if (it.batchId) {
           const prev = batchDeltas.get(it.batchId) || 0;
-          batchDeltas.set(it.batchId, prev + (fullInvoice.type === 'return' ? it.qty : -it.qty));
+          const baseQty = it.qtyBase ?? convertQtyToBase(it.qty, it.conversionFactor);
+          batchDeltas.set(it.batchId, prev + (fullInvoice.type === 'return' ? baseQty : -baseQty));
         }
         if (Array.isArray(it.serialIds) && it.serialIds.length > 0) {
           for (const sid of it.serialIds) {
@@ -3493,7 +3562,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return fullInvoice;
     },
-    [can, currentBranch.id, currentBranch.name, currentTenant.id, currentTenant.settings, currentUser.id, currentUser.name, customers, deviceId, forceRemoteLogout, formatMoney, getAuthHeaders, invoices, isOnline, isSuperAdmin, notifyToast, paymentMethods, productBatches, products, refreshSyncQueue, serialRecords, shifts, storeSettings, triggerNotification, warehouses]
+    [can, currentBranch.id, currentBranch.name, currentTenant.id, currentTenant.settings, currentUser.id, currentUser.name, customers, deviceId, forceRemoteLogout, formatMoney, getAuthHeaders, invoices, isOnline, isSuperAdmin, notifyToast, paymentMethods, productBatches, products, refreshSyncQueue, salesReps, serialRecords, shifts, storeSettings, triggerNotification, warehouses]
   );
 
   const holdInvoice = useCallback(
@@ -4052,10 +4121,16 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deliveryZoneId: matchedZone?.id || customer.deliveryZoneId || undefined,
         salesRepName: rep?.name || customer.salesRepName,
       };
-      const exists = customers.some((c) => c.id === normalized.id);
-      const next = exists ? customers.map((c) => (c.id === normalized.id ? normalized : c)) : [normalized, ...customers];
+      const existingCustomer = customers.find((c) => c.id === normalized.id);
+      const protectedNormalized: Customer = isSystemCashCustomer(existingCustomer)
+        ? { ...normalized, isSystemCash: true }
+        : normalized;
+      const exists = Boolean(existingCustomer);
+      const next = exists
+        ? customers.map((c) => (c.id === protectedNormalized.id ? protectedNormalized : c))
+        : [protectedNormalized, ...customers];
       setCustomers(next);
-      offlineDb.customers.put(normalized).catch(() => {});
+      offlineDb.customers.put(protectedNormalized).catch(() => {});
 
       const affectedPlans = installmentPlans.filter((p) => p.customerId === normalized.id);
       if (affectedPlans.length > 0) {
@@ -4088,6 +4163,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (customerId: string) => {
       if (!can('customers.manage')) {
         notifyToast('error', 'ليس لديك صلاحية حذف العملاء.');
+        return;
+      }
+      const target = customers.find((c) => c.id === customerId);
+      if (isSystemCashCustomer(target)) {
+        notifyToast('warning', 'لا يمكن حذف العميل النقدي الثابت للنظام.');
         return;
       }
       const next = customers.filter((c) => c.id !== customerId);
@@ -6634,6 +6714,20 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [categories, notifyToast, persistSnapshotToServer]
   );
 
+  const upsertCategoriesBulk = useCallback(
+    (cats: Category[]) => {
+      if (!cats.length) return;
+      const byId = new Map<string, Category>();
+      categories.forEach((c) => byId.set(c.id, c));
+      cats.forEach((c) => byId.set(c.id, c));
+      const next = Array.from(byId.values());
+      setCategories(next);
+      offlineDb.categories.bulkPut(cats).catch(() => {});
+      void persistSnapshotToServer({ categories: next }, { actionLabel: 'استيراد الفئات' });
+    },
+    [categories, persistSnapshotToServer]
+  );
+
   const deleteCategory = useCallback(
     (catId: string) => {
       const next = categories.filter((c) => c.id !== catId && c.parentId !== catId);
@@ -6862,6 +6956,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('error', 'لا يمكنك تسجيل فاتورة مشتريات لفرع آخر.');
         return false;
       }
+      const nonStockableHit = findNonStockablePurchaseItem(purchase.items, products);
+      if (nonStockableHit) {
+        notifyToast('error', NON_STOCKABLE_PURCHASE_ERROR);
+        return false;
+      }
       const resolvedWh =
         (purchase.warehouseId ? warehouses.find((w) => w.id === purchase.warehouseId) : undefined) ||
         resolveDefaultWarehouseForBranch(warehouses, purchase.branchId);
@@ -6921,8 +7020,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         for (const it of full.items) {
           const key = `${it.productId}::${it.variantId}`;
           const prev = reqMap.get(key);
+          const itemBaseQty = Math.abs(it.qtyBase ?? convertQtyToBase(it.qty, it.conversionFactor));
           reqMap.set(key, {
-            qty: (prev?.qty || 0) + Math.abs(it.qty),
+            qty: roundStockQty((prev?.qty || 0) + itemBaseQty),
             name: `${it.productName}${it.variantName ? ` (${it.variantName})` : ''}`,
           });
         }
@@ -6944,6 +7044,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       let settledNegativeCount = 0;
       const nextPurchases = [full, ...purchases];
       const nextProducts = products.map((prod) => {
+        if (!isProductStockable(prod)) return prod;
         const items = full.items.filter((i) => i.productId === prod.id);
         if (!items.length) return prod;
         const scoped = mergeProductWarehouseScope(prod, full.branchId, full.warehouseId);
@@ -6954,8 +7055,12 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           variants: prod.variants.map((v) => {
             const matched = items.filter((i) => i.variantId === v.id);
             if (!matched.length) return v;
-            const totalQty = matched.reduce((s, i) => s + i.qty, 0);
+            const totalQty = roundStockQty(
+              matched.reduce((s, i) => s + (i.qtyBase ?? convertQtyToBase(i.qty, i.conversionFactor)), 0)
+            );
             const lastItem = matched[matched.length - 1];
+            const lastCf = Number(lastItem.conversionFactor || 1);
+            const baseUnitCost = lastCf > 0 && lastCf !== 1 ? Number((lastItem.unitCost * lastCf).toFixed(4)) : lastItem.unitCost;
             const delta = full.type === 'purchase' ? totalQty : -totalQty;
             const applied = applyWarehouseStockChange(
               v,
@@ -6970,7 +7075,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
             return {
               ...applied.variant,
-              cost: full.type === 'purchase' ? lastItem.unitCost : v.cost,
+              cost: full.type === 'purchase' ? baseUnitCost : v.cost,
             };
           }),
         };
@@ -7014,6 +7119,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notifyToast('error', 'غير مصرح لك بتعديل فاتورة مشتريات لمستخدم أو فرع آخر.');
         return false;
       }
+      const nonStockableHit = findNonStockablePurchaseItem(updated.items, products);
+      if (nonStockableHit) {
+        notifyToast('error', NON_STOCKABLE_PURCHASE_ERROR);
+        return false;
+      }
 
       const resolvedNewWh =
         (updated.warehouseId ? warehouses.find((w) => w.id === updated.warehouseId) : undefined) ||
@@ -7055,8 +7165,9 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         for (const it of patchedUpdated.items) {
           const key = `${it.productId}::${it.variantId}`;
           const prev = reqMap.get(key);
+          const itemBaseQty = Math.abs(it.qtyBase ?? convertQtyToBase(it.qty, it.conversionFactor));
           reqMap.set(key, {
-            qty: (prev?.qty || 0) + Math.abs(it.qty),
+            qty: roundStockQty((prev?.qty || 0) + itemBaseQty),
             name: `${it.productName}${it.variantName ? ` (${it.variantName})` : ''}`,
           });
         }
@@ -7065,9 +7176,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const prod = products.find((p) => p.id === pId);
           const v = prod?.variants.find((vr) => vr.id === vId);
           if (!v) continue;
-          const oldQty = existing.items
-            .filter((i) => i.productId === pId && i.variantId === vId)
-            .reduce((sum, i) => sum + i.qty, 0);
+          const oldQty = roundStockQty(
+            existing.items
+              .filter((i) => i.productId === pId && i.variantId === vId)
+              .reduce((sum, i) => sum + (i.qtyBase ?? convertQtyToBase(i.qty, i.conversionFactor)), 0)
+          );
           let simulatedVar = v;
           if (oldQty > 0) {
             const reverseDelta = existing.type === 'purchase' ? -oldQty : oldQty;
@@ -7097,6 +7210,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const nextProducts = products.map((prod) => {
+        if (!isProductStockable(prod)) return prod;
         const oldItems = existing.items.filter((i) => i.productId === prod.id);
         const newItems = patchedUpdated.items.filter((i) => i.productId === prod.id);
         if (!oldItems.length && !newItems.length) return prod;
@@ -7126,11 +7240,15 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           branchIds: nextBranchIds,
           warehouseIds: nextWarehouseIds,
           variants: prod.variants.map((v) => {
-            const oldQty = oldItems
-              .filter((i) => i.variantId === v.id)
-              .reduce((sum, i) => sum + i.qty, 0);
+            const oldQty = roundStockQty(
+              oldItems
+                .filter((i) => i.variantId === v.id)
+                .reduce((sum, i) => sum + (i.qtyBase ?? convertQtyToBase(i.qty, i.conversionFactor)), 0)
+            );
             const newMatch = newItems.filter((i) => i.variantId === v.id);
-            const newQty = newMatch.reduce((sum, i) => sum + i.qty, 0);
+            const newQty = roundStockQty(
+              newMatch.reduce((sum, i) => sum + (i.qtyBase ?? convertQtyToBase(i.qty, i.conversionFactor)), 0)
+            );
             if (!oldQty && !newQty) return v;
 
             let nextVar = v;
@@ -7158,9 +7276,15 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
 
             const lastNewItem = newMatch[newMatch.length - 1];
+            const lastCf = Number(lastNewItem?.conversionFactor || 1);
+            const baseUnitCost = lastNewItem
+              ? lastCf > 0 && lastCf !== 1
+                ? Number((lastNewItem.unitCost * lastCf).toFixed(4))
+                : lastNewItem.unitCost
+              : v.cost;
             return {
               ...nextVar,
-              cost: patchedUpdated.type === 'purchase' && lastNewItem ? lastNewItem.unitCost : v.cost,
+              cost: patchedUpdated.type === 'purchase' && lastNewItem ? baseUnitCost : v.cost,
             };
           }),
         };
@@ -7192,14 +7316,17 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
       const nextPurchases = purchases.filter((p) => p.id !== purchaseId);
       const nextProducts = products.map((prod) => {
+        if (!isProductStockable(prod)) return prod;
         const items = target.items.filter((i) => i.productId === prod.id);
         if (!items.length) return prod;
         return {
           ...prod,
           variants: prod.variants.map((v) => {
-            const qty = items
-              .filter((i) => i.variantId === v.id)
-              .reduce((sum, i) => sum + i.qty, 0);
+            const qty = roundStockQty(
+              items
+                .filter((i) => i.variantId === v.id)
+                .reduce((sum, i) => sum + (i.qtyBase ?? convertQtyToBase(i.qty, i.conversionFactor)), 0)
+            );
             if (!qty) return v;
             const reverseDelta = target.type === 'purchase' ? -qty : qty;
             return applyWarehouseStockChange(
@@ -7246,6 +7373,11 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       if (!draft.items.length) {
         notifyToast('error', 'يرجى إضافة صنف واحد على الأقل إلى السند المخزني.');
+        return null;
+      }
+      const nonStockableWhHit = findNonStockablePurchaseItem(draft.items, products);
+      if (nonStockableWhHit) {
+        notifyToast('error', `${nonStockableWhHit.productName}: ${NON_STOCKABLE_WAREHOUSE_MSG}`);
         return null;
       }
 
@@ -7348,6 +7480,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
 
       const nextProducts = products.map((prod) => {
+        if (!isProductStockable(prod)) return prod;
         const items = full.items.filter((i) => i.productId === prod.id);
         if (!items.length) return prod;
 
@@ -8041,10 +8174,12 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         eventSource.addEventListener('state.updated', (evt) => {
           try {
             const payload = JSON.parse((evt as MessageEvent).data || '{}');
-            if (payload?.clientId && payload.clientId === clientIdRef.current) return;
             const incomingRev = Number(payload?.revision);
             if (Number.isFinite(incomingRev) && incomingRev > stateRevisionRef.current) {
               stateRevisionRef.current = incomingRev;
+            }
+            if (payload?.clientId && payload.clientId === clientIdRef.current) return;
+            if (Number.isFinite(incomingRev)) {
               if (!Array.isArray(payload?.keys) || payload.keys.includes('storeOrders')) {
                 void pollStoreOrders();
               }
@@ -8810,29 +8945,34 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ];
       });
 
-      // Deduct stock from product warehouse/branch
+      // Deduct stock from product warehouse/branch (skip non-stockable products)
       const allowNeg = Boolean(currentTenant.settings.allowNegativeStock);
-      const nextProducts = products.map((p) => ({
-        ...p,
-        variants: p.variants.map((v) => {
-          const soldQty = invoiceItems
-            .filter((it) => it.productId === p.id && it.variantId === v.id)
-            .reduce((s, it) => s + it.qty, 0);
-          if (soldQty <= 0) return v;
-          if (defaultWh) {
-            return applyWarehouseStockChange(v, warehouses, order.branchId, defaultWh.id, -soldQty, {
-              allowNegative: allowNeg,
-            }).variant;
-          }
-          return {
-            ...v,
-            stockByBranch: {
-              ...v.stockByBranch,
-              [order.branchId]: Number(((v.stockByBranch?.[order.branchId] || 0) - soldQty).toFixed(3)),
-            },
-          };
-        }),
-      }));
+      const nextProducts = products.map((p) => {
+        if (!isProductStockable(p)) return p;
+        return {
+          ...p,
+          variants: p.variants.map((v) => {
+            const soldQty = roundStockQty(
+              invoiceItems
+                .filter((it) => it.productId === p.id && it.variantId === v.id)
+                .reduce((s, it) => s + it.qty, 0)
+            );
+            if (soldQty <= 0) return v;
+            if (defaultWh) {
+              return applyWarehouseStockChange(v, warehouses, order.branchId, defaultWh.id, -soldQty, {
+                allowNegative: allowNeg,
+              }).variant;
+            }
+            return {
+              ...v,
+              stockByBranch: {
+                ...v.stockByBranch,
+                [order.branchId]: roundStockQty((v.stockByBranch?.[order.branchId] || 0) - soldQty),
+              },
+            };
+          }),
+        };
+      });
 
       const pmMatch =
         (order.paymentMethodId ? paymentMethods.find((pm) => pm.id === order.paymentMethodId) : undefined) ||
@@ -8876,7 +9016,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         invoiceNumber: order.orderNumber,
         type: 'sale',
         invoiceCategory: countFinanciallyNow ? 'cash' : 'cash_under_collection',
-        printFormat: currentTenant.settings.defaultPrintFormat || 'thermal',
+        printFormat: resolveEffectivePrintFormat(
+          currentTenant.settings,
+          countFinanciallyNow ? 'cash' : 'cash_under_collection'
+        ),
         collectionStatus: countFinanciallyNow ? 'collected' : 'pending',
         collectedAmount: countFinanciallyNow ? order.netTotal : 0,
         status: 'completed',
@@ -9007,7 +9150,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       currentTenant.id,
       currentTenant.settings.allowNegativeStock,
       currentTenant.settings.decimals,
-      currentTenant.settings.defaultPrintFormat,
+      currentTenant.settings,
       currentUser.id,
       currentUser.name,
       deviceId,
@@ -9383,27 +9526,32 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ];
           });
 
-          nextProducts = nextProducts.map((p) => ({
-            ...p,
-            variants: p.variants.map((v) => {
-              const soldQty = invoiceItems
-                .filter((it) => it.productId === p.id && it.variantId === v.id)
-                .reduce((s, it) => s + it.qty, 0);
-              if (soldQty <= 0) return v;
-              if (defaultWh) {
-                return applyWarehouseStockChange(v, warehouses, o.branchId, defaultWh.id, -soldQty, {
-                  allowNegative: allowNeg,
-                }).variant;
-              }
-              return {
-                ...v,
-                stockByBranch: {
-                  ...v.stockByBranch,
-                  [o.branchId]: Number(((v.stockByBranch?.[o.branchId] || 0) - soldQty).toFixed(3)),
-                },
-              };
-            }),
-          }));
+          nextProducts = nextProducts.map((p) => {
+            if (!isProductStockable(p)) return p;
+            return {
+              ...p,
+              variants: p.variants.map((v) => {
+                const soldQty = roundStockQty(
+                  invoiceItems
+                    .filter((it) => it.productId === p.id && it.variantId === v.id)
+                    .reduce((s, it) => s + it.qty, 0)
+                );
+                if (soldQty <= 0) return v;
+                if (defaultWh) {
+                  return applyWarehouseStockChange(v, warehouses, o.branchId, defaultWh.id, -soldQty, {
+                    allowNegative: allowNeg,
+                  }).variant;
+                }
+                return {
+                  ...v,
+                  stockByBranch: {
+                    ...v.stockByBranch,
+                    [o.branchId]: roundStockQty((v.stockByBranch?.[o.branchId] || 0) - soldQty),
+                  },
+                };
+              }),
+            };
+          });
 
           const totalDiscount = Number(
             (o.offerDiscount + o.cartDiscount + o.couponDiscount).toFixed(decimals)
@@ -9428,7 +9576,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             invoiceNumber: o.orderNumber,
             type: 'sale',
             invoiceCategory: 'cash',
-            printFormat: currentTenant.settings.defaultPrintFormat || 'thermal',
+            printFormat: resolveEffectivePrintFormat(currentTenant.settings, 'cash'),
             collectionStatus: 'collected',
             collectedAmount: o.netTotal,
             status: 'completed',
@@ -9567,7 +9715,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       currentTenant.id,
       currentTenant.settings.allowNegativeStock,
       currentTenant.settings.decimals,
-      currentTenant.settings.defaultPrintFormat,
+      currentTenant.settings,
       currentUser.id,
       currentUser.name,
       deviceId,
@@ -9609,6 +9757,10 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       currentUser,
       switchUser,
       isLoggedIn,
+      sessionBootChecking,
+      sessionBootState,
+      sessionBootError,
+      forceManualLogin,
       login,
       logout,
       isSuperAdmin,
@@ -9711,6 +9863,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       deleteProduct,
       deleteVariantSafely,
       upsertCategory,
+      upsertCategoriesBulk,
       deleteCategory,
       upsertUnit,
       deleteUnit,
@@ -9793,6 +9946,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       currentUser,
       switchUser,
       isLoggedIn,
+      sessionBootChecking,
       login,
       logout,
       isSuperAdmin,
@@ -9894,6 +10048,7 @@ export const PosProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       deleteProduct,
       deleteVariantSafely,
       upsertCategory,
+      upsertCategoriesBulk,
       deleteCategory,
       upsertUnit,
       deleteUnit,

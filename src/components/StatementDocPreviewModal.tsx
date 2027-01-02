@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   ExternalLink,
@@ -7,10 +7,16 @@ import {
   X,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import {
+  getConfiguredTemplateOptions,
+  resolveInvoiceCategory,
+  resolvePreferredTemplateKey,
+} from '../services/printTemplates';
 import type {
   AccountingVoucher,
   Invoice,
   InvoicePrintFormat,
+  InvoicePrintTemplateKey,
   PurchaseInvoice,
 } from '../types/pos';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
@@ -28,7 +34,9 @@ import {
 import { BarcodeSvg } from './BarcodeSvg';
 import { CompanyDocumentHeader } from './CompanyDocumentHeader';
 import {
+  formatPageMarginCss,
   getRememberedInvoicePaper,
+  resolveEffectivePrintPreferences,
   setRememberedInvoicePaper,
 } from '../utils/invoicePrintA4';
 import type { DefaultInvoicePaperOption } from '../types/pos';
@@ -42,11 +50,15 @@ export type PreviewableStatementDoc =
 
 interface StatementDocPreviewModalProps {
   target: PreviewableStatementDoc | null;
+  defaultTemplateKey?: InvoicePrintTemplateKey;
+  defaultDotMatrix?: boolean;
   onClose: () => void;
 }
 
 export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> = ({
   target,
+  defaultTemplateKey,
+  defaultDotMatrix = false,
   onClose,
 }) => {
   const {
@@ -60,10 +72,38 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
     notifyToast,
   } = usePos();
 
+  const configuredTemplates = useMemo(
+    () => getConfiguredTemplateOptions(currentTenant.settings),
+    [currentTenant.settings]
+  );
+
   const [paperChoice, setPaperChoice] = useState<DefaultInvoicePaperOption>(() =>
     getRememberedInvoicePaper(currentTenant.id, 'a4')
   );
+  const [selectedTemplateKey, setSelectedTemplateKey] = useState<InvoicePrintTemplateKey>('cash_a4');
+  const [dotMatrixMode, setDotMatrixMode] = useState(false);
   const docPrintRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!target || target.kind !== 'invoice') return;
+    const cat = resolveInvoiceCategory(target.doc);
+    const prefKey =
+      defaultTemplateKey ||
+      resolvePreferredTemplateKey(currentTenant.settings, cat, target.doc.type);
+    setSelectedTemplateKey(prefKey);
+    if (defaultDotMatrix) {
+      setPaperChoice('letter');
+      setDotMatrixMode(true);
+      return;
+    }
+    const tplOpt = configuredTemplates.find((t) => t.key === prefKey);
+    if (tplOpt?.paperType === 'thermal') {
+      setPaperChoice('thermal');
+    } else {
+      setPaperChoice(currentTenant.settings?.paperSize === 'letter' ? 'letter' : 'a4');
+    }
+    setDotMatrixMode(false);
+  }, [target, defaultTemplateKey, defaultDotMatrix, currentTenant.settings, configuredTemplates]);
 
   if (!target) return null;
 
@@ -80,8 +120,15 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
         : target.kind === 'purchase'
         ? target.doc.referenceNo
         : target.doc.voucherNumber;
+    const isThermalDoc = target.kind === 'invoice' && paperChoice === 'thermal';
+    const isLetterDoc = target.kind === 'invoice' && paperChoice === 'letter';
+    const marginCss = formatPageMarginCss(
+      resolveEffectivePrintPreferences(currentTenant.settings).marginsMm
+    );
     printDocument(title, {
       target: docPrintRef.current,
+      pageSize: isThermalDoc ? undefined : isLetterDoc ? 'letter portrait' : 'A4 portrait',
+      pageMargin: isThermalDoc ? '0mm' : marginCss,
     });
   };
 
@@ -171,50 +218,93 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             {target.kind === 'invoice' && (
-              <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPaperChoice('a4');
-                    setRememberedInvoicePaper(currentTenant.id, 'a4');
+              <>
+                <select
+                  data-testid="statement-preview-template-select"
+                  value={selectedTemplateKey}
+                  onChange={(e) => {
+                    const nextKey = e.target.value as InvoicePrintTemplateKey;
+                    setSelectedTemplateKey(nextKey);
+                    const picked = configuredTemplates.find((t) => t.key === nextKey);
+                    if (picked) {
+                      if (picked.paperType === 'thermal') {
+                        setPaperChoice('thermal');
+                        setDotMatrixMode(false);
+                      } else if (paperChoice === 'thermal') {
+                        setPaperChoice('a4');
+                      }
+                    }
                   }}
-                  className={`px-2.5 py-1.5 font-semibold ${
-                    paperChoice === 'a4'
-                      ? 'bg-teal-700 text-white'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
-                  }`}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 font-semibold max-w-[210px]"
                 >
-                  A4
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPaperChoice('letter');
-                    setRememberedInvoicePaper(currentTenant.id, 'letter');
-                  }}
-                  className={`px-2.5 py-1.5 font-semibold ${
-                    paperChoice === 'letter'
-                      ? 'bg-teal-700 text-white'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  Letter
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPaperChoice('thermal');
-                    setRememberedInvoicePaper(currentTenant.id, 'thermal');
-                  }}
-                  className={`px-2.5 py-1.5 font-semibold ${
-                    paperChoice === 'thermal'
-                      ? 'bg-teal-700 text-white'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  حراري
-                </button>
-              </div>
+                  {configuredTemplates.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDotMatrixMode(false);
+                      setPaperChoice('a4');
+                      setRememberedInvoicePaper(currentTenant.id, 'a4');
+                    }}
+                    className={`px-2.5 py-1.5 font-semibold ${
+                      paperChoice === 'a4'
+                        ? 'bg-teal-700 text-white'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    A4
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDotMatrixMode(false);
+                      setPaperChoice('letter');
+                      setRememberedInvoicePaper(currentTenant.id, 'letter');
+                    }}
+                    className={`px-2.5 py-1.5 font-semibold ${
+                      paperChoice === 'letter' && !dotMatrixMode
+                        ? 'bg-teal-700 text-white'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Letter
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPaperChoice('letter');
+                      setDotMatrixMode(true);
+                    }}
+                    className={`px-2.5 py-1.5 font-semibold ${
+                      dotMatrixMode
+                        ? 'bg-teal-700 text-white'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Dot-Matrix
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDotMatrixMode(false);
+                      setPaperChoice('thermal');
+                      setRememberedInvoicePaper(currentTenant.id, 'thermal');
+                    }}
+                    className={`px-2.5 py-1.5 font-semibold ${
+                      paperChoice === 'thermal'
+                        ? 'bg-teal-700 text-white'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    حراري
+                  </button>
+                </div>
+              </>
             )}
             <button
               type="button"
@@ -289,17 +379,29 @@ export const StatementDocPreviewModal: React.FC<StatementDocPreviewModalProps> =
         {/* Printable Document Body */}
         <div className="p-4 sm:p-6 overflow-x-auto overflow-y-auto bg-slate-100/70 dark:bg-slate-950/60 print:bg-white print:p-0">
           <div ref={docPrintRef}>
-          {target.kind === 'invoice' && (
-            <InvoicePrintDocument
-              invoice={target.doc}
-              tenant={currentTenant}
-              branch={branches.find((b) => b.id === target.doc.branchId)}
-              customers={customers}
-              salesReps={salesReps}
-              overrideFormat={printFormatOverride}
-              overridePaperSize={paperChoice === 'letter' ? 'letter' : 'a4'}
-            />
-          )}
+          {target.kind === 'invoice' && (() => {
+            const pickedTpl = configuredTemplates.find((t) => t.key === selectedTemplateKey)?.template;
+            return (
+              <InvoicePrintDocument
+                invoice={target.doc}
+                tenant={currentTenant}
+                branch={branches.find((b) => b.id === target.doc.branchId)}
+                customers={customers}
+                salesReps={salesReps}
+                overrideFormat={printFormatOverride}
+                overridePaperSize={paperChoice === 'letter' ? 'letter' : 'a4'}
+                dotMatrix={paperChoice === 'letter' && dotMatrixMode}
+                overrideTemplate={
+                  pickedTpl
+                    ? {
+                        ...pickedTpl,
+                        paperType: printFormatOverride === 'thermal' ? 'thermal' : 'a4',
+                      }
+                    : undefined
+                }
+              />
+            );
+          })()}
 
           {target.kind === 'purchase' && (() => {
             const p = target.doc;

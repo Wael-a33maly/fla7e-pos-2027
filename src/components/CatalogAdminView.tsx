@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { exportCsv, usePos } from '../context/PosContext';
 import { Branch, Category, Customer, DeliveryHierarchyConfig, Product, ProductVariant, StoreDeliveryZone, Unit } from '../types/pos';
+import { isSystemCashCustomer } from '../utils/cashCustomer';
 import { formatDateEn, formatDateTimeEn } from '../utils/formatters';
 import {
   WAREHOUSE_TYPE_META,
@@ -36,13 +37,23 @@ import {
   roundQty,
 } from '../utils/warehouseHelpers';
 import { BarcodeSvg } from './BarcodeSvg';
+import { VariantUnitsEditor } from './catalog/VariantUnitsEditor';
+import {
+  countAdditionalVariantUnits,
+  hasAdditionalVariantUnits,
+  isMultiUnitEnabled,
+  isProductStockable,
+  parseVariantUnitsFromCsv,
+  serializeVariantUnitsForCsv,
+  validateVariantUnits,
+} from '../utils/variantUnits';
 import { printDocument } from '../utils/print';
 import { OpeningBalanceEditor, getOpeningBalanceTotal } from './ui/OpeningBalanceEditor';
 import { CascadingGeoPicker } from './ui/CascadingGeoPicker';
 import type { OpeningBalanceInstallmentRow, OpeningBalanceMode } from '../types/pos';
 import { getTodayIsoDate } from '../utils/installmentsEngine';
-import { exportStyledExcelWorkbook, readExcelFileRows } from '../utils/excelExport';
-import { exportCategoriesExcel, exportCategoriesTemplateExcel } from '../utils/categoryImportExport';
+import { exportPlainCsv, exportStyledExcelWorkbook, readExcelFileRows } from '../utils/excelExport';
+import { exportCategoriesCsv, exportCategoriesExcel, exportCategoriesTemplateExcel } from '../utils/categoryImportExport';
 import { CategoryImportModal } from './catalog/CategoryImportExportModal';
 import { mergeChartOfAccounts } from '../utils/accountingEngine';
 import {
@@ -213,6 +224,12 @@ export const CatalogAdminView: React.FC = () => {
   const [showProductModal, setShowProductModal] = useState(false);
   const [productModalTab, setProductModalTab] = useState<'basic' | 'variants' | 'store'>('basic');
   const [expandedVariantId, setExpandedVariantId] = useState<string | null>(null);
+  const [pendingBaseUnitChange, setPendingBaseUnitChange] = useState<{
+    variantIdx: number;
+    variantName: string;
+    nextUnitId: string;
+    extraCount: number;
+  } | null>(null);
   const [previewProductId, setPreviewProductId] = useState<string | null>(null);
   const [previewVarSearch, setPreviewVarSearch] = useState('');
   const [previewShowBarcodes, setPreviewShowBarcodes] = useState(false);
@@ -247,6 +264,7 @@ export const CatalogAdminView: React.FC = () => {
     lowStockThreshold: number;
     isWeighted: boolean;
     active: boolean;
+    variantUnitsJson?: string;
     actionLabel: 'منتج جديد' | 'إضافة تباين' | 'تحديث تباين';
   }
   const [showImportModal, setShowImportModal] = useState(false);
@@ -470,6 +488,7 @@ export const CatalogAdminView: React.FC = () => {
     let lowStockCount = 0;
     let costValue = 0;
     filteredProducts.forEach((p) => {
+      const stockable = isProductStockable(p);
       p.variants.forEach((v) => {
         variantsCount += 1;
         const branchIdsToCheck = effectiveBranchFilter !== 'all' ? [effectiveBranchFilter] : p.branchIds;
@@ -478,10 +497,10 @@ export const CatalogAdminView: React.FC = () => {
         branchIdsToCheck.forEach((bId) => {
           const qty = v.stockByBranch[bId] ?? 0;
           varTotalQty += qty;
-          if (qty <= v.lowStockThreshold) varIsLow = true;
+          if (stockable && qty <= v.lowStockThreshold) varIsLow = true;
         });
         if (varIsLow) lowStockCount += 1;
-        costValue += varTotalQty * v.cost;
+        if (stockable) costValue += varTotalQty * v.cost;
       });
     });
     return {
@@ -732,6 +751,7 @@ export const CatalogAdminView: React.FC = () => {
       imageUrls: [],
       branchIds: defaultBranchIds,
       warehouseIds: defaultWhIds,
+      isStockable: true,
       active: true,
       variants: [
         {
@@ -1117,13 +1137,32 @@ export const CatalogAdminView: React.FC = () => {
         const categoryName = getCellValue(raw, ['الفئة', 'التصنيف', 'category']) || categories[0]?.name || 'عام';
         const variantName = getCellValue(raw, ['اسم التباين', 'التباين', 'variant', 'variant name']) || 'حبة قياسية';
         const unitName = getCellValue(raw, ['الوحدة', 'وحدة القياس', 'unit']) || units[0]?.name || 'حبة';
-        const barcodeRaw = getCellValue(raw, ['الباركود', 'barcode']);
+        const normalizeDigits = (val: string) =>
+          val
+            .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+            .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+        const parseNum = (val: string) => {
+          const cleaned = normalizeDigits(val).replace(/٬/g, '').replace(/,/g, '.').trim();
+          const n = parseFloat(cleaned);
+          return Number.isFinite(n) ? n : 0;
+        };
+        const normalizeBarcode = (val: string) => {
+          const trimmed = normalizeDigits(val).trim();
+          if (!trimmed) return '';
+          if (/^\d+(\.\d+)?e\+\d+$/i.test(trimmed)) {
+            const num = Number(trimmed);
+            if (Number.isFinite(num)) return num.toFixed(0);
+          }
+          return trimmed.replace(/\.0+$/, '');
+        };
+
+        const barcodeRaw = normalizeBarcode(getCellValue(raw, ['الباركود', 'barcode']));
         const skuRaw = getCellValue(raw, ['sku', 'رمز الصنف', 'الكود']);
-        const costRaw = parseFloat(getCellValue(raw, ['التكلفة', 'سعر التكلفة', 'cost'])) || 0;
-        const priceRaw = parseFloat(getCellValue(raw, ['سعر البيع', 'السعر', 'price'])) || 0;
-        const stockRaw = parseFloat(getCellValue(raw, ['الرصيد الافتتاحي', 'الرصيد', 'الكمية', 'stock', 'qty'])) || 0;
+        const costRaw = parseNum(getCellValue(raw, ['التكلفة', 'سعر التكلفة', 'cost']));
+        const priceRaw = parseNum(getCellValue(raw, ['سعر البيع', 'السعر', 'price']));
+        const stockRaw = parseNum(getCellValue(raw, ['الرصيد الافتتاحي', 'الرصيد', 'الكمية', 'stock', 'qty']));
         const thresholdRaw =
-          parseFloat(getCellValue(raw, ['حد التنبيه', 'الحد الأدنى', 'threshold'])) ||
+          parseNum(getCellValue(raw, ['حد التنبيه', 'الحد الأدنى', 'threshold'])) ||
           currentTenant.settings.lowStockDefaultThreshold;
         const weightedVal = getCellValue(raw, ['منتج ميزان (نعم/لا)', 'منتج ميزان', 'ميزان', 'weighted']).toLowerCase();
         const isWeighted = ['نعم', 'yes', 'true', '1'].includes(weightedVal);
@@ -1165,6 +1204,9 @@ export const CatalogAdminView: React.FC = () => {
           lowStockThreshold: Math.max(0, thresholdRaw),
           isWeighted,
           active,
+          variantUnitsJson: isMultiUnitEnabled(currentTenant.settings)
+            ? getCellValue(raw, ['variant_units_json', 'وحدات التباين'])
+            : undefined,
           actionLabel,
         });
       });
@@ -1180,6 +1222,8 @@ export const CatalogAdminView: React.FC = () => {
           : 'تعذر قراءة الملف. تأكد من أنه ملف Excel (.xlsx) أو CSV صالح.'
       );
       setImportRows([]);
+    } finally {
+      if (excelInputRef.current) excelInputRef.current.value = '';
     }
   };
 
@@ -1274,6 +1318,13 @@ export const CatalogAdminView: React.FC = () => {
               nextStock[bId] = row.stock;
             }
           });
+          const importedUnits = isMultiUnitEnabled(currentTenant.settings)
+            ? parseVariantUnitsFromCsv(
+                row.variantUnitsJson,
+                { id: v.id, unitId, barcode: row.barcode || v.barcode },
+                new Set([...units.map((u) => u.id), ...createdUnits.map((u) => u.id)])
+              )
+            : undefined;
           return {
             ...v,
             name: row.variantName,
@@ -1284,6 +1335,7 @@ export const CatalogAdminView: React.FC = () => {
             isWeighable: row.isWeighted,
             stockByBranch: nextStock,
             stockByWarehouse: nextStockByWh,
+            ...(importedUnits ? { variantUnits: importedUnits } : {}),
           };
         });
         updatedCount += 1;
@@ -1307,8 +1359,16 @@ export const CatalogAdminView: React.FC = () => {
         }
       });
 
+      const newVarId = `var_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const parsedNewUnits = isMultiUnitEnabled(currentTenant.settings)
+        ? parseVariantUnitsFromCsv(
+            row.variantUnitsJson,
+            { id: newVarId, unitId, barcode: row.barcode },
+            new Set([...units.map((u) => u.id), ...createdUnits.map((u) => u.id)])
+          )
+        : undefined;
       const newVariant: ProductVariant = {
-        id: `var_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        id: newVarId,
         sku: row.sku,
         barcode: row.barcode,
         name: row.variantName,
@@ -1319,6 +1379,7 @@ export const CatalogAdminView: React.FC = () => {
         stockByWarehouse: newStockWhMap,
         lowStockThreshold: row.lowStockThreshold,
         isWeighable: row.isWeighted,
+        ...(parsedNewUnits ? { variantUnits: parsedNewUnits } : {}),
       };
 
       if (matchedProd) {
@@ -1336,6 +1397,7 @@ export const CatalogAdminView: React.FC = () => {
           nameEn: row.productNameEn || undefined,
           branchIds: [...targetBranches],
           warehouseIds: Array.from(new Set(targetWhIds)),
+          isStockable: true,
           active: row.active,
           variants: [newVariant],
         };
@@ -2013,26 +2075,79 @@ export const CatalogAdminView: React.FC = () => {
               </button>
               <button
                 type="button"
+                data-testid="export-products-excel-btn"
                 onClick={() =>
                   exportCsv(
-                    `products-${currentTenant.slug}.csv`,
-                    ['المنتج', 'الاسم الانجليزي', 'الفئة', 'التباين', 'الباركود', 'SKU', 'التكلفة', 'السعر', 'الربح'],
+                    `products-${currentTenant.slug}.xlsx`,
+                    ['اسم المنتج', 'الاسم الانجليزي', 'الفئة', 'اسم التباين', 'الوحدة', 'الباركود', 'SKU', 'التكلفة', 'سعر البيع', 'الرصيد الافتتاحي', 'حد التنبيه', 'منتج ميزان (نعم/لا)', 'الحالة (نشط/متوقف)'],
                     filteredProducts.flatMap((p) => {
                       const catName = categories.find((c) => c.id === p.categoryId)?.name || '';
-                      return p.variants.map((v) => [
-                        p.name,
-                        p.nameEn || '',
-                        catName,
-                        v.name,
-                        v.barcode,
-                        v.sku,
-                        v.cost,
-                        v.price,
-                        Number((v.price - v.cost).toFixed(currentTenant.settings.decimals)),
-                      ]);
+                      return p.variants.map((v) => {
+                        const unitName = units.find((u) => u.id === v.unitId)?.name || 'حبة';
+                        const branchStock = Number(v.stockByBranch?.[currentBranch.id] ?? 0);
+                        return [
+                          p.name,
+                          p.nameEn || '',
+                          catName,
+                          v.name,
+                          unitName,
+                          v.barcode,
+                          v.sku,
+                          v.cost,
+                          v.price,
+                          branchStock,
+                          v.lowStockThreshold,
+                          v.isWeighable ? 'نعم' : 'لا',
+                          p.active ? 'نشط' : 'متوقف',
+                        ];
+                      });
                     })
                   )
                 }
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-teal-200 dark:border-teal-800/60 text-teal-800 dark:text-teal-300 text-xs font-semibold hover:bg-teal-50 dark:hover:bg-teal-950/30 whitespace-nowrap"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>تصدير Excel</span>
+              </button>
+              <button
+                type="button"
+                data-testid="export-products-csv-btn"
+                onClick={() => {
+                  const multiOn = isMultiUnitEnabled(currentTenant.settings);
+                  const headers = [
+                    'اسم المنتج', 'الاسم الانجليزي', 'الفئة', 'اسم التباين', 'الوحدة',
+                    'الباركود', 'SKU', 'التكلفة', 'سعر البيع', 'الرصيد الافتتاحي',
+                    'حد التنبيه', 'منتج ميزان (نعم/لا)', 'الحالة (نشط/متوقف)',
+                    ...(multiOn ? ['variant_units_json'] : []),
+                  ];
+                  exportPlainCsv(
+                    `products-${currentTenant.slug}.csv`,
+                    headers,
+                    filteredProducts.flatMap((p) => {
+                      const catName = categories.find((c) => c.id === p.categoryId)?.name || '';
+                      return p.variants.map((v) => {
+                        const unitName = units.find((u) => u.id === v.unitId)?.name || 'حبة';
+                        const branchStock = Number(v.stockByBranch?.[currentBranch.id] ?? 0);
+                        return [
+                          p.name,
+                          p.nameEn || '',
+                          catName,
+                          v.name,
+                          unitName,
+                          v.barcode,
+                          v.sku,
+                          v.cost,
+                          v.price,
+                          branchStock,
+                          v.lowStockThreshold,
+                          v.isWeighable ? 'نعم' : 'لا',
+                          p.active ? 'نشط' : 'متوقف',
+                          ...(multiOn ? [serializeVariantUnitsForCsv(v, currentTenant.settings)] : []),
+                        ];
+                      });
+                    })
+                  );
+                }}
                 className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
@@ -2371,20 +2486,12 @@ export const CatalogAdminView: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      exportCsv(
-                        `categories-${currentTenant.slug}.csv`,
-                        ['المعرف', 'اسم الفئة', 'معرف الفئة الأب', 'الفئة الأب', 'الترتيب', 'عدد المنتجات'],
-                        categories.map((c) => [
-                          c.id,
-                          c.name,
-                          c.parentId || '',
-                          categories.find((p) => p.id === c.parentId)?.name || 'رئيسية',
-                          c.sortOrder,
-                          products.filter((p) => p.categoryId === c.id).length,
-                        ])
-                      )
-                    }
+                    data-testid="export-categories-csv-btn"
+                    onClick={() => {
+                      const countMap = new Map<string, number>();
+                      products.forEach((p) => countMap.set(p.categoryId, (countMap.get(p.categoryId) || 0) + 1));
+                      exportCategoriesCsv(categories, countMap, currentTenant.slug);
+                    }}
                     className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold inline-flex items-center gap-1 hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -3765,7 +3872,14 @@ export const CatalogAdminView: React.FC = () => {
                       return (
                         <tr key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                           <td className="py-2.5 px-4">
-                            <div className="font-bold">{c.name}</div>
+                            <div className="font-bold inline-flex items-center gap-1.5">
+                              <span>{c.name}</span>
+                              {isSystemCashCustomer(c) && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-teal-200 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300">
+                                  ثابت
+                                </span>
+                              )}
+                            </div>
                             {geoPath && (
                               <div className="text-[11px] font-semibold text-teal-700 dark:text-teal-400">
                                 {geoPath}
@@ -3825,7 +3939,7 @@ export const CatalogAdminView: React.FC = () => {
                                   <Edit3 className="w-3.5 h-3.5" />
                                   <span>تعديل</span>
                                 </button>
-                                {can('customers.delete') && renderDeleteButton(`cus_${c.id}`, () => deleteCustomer(c.id))}
+                                {can('customers.delete') && !isSystemCashCustomer(c) && renderDeleteButton(`cus_${c.id}`, () => deleteCustomer(c.id))}
                               </>
                             )}
                           </td>
@@ -4665,6 +4779,27 @@ export const CatalogAdminView: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* P9-B: Product-level stock tracking flag (ALWAYS visible regardless of enableMultiUnit) */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50 p-3">
+                    <label className="flex items-start gap-2.5 cursor-pointer" data-testid="product-is-stockable-label">
+                      <input
+                        type="checkbox"
+                        data-testid="product-is-stockable-checkbox"
+                        checked={editingProduct.isStockable !== false}
+                        onChange={(e) =>
+                          setEditingProduct({ ...editingProduct, isStockable: e.target.checked })
+                        }
+                        className="mt-0.5 w-4 h-4 accent-teal-700"
+                      />
+                      <div>
+                        <span className="font-bold text-slate-900 dark:text-slate-100 block">منتج مخزني</span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          إن كان غير مخزني: يُباع ولا يؤثر على المخزون، ويُتتبع فقط عدد الوحدات المُباعة
+                        </span>
+                      </div>
+                    </label>
+                  </div>
+
                   {/* Multi-Image Product Upload (1-5 images, primary + gallery) & Quota Meter */}
                   {(() => {
                     const editingImages = normalizeProductImages(editingProduct);
@@ -5213,9 +5348,20 @@ export const CatalogAdminView: React.FC = () => {
                                 </label>
                                 <select
                                   value={v.unitId}
+                                  data-testid={`variant-base-unit-select-${idx}`}
                                   onChange={(e) => {
+                                    const nextUnitId = e.target.value;
+                                    if (nextUnitId !== v.unitId && hasAdditionalVariantUnits(v)) {
+                                      setPendingBaseUnitChange({
+                                        variantIdx: idx,
+                                        variantName: v.name || `#${idx + 1}`,
+                                        nextUnitId,
+                                        extraCount: countAdditionalVariantUnits(v),
+                                      });
+                                      return;
+                                    }
                                     const next = [...editingProduct.variants];
-                                    next[idx] = { ...v, unitId: e.target.value };
+                                    next[idx] = { ...v, unitId: nextUnitId };
                                     setEditingProduct({ ...editingProduct, variants: next });
                                   }}
                                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
@@ -5228,13 +5374,33 @@ export const CatalogAdminView: React.FC = () => {
                                 </select>
                               </div>
                               <div>
-                                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                                <label
+                                  className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1"
+                                  title={
+                                    editingProduct.isStockable === false
+                                      ? 'تكلفة المنتج غير المخزني لا تُستخدم في المخزون. تستخدم فقط لحساب الربح الإجمالي.'
+                                      : undefined
+                                  }
+                                >
                                   التكلفة
+                                  {editingProduct.isStockable === false && (
+                                    <span
+                                      className="mr-1 inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 text-[9px] font-bold cursor-help"
+                                      title="تكلفة المنتج غير المخزني لا تُستخدم في المخزون. تستخدم فقط لحساب الربح الإجمالي."
+                                    >
+                                      !
+                                    </span>
+                                  )}
                                 </label>
                                 <input
                                   type="number"
                                   step="any"
                                   value={v.cost}
+                                  title={
+                                    editingProduct.isStockable === false
+                                      ? 'تكلفة المنتج غير المخزني لا تُستخدم في المخزون. تستخدم فقط لحساب الربح الإجمالي.'
+                                      : undefined
+                                  }
                                   onChange={(e) => {
                                     const next = [...editingProduct.variants];
                                     next[idx] = { ...v, cost: parseFloat(e.target.value) || 0 };
@@ -5242,6 +5408,14 @@ export const CatalogAdminView: React.FC = () => {
                                   }}
                                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 tabular-nums"
                                 />
+                                {editingProduct.isStockable === false && (
+                                  <p
+                                    data-testid={`non-stockable-cost-hint-${idx}`}
+                                    className="mt-1 text-[10px] leading-snug text-amber-700 dark:text-amber-300"
+                                  >
+                                    تكلفة المنتج غير المخزني لا تُستخدم في المخزون. تستخدم فقط لحساب الربح الإجمالي.
+                                  </p>
+                                )}
                               </div>
                               <div>
                                 <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
@@ -5399,6 +5573,21 @@ export const CatalogAdminView: React.FC = () => {
                                 </div>
                               )}
                             </div>
+
+                            {/* P9-B: Variant-level Multi-Unit Editor (shown ONLY when settings.enableMultiUnit=true) */}
+                            {isMultiUnitEnabled(currentTenant.settings) && (
+                              <VariantUnitsEditor
+                                variant={v}
+                                units={units}
+                                decimals={currentTenant.settings.decimals}
+                                formatMoney={formatMoney}
+                                onChangeUnits={(nextUnits) => {
+                                  const next = [...editingProduct.variants];
+                                  next[idx] = { ...v, variantUnits: nextUnits };
+                                  setEditingProduct({ ...editingProduct, variants: next });
+                                }}
+                              />
+                            )}
 
                             {/* Stock ONLY for Authorized Warehouses per Active Branch */}
                             {activeBranches.length === 0 ? (
@@ -5748,7 +5937,22 @@ export const CatalogAdminView: React.FC = () => {
                       setProductModalTab('basic');
                       return;
                     }
-                    upsertProduct(editingProduct);
+                    if (isMultiUnitEnabled(currentTenant.settings)) {
+                      for (const v of editingProduct.variants) {
+                        if (v.variantUnits && v.variantUnits.length > 0) {
+                          const res = validateVariantUnits(v, v.variantUnits);
+                          if (!res.valid) {
+                            notifyToast('error', `تباين "${v.name}": ${res.error}`);
+                            setProductModalTab('variants');
+                            return;
+                          }
+                        }
+                      }
+                    }
+                    upsertProduct({
+                      ...editingProduct,
+                      isStockable: editingProduct.isStockable !== false,
+                    });
                     setShowProductModal(false);
                   }}
                   className="px-5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 shadow-sm"
@@ -6095,6 +6299,62 @@ export const CatalogAdminView: React.FC = () => {
                 className="px-5 py-2 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 disabled:opacity-40"
               >
                 تأكيد استيراد {zoneImportRows.length > 0 ? `(${zoneImportRows.length} منطقة)` : ''}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingBaseUnitChange && editingProduct && (
+        <div
+          className="fixed inset-0 z-[70] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          data-testid="base-unit-change-modal"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                تأكيد تغيير الوحدة الأساسية
+              </h3>
+            </div>
+            <div className="px-5 py-4 space-y-2 text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+              <p>
+                يوجد وحدات إضافية مرتبطة بهذا التباين. تغيير الوحدة الأساسية سيحذفها. هل تريد المتابعة؟
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                التباين: <span className="font-semibold text-slate-800 dark:text-slate-200">{pendingBaseUnitChange.variantName}</span> — عدد الوحدات الإضافية: <span className="font-bold tabular-nums">{pendingBaseUnitChange.extraCount}</span>
+              </p>
+            </div>
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                data-testid="cancel-base-unit-change-btn"
+                onClick={() => setPendingBaseUnitChange(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-base-unit-change-btn"
+                onClick={() => {
+                  const next = [...editingProduct.variants];
+                  const target = next[pendingBaseUnitChange.variantIdx];
+                  if (target) {
+                    next[pendingBaseUnitChange.variantIdx] = {
+                      ...target,
+                      unitId: pendingBaseUnitChange.nextUnitId,
+                      variantUnits: [],
+                    };
+                    setEditingProduct({ ...editingProduct, variants: next });
+                  }
+                  setPendingBaseUnitChange(null);
+                }}
+                className="px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700"
+              >
+                حذف الوحدات الإضافية والمتابعة
               </button>
             </div>
           </div>

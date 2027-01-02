@@ -25,6 +25,7 @@ import {
   Trash2,
   Upload,
   Users,
+  XCircle,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { formatDateTimeEn } from '../utils/formatters';
@@ -166,6 +167,18 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
       retryCount: number;
     };
   } | null>(null);
+  const [adminStats, setAdminStats] = useState<{
+    driver: string;
+    tableCount: number;
+  } | null>(null);
+  const [dataPathInfo, setDataPathInfo] = useState<{
+    dataDir: string;
+    resolvedFrom: 'env' | 'default';
+    insideBuildDir: boolean;
+    writable: boolean;
+    error: string | null;
+    migrationHint: string;
+  } | null>(null);
   const [serverAuditLogs, setServerAuditLogs] = useState<
     Array<{
       id: string;
@@ -178,6 +191,26 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
   >([]);
   const [auditQuery, setAuditQuery] = useState('');
   const [auditLoading, setAuditLoading] = useState(false);
+
+  const [deploymentReadiness, setDeploymentReadiness] = useState<{
+    ready: boolean;
+    checks: Record<string, { passed: boolean; message: string }>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (activeTab === 'hosting' && canHosting) {
+      fetch('/api/v1/admin/deployment-readiness', {
+        headers: getAuthHeaders(),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((json) => {
+          if (json?.success) {
+            setDeploymentReadiness(json);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [activeTab, canHosting, getAuthHeaders]);
 
   useEffect(() => {
     Promise.all([
@@ -227,6 +260,24 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
           if (json?.success) setDbHealth(json);
         })
         .catch(() => {});
+      fetch('/api/v1/admin/stats', {
+        headers: getAuthHeaders(),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((json) => {
+          if (json?.success) setAdminStats(json);
+        })
+        .catch(() => {});
+      if (isSuperAdmin) {
+        fetch('/api/v1/admin/data-path', {
+          headers: getAuthHeaders(),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((json) => {
+            if (json?.success) setDataPathInfo(json);
+          })
+          .catch(() => {});
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, currentTenant.id]);
@@ -869,6 +920,27 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
               </div>
             </label>
 
+            <label
+              className="flex items-start gap-3 p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 cursor-pointer"
+              data-testid="setting-enable-multi-unit-label"
+            >
+              <input
+                type="checkbox"
+                data-testid="setting-enable-multi-unit"
+                checked={Boolean(form.enableMultiUnit)}
+                onChange={(e) => setForm({ ...form, enableMultiUnit: e.target.checked })}
+                className="mt-0.5 rounded border-slate-300 text-indigo-700 focus:ring-indigo-600"
+              />
+              <div>
+                <div className="font-bold text-slate-900 dark:text-slate-100">
+                  تفعيل الوحدات المتعددة للتباينات
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  يتيح تعريف وحدات بيع وشراء إضافية (مثل: كرتونة / باكت / كيس) لكل تباين مع معامل تحويل وباركود وسعر مخصص. عند التعطيل يعمل النظام بالسلوك القياسي (وحدة أساسية واحدة).
+                </div>
+              </div>
+            </label>
+
             <label className="flex items-start gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 cursor-pointer">
               <input
                 type="checkbox"
@@ -1003,7 +1075,7 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
                   حزمة التطبيق وقاعدة البيانات المحدّثة للاستضافة
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                  يتم بناء آخر نسخة من الواجهة والخادم (`server.js` / `app.js`) وملف قاعدة البيانات (`database/a33maly_mysql_schema.sql`) تلقائياً داخل ملف ZIP واحد جاهز للرفع.
+                  يتم بناء آخر نسخة من الواجهة والخادم (<span dir="ltr">server.js / app.js</span>) وملف قاعدة البيانات تلقائياً عند تفعيل البناء، أو استخدم <code className="px-1 rounded bg-slate-100 dark:bg-slate-800" dir="ltr">npm run package:release</code> لتوليد أرشيف الإنتاج الكامل، بينما يوفّر <span dir="ltr">/api/v1/hosting/download-prebuild</span> ملفات الواجهة المبنية (<span dir="ltr">prebuilt-only</span>).
                 </p>
               </div>
             </div>
@@ -1053,7 +1125,7 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
               <div className="text-slate-500 text-[11px]">محرك قاعدة البيانات والمزامنة</div>
               <div className="font-bold font-mono-tabular mt-1 text-sm flex items-center justify-between gap-2">
-                <span>{(dbHealth?.driver || pkgInfo?.dbDriver || 'file').toUpperCase()} · {dbHealth?.tableCount || 38} جدول</span>
+                <span>{(dbHealth?.driver || adminStats?.driver || pkgInfo?.dbDriver || 'file').toUpperCase()} · {dbHealth?.tableCount ?? adminStats?.tableCount ?? '—'} جدول</span>
                 {dbHealth?.driver === 'mysql' ? (
                   <span
                     className={`px-2 py-0.5 rounded text-[10px] font-sans ${
@@ -1081,6 +1153,73 @@ export const SettingsView: React.FC<{ forcedTab?: SettingsTabKey }> = ({ forcedT
               )}
             </div>
           </div>
+
+          {/* Live Deployment Readiness Checklist */}
+          <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h4 className="font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-teal-700" />
+                <span>تقرير جاهزية النشر المباشر (Deployment Readiness)</span>
+              </h4>
+              <span
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold ${
+                  deploymentReadiness?.ready
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                }`}
+              >
+                {deploymentReadiness?.ready ? 'جاهز تماماً للإنتاج (Ready)' : 'يحتاج مراجعة الإعدادات (Check Env)'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {deploymentReadiness?.checks &&
+                Object.entries(deploymentReadiness.checks).map(([key, check]) => (
+                  <div
+                    key={key}
+                    className={`p-3 rounded-lg border flex items-center gap-2.5 ${
+                      check.passed
+                        ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                        : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900'
+                    }`}
+                  >
+                    {check.passed ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    ) : (
+                      <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold text-slate-800 dark:text-slate-200 capitalize">{key}</div>
+                      <div className="text-[10px] text-slate-500 truncate" title={check.message}>
+                        {check.message}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+            </div>
+          </div>
+
+          {dataPathInfo && (
+            <div
+              data-testid="data-dir-status-card"
+              className={`p-4 rounded-xl border ${
+                dataPathInfo.insideBuildDir
+                  ? 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                  : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-black text-xs">
+                  {dataPathInfo.insideBuildDir
+                    ? 'البيانات في مجلد مؤقت — فعّل DATA_DIR'
+                    : 'البيانات في مسار مستقل'}
+                </span>
+                <span className="font-mono-tabular text-[11px] opacity-90" dir="ltr">
+                  {dataPathInfo.dataDir}
+                </span>
+              </div>
+              <div className="text-[11px] mt-1 opacity-90">{dataPathInfo.migrationHint}</div>
+            </div>
+          )}
 
           <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">

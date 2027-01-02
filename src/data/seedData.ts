@@ -152,6 +152,7 @@ export const INITIAL_SEED: AppSeedBundle = {
               'under_collection_receipts',
               'other_receipt_vouchers',
             ],
+            includeCashInSalesCommission: true,
             active: true,
             createdAt: '2025-02-01T08:00:00.000Z',
             tiers: [
@@ -196,6 +197,7 @@ export const INITIAL_SEED: AppSeedBundle = {
               'under_collection_receipts',
               'other_receipt_vouchers',
             ],
+            includeCashInSalesCommission: true,
             active: true,
             createdAt: '2025-02-01T08:00:00.000Z',
             tiers: [

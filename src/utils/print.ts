@@ -69,7 +69,7 @@ export function computeLabelElementMetrics(
 export interface PrintDocumentOptions {
   /** Optional specific printable DOM element to isolate cleanly on print. */
   target?: HTMLElement | null;
-  /** CSS @page size value, e.g. "80mm auto", "58mm auto", "A4 portrait", "letter portrait", "50mm 30mm". */
+  /** CSS @page size value, e.g. "80mm 200mm", "A4 portrait", "letter portrait", "50mm 30mm" (for thermal targets, omit to compute exact height automatically). */
   pageSize?: string;
   /** CSS @page margin value, e.g. "0mm" or "10mm 10mm 10mm 10mm". */
   pageMargin?: string;
@@ -184,30 +184,49 @@ export function printDocument(title?: string, options?: PrintDocumentOptions): v
     let resolvedPageSize = options.pageSize;
     let resolvedPageMargin = options.pageMargin;
 
-    if (!resolvedPageSize) {
-      const paperEl = options.target.matches('[data-invoice-paper]')
-        ? options.target
-        : options.target.querySelector<HTMLElement>('[data-invoice-paper]');
-      const paperAttr = paperEl?.getAttribute('data-invoice-paper') || '';
-      const paperLower = paperAttr.toLowerCase();
-      if (paperLower.startsWith('thermal-')) {
-        const w = paperLower.replace('thermal-', '') || '80mm';
-        resolvedPageSize = `${w} auto`;
-        resolvedPageMargin = resolvedPageMargin ?? '0mm';
-      } else if (paperLower === 'letter') {
+    const paperEl = options.target.matches('[data-invoice-paper]')
+      ? options.target
+      : options.target.querySelector<HTMLElement>('[data-invoice-paper]');
+    const paperAttr = paperEl?.getAttribute('data-invoice-paper') || '';
+    const paperLower = paperAttr.toLowerCase();
+
+    const thermalWidthMatch = resolvedPageSize?.trim().match(/^(58mm|80mm)\s+auto$/i);
+    const isThermalTarget =
+      Boolean(thermalWidthMatch) ||
+      (!resolvedPageSize && paperLower.startsWith('thermal-'));
+
+    if (isThermalTarget) {
+      const w = thermalWidthMatch?.[1]?.toLowerCase() || paperLower.replace('thermal-', '') || '80mm';
+      const thermalNode =
+        (options.target.matches('.invoice-print-thermal')
+          ? options.target
+          : options.target.querySelector<HTMLElement>('.invoice-print-thermal')) ||
+        paperEl ||
+        options.target;
+      const measuredPx = Math.max(
+        thermalNode?.scrollHeight || 0,
+        thermalNode?.getBoundingClientRect().height || 0,
+        420
+      );
+      const heightMm = Math.max(120, Math.min(2400, Math.ceil(measuredPx / CSS_PX_PER_MM) + 16));
+      resolvedPageSize = `${w} ${heightMm}mm`;
+      resolvedPageMargin = '0mm';
+    } else if (!resolvedPageSize) {
+      if (paperLower === 'letter') {
         resolvedPageSize = 'letter portrait';
       } else if (paperLower === 'a4') {
         resolvedPageSize = 'A4 portrait';
       }
-      if (resolvedPageMargin === undefined && paperEl) {
-        const mRaw = paperEl.getAttribute('data-eff-margins');
-        if (mRaw) {
-          try {
-            const m = JSON.parse(mRaw) as { top?: number; right?: number; bottom?: number; left?: number };
-            resolvedPageMargin = `${m.top ?? 10}mm ${m.right ?? 10}mm ${m.bottom ?? 10}mm ${m.left ?? 10}mm`;
-          } catch {
-            // ignore malformed margins attribute
-          }
+    }
+
+    if (resolvedPageMargin === undefined && paperEl && !isThermalTarget) {
+      const mRaw = paperEl.getAttribute('data-eff-margins');
+      if (mRaw) {
+        try {
+          const m = JSON.parse(mRaw) as { top?: number; right?: number; bottom?: number; left?: number };
+          resolvedPageMargin = `${m.top ?? 10}mm ${m.right ?? 10}mm ${m.bottom ?? 10}mm ${m.left ?? 10}mm`;
+        } catch {
+          // ignore malformed margins attribute
         }
       }
     }

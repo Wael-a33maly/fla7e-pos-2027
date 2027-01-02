@@ -31,7 +31,7 @@ export const WAREHOUSE_TYPE_META: Record<
 };
 
 export function roundQty(val: number): number {
-  return Number((Number.isFinite(val) ? val : 0).toFixed(3));
+  return Number((Number.isFinite(val) ? val : 0).toFixed(6));
 }
 
 export function buildDefaultWarehouseForBranch(branch: Branch, suffix = 'main'): Warehouse {

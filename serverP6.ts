@@ -98,6 +98,7 @@ export const WEBHOOK_BACKOFF_MS = [
 export const WEBHOOK_SUPPORTED_EVENTS = [
   'invoice.created',
   'invoice.cancelled',
+  'invoice.return.created',
   'shift.closed',
   'stock.low',
   'purchase.created',
@@ -236,6 +237,29 @@ export function decryptSecret(cipherText: string, secretOverride?: string): stri
   decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
   const out = Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64url')), decipher.final()]);
   return out.toString('utf8');
+}
+
+export function encryptPushSubscriptionKey(plain: string, secretOverride?: string): string {
+  const raw = String(plain || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('enc:v1:')) return raw;
+  return `enc:v1:${encryptSecret(raw, secretOverride)}`;
+}
+
+export function decryptPushSubscriptionKey(stored: string, secretOverride?: string): string {
+  const raw = String(stored || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('enc:v1:')) {
+    return decryptSecret(raw.slice('enc:v1:'.length), secretOverride);
+  }
+  if (raw.split('.').length === 3) {
+    try {
+      return decryptSecret(raw, secretOverride);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
 }
 
 export function generateVapidKeyPair(): { publicKey: string; privateKey: string } {
@@ -385,7 +409,11 @@ export function scheduleWebhookRetry(delivery: WebhookDeliveryEntity, errMsg: st
     };
     return { delivery: deadDelivery, deadLetter };
   }
-  const delayMs = WEBHOOK_BACKOFF_MS[Math.min(WEBHOOK_BACKOFF_MS.length - 1, Math.max(0, nextAttempt - 2))];
+  const overrideDelay = Number(process.env.WEBHOOK_RETRY_DELAY_MS || 0);
+  const delayMs =
+    Number.isFinite(overrideDelay) && overrideDelay > 0
+      ? overrideDelay
+      : WEBHOOK_BACKOFF_MS[Math.min(WEBHOOK_BACKOFF_MS.length - 1, Math.max(0, nextAttempt - 2))];
   return {
     delivery: {
       ...delivery,

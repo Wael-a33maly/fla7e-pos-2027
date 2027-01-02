@@ -988,7 +988,10 @@ export type DynamicFieldKey =
   | 'category'
   | 'sku'
   | 'branch_name'
-  | 'tenant_name';
+  | 'tenant_name'
+  | 'unit_name'
+  | 'unit_price'
+  | 'unit_barcode';
 
 export interface LabelElement {
   id: string;
@@ -1036,6 +1039,8 @@ export interface PrintJob {
   language: 'ZPL' | 'EPL' | 'TSPL' | 'ESC_POS' | 'BARTENDER_CSV';
   transport: 'QZ_TRAY' | 'WEBUSB' | 'IP_9100' | 'BROWSER';
   totalLabels: number;
+  unitId?: string;
+  unitIds?: string[];
   summary: string;
   createdAt: string;
 }

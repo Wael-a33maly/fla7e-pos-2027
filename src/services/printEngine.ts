@@ -1,4 +1,5 @@
-import { LabelElement, LabelTemplate, Product, ProductVariant, Tenant } from '../types/pos';
+import { LabelElement, LabelTemplate, Product, ProductVariant, Tenant, Unit, VariantUnit } from '../types/pos';
+import { isMultiUnitEnabled, resolveVariantUnitPrice } from '../utils/variantUnits';
 
 export interface LabelDataContext {
   tenant: Tenant;
@@ -6,27 +7,71 @@ export interface LabelDataContext {
   categoryName: string;
   product: Product;
   variant: ProductVariant;
+  unit?: Unit | null;
+  variantUnit?: VariantUnit | null;
+  unitName?: string;
+  unitPrice?: number;
+  unitBarcode?: string;
+}
+
+export function isAdditionalUnitLabelContext(ctx: LabelDataContext): boolean {
+  return Boolean(
+    isMultiUnitEnabled(ctx.tenant?.settings) &&
+      ctx.variantUnit &&
+      !ctx.variantUnit.isBase
+  );
+}
+
+export function resolveEffectiveLabelBarcode(ctx: LabelDataContext): string {
+  if (isAdditionalUnitLabelContext(ctx)) {
+    const unitBc = (ctx.unitBarcode || ctx.variantUnit?.barcode || '').trim();
+    if (unitBc) return unitBc;
+  }
+  return (ctx.variant.barcode || '').trim();
+}
+
+export function resolveEffectiveLabelPrice(ctx: LabelDataContext): number {
+  if (isAdditionalUnitLabelContext(ctx)) {
+    if (typeof ctx.unitPrice === 'number' && Number.isFinite(ctx.unitPrice)) {
+      return ctx.unitPrice;
+    }
+    return resolveVariantUnitPrice(ctx.variant, ctx.variantUnit, ctx.tenant.settings.decimals);
+  }
+  return Number(ctx.variant.price || 0);
+}
+
+export function resolveEffectiveLabelUnitName(ctx: LabelDataContext): string {
+  const fromContext = (ctx.unitName || ctx.unit?.name || ctx.unit?.shortName || '').trim();
+  if (fromContext) return fromContext;
+  return (ctx.variant.name || '').trim();
 }
 
 export function resolveBarcodeValue(el: LabelElement, ctx: LabelDataContext): string {
-  const barcode = (ctx.variant.barcode || '').trim();
+  const barcode = resolveEffectiveLabelBarcode(ctx);
   const sku = (ctx.variant.sku || '').trim();
   if (el.dynamicField === 'sku') return sku || barcode;
+  if (el.dynamicField === 'unit_barcode') return barcode || sku;
   return barcode || sku;
 }
 
 export function resolveElementText(el: LabelElement, ctx: LabelDataContext): string {
   if (el.type === 'fixed_text') return el.text || '';
-  const priceStr = `${ctx.variant.price.toFixed(ctx.tenant.settings.decimals)} ${ctx.tenant.settings.currency}`;
+  const effectivePrice = resolveEffectiveLabelPrice(ctx);
+  const priceStr = `${effectivePrice.toFixed(ctx.tenant.settings.decimals)} ${ctx.tenant.settings.currency}`;
+  const effectiveBarcode = resolveEffectiveLabelBarcode(ctx);
   switch (el.dynamicField) {
     case 'product_name':
       return ctx.product.name;
     case 'variant_name':
       return ctx.variant.name;
     case 'price':
+    case 'unit_price':
       return priceStr;
     case 'barcode':
-      return (ctx.variant.barcode || '').trim() || (ctx.variant.sku || '').trim();
+    case 'unit_barcode':
+      return effectiveBarcode || (ctx.variant.sku || '').trim();
+    case 'unit_name':
+      return resolveEffectiveLabelUnitName(ctx);
     case 'category':
       return ctx.categoryName;
     case 'sku':
@@ -36,7 +81,7 @@ export function resolveElementText(el: LabelElement, ctx: LabelDataContext): str
     case 'tenant_name':
       return ctx.tenant.name;
     default:
-      return el.text || (ctx.variant.barcode || '').trim() || (ctx.variant.sku || '').trim();
+      return el.text || effectiveBarcode || (ctx.variant.sku || '').trim();
   }
 }
 
@@ -289,11 +334,13 @@ export function generateEscPos(template: LabelTemplate, items: { ctx: LabelDataC
     ];
 
     if (sortedElements.length === 0) {
-      const priceStr = `${ctx.variant.price.toFixed(ctx.tenant.settings.decimals)} ${ctx.tenant.settings.currency}`;
+      const effectivePrice = resolveEffectiveLabelPrice(ctx);
+      const effectiveBarcode = resolveEffectiveLabelBarcode(ctx);
+      const priceStr = `${effectivePrice.toFixed(ctx.tenant.settings.decimals)} ${ctx.tenant.settings.currency}`;
       lines.push(`[ESC a 1] [ESC E 1] ${ctx.tenant.name}`);
       lines.push(`[ESC E 0] ${ctx.product.name} - ${ctx.variant.name}`);
       lines.push(`[GS ! 17] PRICE: ${priceStr}`);
-      lines.push(`[GS k 73] CODE128: ${(ctx.variant.barcode || '').trim() || (ctx.variant.sku || '').trim()}`);
+      lines.push(`[GS k 73] CODE128: ${effectiveBarcode || (ctx.variant.sku || '').trim()}`);
     } else {
       for (const el of sortedElements) {
         const alignCode = el.align === 'center' ? 1 : el.align === 'left' ? 0 : 2;
@@ -328,11 +375,11 @@ export function generateBarTenderCSV(items: { ctx: LabelDataContext; copies: num
   const header = ['SKU', 'Barcode', 'ProductName', 'VariantName', 'Category', 'Price', 'Currency', 'Branch', 'Copies'];
   const rows = items.map(({ ctx, copies }) => [
     `"${ctx.variant.sku}"`,
-    `"${ctx.variant.barcode}"`,
+    `"${resolveEffectiveLabelBarcode(ctx)}"`,
     `"${ctx.product.name.replace(/"/g, '""')}"`,
     `"${ctx.variant.name.replace(/"/g, '""')}"`,
     `"${ctx.categoryName.replace(/"/g, '""')}"`,
-    ctx.variant.price.toFixed(ctx.tenant.settings.decimals),
+    resolveEffectiveLabelPrice(ctx).toFixed(ctx.tenant.settings.decimals),
     `"${ctx.tenant.settings.currency}"`,
     `"${ctx.branchName.replace(/"/g, '""')}"`,
     String(copies),
@@ -345,11 +392,11 @@ export function generateBarTenderXML(items: { ctx: LabelDataContext; copies: num
     .map(
       ({ ctx, copies }) => `  <LabelRecord copies="${copies}">
     <SKU>${ctx.variant.sku}</SKU>
-    <Barcode>${ctx.variant.barcode}</Barcode>
+    <Barcode>${resolveEffectiveLabelBarcode(ctx)}</Barcode>
     <ProductName>${ctx.product.name}</ProductName>
     <VariantName>${ctx.variant.name}</VariantName>
     <Category>${ctx.categoryName}</Category>
-    <Price>${ctx.variant.price.toFixed(ctx.tenant.settings.decimals)}</Price>
+    <Price>${resolveEffectiveLabelPrice(ctx).toFixed(ctx.tenant.settings.decimals)}</Price>
     <Currency>${ctx.tenant.settings.currency}</Currency>
     <Branch>${ctx.branchName}</Branch>
   </LabelRecord>`

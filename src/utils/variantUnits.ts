@@ -508,11 +508,13 @@ export function findBarcodeConflict(
       for (const v of prod.variants || []) {
         const vBc = String(v.barcode || '').trim().toLowerCase();
         if (vBc) prevBarcodeByOwner.set(`v:${prod.id}:${v.id}`, vBc);
-        for (const vu of v.variantUnits || []) {
-          if (!vu || vu.isBase || !vu.unitId || vu.unitId === v.unitId) continue;
+        (v.variantUnits || []).forEach((vu, vuIdx) => {
+          if (!vu || vu.isBase) return;
           const vuBc = String(vu.barcode || '').trim().toLowerCase();
-          if (vuBc) prevBarcodeByOwner.set(`vu:${prod.id}:${v.id}:${vu.unitId}`, vuBc);
-        }
+          if (vuBc) {
+            prevBarcodeByOwner.set(`vu:${prod.id}:${v.id}:${vu.id || vu.unitId || vuIdx}`, vuBc);
+          }
+        });
       }
     }
   }
@@ -524,7 +526,8 @@ export function findBarcodeConflict(
 
   const checkEntry = (
     rawBarcode: string | null | undefined,
-    ownerKey: string,
+    uniqueOwnerKey: string,
+    prevKey: string,
     label: string,
     productId: string,
     variantId: string,
@@ -533,9 +536,9 @@ export function findBarcodeConflict(
     const clean = String(rawBarcode || '').trim();
     if (!clean) return null;
     const norm = clean.toLowerCase();
-    const changed = !Array.isArray(existingProducts) || prevBarcodeByOwner.get(ownerKey) !== norm;
+    const changed = !Array.isArray(existingProducts) || prevBarcodeByOwner.get(prevKey) !== norm;
     const existing = seen.get(norm);
-    if (existing && existing.ownerKey !== ownerKey) {
+    if (existing && existing.ownerKey !== uniqueOwnerKey) {
       if (changed || existing.changed) {
         return {
           barcode: clean,
@@ -548,17 +551,22 @@ export function findBarcodeConflict(
       return null;
     }
     if (!existing) {
-      seen.set(norm, { label, ownerKey, productId, variantId, unitId, changed });
+      seen.set(norm, { label, ownerKey: uniqueOwnerKey, productId, variantId, unitId, changed });
     }
     return null;
   };
 
-  for (const prod of incomingProducts) {
-    for (const v of prod.variants || []) {
-      const baseLabel =
-        v.name && v.name !== prod.name ? `${prod.name} / ${v.name}` : prod.name;
+  for (let pIdx = 0; pIdx < incomingProducts.length; pIdx += 1) {
+    const prod = incomingProducts[pIdx];
+    const variants = prod.variants || [];
+    for (let vIdx = 0; vIdx < variants.length; vIdx += 1) {
+      const v = variants[vIdx];
+      const baseUnitLabel = unitNameMap.get(v.unitId) || v.unitId || 'الأساسية';
+      const variantLabel = v.name || 'افتراضي';
+      const baseLabel = `${prod.name} / ${variantLabel} / ${baseUnitLabel}`;
       const baseConflict = checkEntry(
         v.barcode,
+        `v:${prod.id}:${v.id}:${pIdx}:${vIdx}`,
         `v:${prod.id}:${v.id}`,
         baseLabel,
         prod.id,
@@ -566,13 +574,16 @@ export function findBarcodeConflict(
       );
       if (baseConflict) return baseConflict;
 
-      for (const vu of v.variantUnits || []) {
-        if (!vu || vu.isBase || !vu.unitId || vu.unitId === v.unitId) continue;
-        const unitLabel = unitNameMap.get(vu.unitId) || vu.unitId;
-        const vuLabel = `${baseLabel} / ${unitLabel}`;
+      const vUnits = v.variantUnits || [];
+      for (let vuIdx = 0; vuIdx < vUnits.length; vuIdx += 1) {
+        const vu = vUnits[vuIdx];
+        if (!vu || vu.isBase) continue;
+        const unitLabel = unitNameMap.get(vu.unitId) || vu.unitId || `وحدة ${vuIdx + 1}`;
+        const vuLabel = `${prod.name} / ${variantLabel} / ${unitLabel}`;
         const vuConflict = checkEntry(
           vu.barcode,
-          `vu:${prod.id}:${v.id}:${vu.unitId}`,
+          `vu:${prod.id}:${v.id}:${pIdx}:${vIdx}:${vuIdx}`,
+          `vu:${prod.id}:${v.id}:${vu.id || vu.unitId || vuIdx}`,
           vuLabel,
           prod.id,
           v.id,
@@ -585,4 +596,5 @@ export function findBarcodeConflict(
 
   return null;
 }
+
 

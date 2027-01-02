@@ -3,6 +3,11 @@ import { Printer, Tag, X } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
 import { LabelDataContext, resolveBarcodeValue, resolveElementText } from '../../services/printEngine';
 import { LabelTemplate, PurchaseInvoice } from '../../types/pos';
+import {
+  getEffectiveVariantUnits,
+  isMultiUnitEnabled,
+  resolveVariantUnitPrice,
+} from '../../utils/variantUnits';
 import { BarcodeSvg } from '../BarcodeSvg';
 import { computeLabelElementMetrics, CSS_PX_PER_MM, printDocument } from '../../utils/print';
 
@@ -21,12 +26,21 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
 }) => {
   const {
     currentTenant,
+    currentUser,
     branches,
     categories,
+    units,
     products,
     labelTemplates,
+    logPrintJob,
     notifyToast,
   } = usePos();
+
+  const multiUnitOn = isMultiUnitEnabled(currentTenant.settings);
+  const unitNameMap = useMemo(
+    () => new Map(units.map((u) => [u.id, u.name || u.shortName || 'وحدة'])),
+    [units]
+  );
 
   const defaultTemplate = useMemo(
     () => labelTemplates.find((t) => t.isDefault) || labelTemplates[0],
@@ -34,6 +48,7 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
   );
   const [selectedTemplateId, setSelectedTemplateId] = useState(defaultTemplate?.id || '');
   const [printLayoutMode, setPrintLayoutMode] = useState<'roll' | 'roll_multi' | 'a4_grid'>('roll');
+  const [selectedUnitByLine, setSelectedUnitByLine] = useState<Record<number, string>>({});
   const labelsPrintRef = useRef<HTMLDivElement | null>(null);
   const autoPrintedRef = useRef(false);
 
@@ -58,13 +73,49 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
       if (!product || !variant) return;
 
       const categoryName = categories.find((c) => c.id === product.categoryId)?.name || 'عام';
-      const ctx: LabelDataContext = {
-        tenant: currentTenant,
-        branchName,
-        categoryName,
-        product,
-        variant,
-      };
+      let ctx: LabelDataContext;
+      if (!multiUnitOn) {
+        ctx = {
+          tenant: currentTenant,
+          branchName,
+          categoryName,
+          product,
+          variant,
+        };
+      } else {
+        const effUnits = getEffectiveVariantUnits(variant, currentTenant.settings);
+        const preferredUnitId =
+          selectedUnitByLine[lineIdx] ||
+          (item.unitId && effUnits.some((vu) => vu.unitId === item.unitId)
+            ? item.unitId
+            : variant.unitId);
+        const selectedVu = effUnits.find((vu) => vu.unitId === preferredUnitId) || effUnits[0] || null;
+        const resolvedUnitId = selectedVu?.unitId || variant.unitId;
+        const unitObj = units.find((u) => u.id === resolvedUnitId) || null;
+        const unitName =
+          unitObj?.name || unitObj?.shortName || unitNameMap.get(resolvedUnitId) || variant.name;
+        const unitPrice = resolveVariantUnitPrice(
+          variant,
+          selectedVu,
+          currentTenant.settings.decimals
+        );
+        const unitBarcode =
+          (selectedVu && !selectedVu.isBase ? (selectedVu.barcode || '').trim() : '') ||
+          (variant.barcode || '').trim();
+        ctx = {
+          tenant: currentTenant,
+          branchName,
+          categoryName,
+          product,
+          variant,
+          unit: unitObj,
+          variantUnit: selectedVu,
+          unitName,
+          unitPrice,
+          unitBarcode,
+        };
+      }
+
       for (let i = 0; i < qty; i += 1) {
         rows.push({
           key: `${lineIdx}_${variant.id}_${i}`,
@@ -73,22 +124,44 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
       }
     });
     return rows;
-  }, [branchName, categories, currentTenant, products, purchase.items]);
+  }, [
+    branchName,
+    categories,
+    currentTenant,
+    multiUnitOn,
+    products,
+    purchase.items,
+    selectedUnitByLine,
+    unitNameMap,
+    units,
+  ]);
 
   const itemSummary = useMemo(
     () =>
       purchase.items
-        .map((it) => ({
-          name: `${it.productName} (${it.variantName})`,
-          qty: Math.max(0, Math.round(Number(it.qty || 0))),
-          found: Boolean(
-            products
-              .find((p) => p.id === it.productId)
-              ?.variants.find((v) => v.id === it.variantId)
-          ),
-        }))
+        .map((it, lineIdx) => {
+          const prod = products.find((p) => p.id === it.productId);
+          const vr = prod?.variants.find((v) => v.id === it.variantId);
+          const effUnits =
+            multiUnitOn && vr ? getEffectiveVariantUnits(vr, currentTenant.settings) : [];
+          const activeUnitId =
+            vr && multiUnitOn
+              ? selectedUnitByLine[lineIdx] ||
+                (it.unitId && effUnits.some((vu) => vu.unitId === it.unitId)
+                  ? it.unitId
+                  : vr.unitId)
+              : vr?.unitId || it.unitId || '';
+          return {
+            lineIdx,
+            name: `${it.productName} (${it.variantName})`,
+            qty: Math.max(0, Math.round(Number(it.qty || 0))),
+            found: Boolean(vr),
+            effUnits,
+            activeUnitId,
+          };
+        })
         .filter((r) => r.qty > 0),
-    [products, purchase.items]
+    [currentTenant.settings, multiUnitOn, products, purchase.items, selectedUnitByLine]
   );
 
   const buildPrintOpts = () => {
@@ -116,6 +189,25 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
 
   const triggerLabelsPrint = () => {
     if (!activeTemplate || expandedLabels.length === 0) return;
+    const additionalUnitIds = Array.from(
+      new Set(
+        expandedLabels
+          .filter(({ ctx }) => ctx.variantUnit && !ctx.variantUnit.isBase)
+          .map(({ ctx }) => ctx.variantUnit!.unitId)
+      )
+    );
+    logPrintJob({
+      branchId: purchase.branchId,
+      userName: currentUser.name,
+      templateName: activeTemplate.name,
+      language: 'ZPL',
+      transport: 'BROWSER',
+      totalLabels: expandedLabels.length,
+      ...(additionalUnitIds.length > 0
+        ? { unitId: additionalUnitIds[0], unitIds: additionalUnitIds }
+        : {}),
+      summary: `ملصقات مشتريات ${purchase.referenceNo} (${expandedLabels.length} ملصق)`,
+    });
     printDocument(`ملصقات فاتورة المشتريات ${purchase.referenceNo}`, buildPrintOpts());
   };
 
@@ -230,17 +322,43 @@ export const PurchaseLabelsPrintModal: React.FC<PurchaseLabelsPrintModalProps> =
 
         {/* Summary strip (hidden on print) */}
         <div className="px-5 py-2.5 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 flex flex-wrap gap-2 text-[11px] no-print">
-          {itemSummary.map((row, idx) => (
+          {itemSummary.map((row) => (
             <span
-              key={idx}
-              className={`px-2 py-1 rounded border font-semibold ${
+              key={row.lineIdx}
+              className={`px-2 py-1 rounded border font-semibold inline-flex items-center gap-1.5 ${
                 row.found
                   ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
                   : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300'
               }`}
             >
-              {row.name} — <strong className="tabular-nums">{row.qty}</strong> ملصق
-              {!row.found ? ' (صنف محذوف)' : ''}
+              <span>
+                {row.name} — <strong className="tabular-nums">{row.qty}</strong> ملصق
+                {!row.found ? ' (صنف محذوف)' : ''}
+              </span>
+              {multiUnitOn && row.found && row.effUnits.length > 0 && (
+                <select
+                  data-testid={`purchase-label-unit-select-${row.lineIdx}`}
+                  aria-label="الوحدة"
+                  value={row.activeUnitId}
+                  onChange={(e) => {
+                    const nextUid = e.target.value;
+                    setSelectedUnitByLine((prev) => ({
+                      ...prev,
+                      [row.lineIdx]: nextUid,
+                    }));
+                  }}
+                  className="rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-1.5 py-0.5 text-[10px] font-bold"
+                >
+                  {row.effUnits.map((vu) => {
+                    const uLabel = unitNameMap.get(vu.unitId) || vu.unitId;
+                    return (
+                      <option key={vu.unitId} value={vu.unitId}>
+                        {uLabel} {vu.isBase ? '(أساسية)' : `(×${vu.conversionFactor})`}
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
             </span>
           ))}
         </div>

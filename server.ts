@@ -9304,7 +9304,21 @@ async function startServer() {
 
         if (Array.isArray(patch.categories)) db.categories = mergeByIdForTenant(db.categories, patch.categories, delMap.categories);
         if (Array.isArray(patch.units)) db.units = mergeByIdForTenant(db.units, patch.units, delMap.units);
-        if (Array.isArray(patch.products)) db.products = mergeByIdForTenant(db.products, patch.products, delMap.products);
+        if (Array.isArray(patch.products)) {
+          const existingTenantProducts = db.products.filter((p) => p.tenantId === tenantId);
+          const candidateProducts = mergeByIdForTenant(existingTenantProducts, patch.products, delMap.products);
+          const tenantUnits = db.units.filter((u) => u.tenantId === tenantId);
+          const bcConflict = findBarcodeConflict(candidateProducts, existingTenantProducts, tenantUnits);
+          if (bcConflict) {
+            results.push({
+              uuid: item.uuid,
+              status: 'conflict',
+              message: `الباركود مستخدم مسبقًا في: ${bcConflict.conflictLabel}`,
+            });
+            continue;
+          }
+          db.products = mergeByIdForTenant(db.products, patch.products, delMap.products);
+        }
         if (Array.isArray(patch.salesReps)) db.salesReps = mergeByIdForTenant(db.salesReps || [], patch.salesReps, delMap.salesReps);
         if (Array.isArray(patch.salesRepCommissionSchemes)) {
           db.salesRepCommissionSchemes = mergeByIdForTenant(

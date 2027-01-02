@@ -37,6 +37,7 @@ import {
   generateZPL,
   LabelDataContext,
   resolveBarcodeValue,
+  resolveEffectiveLabelBarcode,
   resolveElementText,
 } from '../services/printEngine';
 import {
@@ -45,7 +46,14 @@ import {
   LabelElement,
   LabelElementType,
   LabelTemplate,
+  Product,
+  ProductVariant,
 } from '../types/pos';
+import {
+  getEffectiveVariantUnits,
+  isMultiUnitEnabled,
+  resolveVariantUnitPrice,
+} from '../utils/variantUnits';
 import { BarcodeSvg } from './BarcodeSvg';
 import { SavedLabelTemplatesPanel } from './labels/SavedLabelTemplatesPanel';
 import { computeLabelElementMetrics, CSS_PX_PER_MM, printDocument } from '../utils/print';
@@ -113,22 +121,34 @@ const DYNAMIC_FIELD_LABELS: Record<DynamicFieldKey, string> = {
   sku: 'SKU',
   branch_name: 'اسم الفرع',
   tenant_name: 'اسم الشركة',
+  unit_name: 'اسم الوحدة',
+  unit_price: 'سعر الوحدة',
+  unit_barcode: 'باركود الوحدة',
 };
 
 export const LabelDesignerView: React.FC = () => {
   const {
     currentTenant,
     currentBranch,
+    currentUser,
     branches,
     categories,
+    units,
     products,
     labelTemplates,
     upsertLabelTemplate,
     setDefaultLabelTemplate,
     deleteLabelTemplate,
+    logPrintJob,
     notifyToast,
     can,
   } = usePos();
+
+  const multiUnitOn = isMultiUnitEnabled(currentTenant.settings);
+  const unitNameMap = useMemo(
+    () => new Map(units.map((u) => [u.id, u.name || u.shortName || 'وحدة'])),
+    [units]
+  );
 
   const canDesignLabels = can('labels.design');
   const canPrintLabels = can('labels.print') || canDesignLabels;
@@ -146,10 +166,12 @@ export const LabelDesignerView: React.FC = () => {
 
   const [selectedElId, setSelectedElId] = useState<string | null>(activeTemplate?.elements[0]?.id || null);
   const [batchSearch, setBatchSearch] = useState('');
-  const [batchQueue, setBatchQueue] = useState<{ productId: string; variantId: string; copies: number }[]>(() => {
+  const [batchQueue, setBatchQueue] = useState<
+    { productId: string; variantId: string; unitId?: string; copies: number }[]
+  >(() => {
     const p = products[0];
     const v = p?.variants[0];
-    return p && v ? [{ productId: p.id, variantId: v.id, copies: 5 }] : [];
+    return p && v ? [{ productId: p.id, variantId: v.id, unitId: v.unitId, copies: 5 }] : [];
   });
   const [showPrintPreviewModal, setShowPrintPreviewModal] = useState(false);
   const [labelPrintLayoutMode, setLabelPrintLayoutMode] = useState<'roll' | 'roll_multi' | 'a4_grid'>('roll');
@@ -244,6 +266,52 @@ export const LabelDesignerView: React.FC = () => {
     [products]
   );
 
+  const buildLabelContextForItem = useCallback(
+    (prod: Product, variant: ProductVariant, selectedUnitId?: string): LabelDataContext => {
+      const catName = categories.find((c) => c.id === prod.categoryId)?.name || 'عام';
+      if (!multiUnitOn) {
+        const baseUnitObj = units.find((u) => u.id === variant.unitId) || null;
+        return {
+          tenant: currentTenant,
+          branchName: currentBranch.name,
+          categoryName: catName,
+          product: prod,
+          variant,
+          unit: baseUnitObj,
+          unitName: baseUnitObj?.name || baseUnitObj?.shortName || variant.name,
+        };
+      }
+      const effUnits = getEffectiveVariantUnits(variant, currentTenant.settings);
+      const targetUnitId = selectedUnitId || variant.unitId;
+      const selectedVu = effUnits.find((vu) => vu.unitId === targetUnitId) || effUnits[0] || null;
+      const resolvedUnitId = selectedVu?.unitId || variant.unitId;
+      const unitObj = units.find((u) => u.id === resolvedUnitId) || null;
+      const resolvedUnitName =
+        unitObj?.name || unitObj?.shortName || unitNameMap.get(resolvedUnitId) || variant.name;
+      const resolvedUnitPrice = resolveVariantUnitPrice(
+        variant,
+        selectedVu,
+        currentTenant.settings.decimals
+      );
+      const resolvedUnitBarcode =
+        (selectedVu && !selectedVu.isBase ? (selectedVu.barcode || '').trim() : '') ||
+        (variant.barcode || '').trim();
+      return {
+        tenant: currentTenant,
+        branchName: currentBranch.name,
+        categoryName: catName,
+        product: prod,
+        variant,
+        unit: unitObj,
+        variantUnit: selectedVu,
+        unitName: resolvedUnitName,
+        unitPrice: resolvedUnitPrice,
+        unitBarcode: resolvedUnitBarcode,
+      };
+    },
+    [categories, currentBranch.name, currentTenant, multiUnitOn, unitNameMap, units]
+  );
+
   const previewContext: LabelDataContext = useMemo(() => {
     const firstBatch = batchQueue[0];
     const prod =
@@ -252,14 +320,7 @@ export const LabelDesignerView: React.FC = () => {
     const variant =
       prod?.variants.find((v) => v.id === firstBatch?.variantId) || prod?.variants[0];
     if (prod && variant) {
-      const catName = categories.find((c) => c.id === prod.categoryId)?.name || 'عام';
-      return {
-        tenant: currentTenant,
-        branchName: currentBranch.name,
-        categoryName: catName,
-        product: prod,
-        variant,
-      };
+      return buildLabelContextForItem(prod, variant, firstBatch?.unitId);
     }
     return {
       tenant: currentTenant,
@@ -286,8 +347,9 @@ export const LabelDesignerView: React.FC = () => {
         stockByBranch: { [currentBranch.id]: 10 },
         lowStockThreshold: 2,
       },
+      unitName: 'حبة',
     };
-  }, [batchQueue, categories, currentBranch.id, currentBranch.name, currentTenant, products]);
+  }, [batchQueue, buildLabelContextForItem, categories, currentBranch.id, currentBranch.name, currentTenant, products]);
 
   const batchContexts = useMemo(() => {
     return batchQueue
@@ -295,19 +357,28 @@ export const LabelDesignerView: React.FC = () => {
         const prod = products.find((p) => p.id === item.productId);
         const variant = prod?.variants.find((v) => v.id === item.variantId);
         if (!prod || !variant) return null;
+        const effectiveUnitId = multiUnitOn ? item.unitId || variant.unitId : variant.unitId;
+        const ctx = buildLabelContextForItem(prod, variant, effectiveUnitId);
         return {
+          key: `${variant.id}__${effectiveUnitId}`,
+          unitId: effectiveUnitId,
+          isAdditionalUnit: Boolean(ctx.variantUnit && !ctx.variantUnit.isBase),
           copies: Math.max(1, item.copies),
-          ctx: {
-            tenant: currentTenant,
-            branchName: currentBranch.name,
-            categoryName: categories.find((c) => c.id === prod.categoryId)?.name || 'عام',
-            product: prod,
-            variant,
-          },
+          ctx,
         };
       })
-      .filter((x): x is { copies: number; ctx: LabelDataContext } => x !== null);
-  }, [batchQueue, categories, currentBranch.name, currentTenant, products]);
+      .filter(
+        (
+          x
+        ): x is {
+          key: string;
+          unitId: string;
+          isAdditionalUnit: boolean;
+          copies: number;
+          ctx: LabelDataContext;
+        } => x !== null
+      );
+  }, [batchQueue, buildLabelContextForItem, multiUnitOn, products]);
 
   const totalBatchLabels = useMemo(
     () => batchContexts.reduce((sum, item) => sum + item.copies, 0),
@@ -316,10 +387,10 @@ export const LabelDesignerView: React.FC = () => {
 
   const expandedPrintableLabels = useMemo(() => {
     const list: { key: string; ctx: LabelDataContext }[] = [];
-    batchContexts.forEach(({ copies, ctx }) => {
+    batchContexts.forEach(({ key, copies, ctx }) => {
       for (let i = 0; i < copies; i += 1) {
         list.push({
-          key: `${ctx.variant.id}_${i}`,
+          key: `${key}_${i}`,
           ctx,
         });
       }
@@ -702,11 +773,14 @@ export const LabelDesignerView: React.FC = () => {
             !q ||
             p.name.toLowerCase().includes(q) ||
             (v.barcode || '').toLowerCase().includes(q) ||
-            (v.sku || '').toLowerCase().includes(q)
+            (v.sku || '').toLowerCase().includes(q) ||
+            (multiUnitOn &&
+              Array.isArray(v.variantUnits) &&
+              v.variantUnits.some((vu) => !vu.isBase && (vu.barcode || '').toLowerCase().includes(q)))
         )
         .map((v) => ({ product: p, variant: v }))
     );
-  }, [batchSearch, products]);
+  }, [batchSearch, multiUnitOn, products]);
 
   const renderLabelCardSurface = (ctx: LabelDataContext, scale: number, physicalMm = false) => {
     const pxScale = physicalMm ? CSS_PX_PER_MM : scale;
@@ -1269,6 +1343,37 @@ export const LabelDesignerView: React.FC = () => {
                   <button type="button" disabled={!canDesignLabels} onClick={() => addElement('dynamic_field', 'tenant_name')} className="py-1.5 px-2 rounded bg-teal-50 dark:bg-teal-950/50 border border-teal-200/70 dark:border-teal-800 text-teal-900 dark:text-teal-200 hover:bg-teal-100 dark:hover:bg-teal-900/60 flex items-center gap-1 font-semibold disabled:opacity-50">
                     <Plus className="w-3 h-3 shrink-0" /> اسم الشركة
                   </button>
+                  {multiUnitOn && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="add-field-unit-name"
+                        disabled={!canDesignLabels}
+                        onClick={() => addElement('dynamic_field', 'unit_name')}
+                        className="py-1.5 px-2 rounded bg-teal-50 dark:bg-teal-950/50 border border-teal-200/70 dark:border-teal-800 text-teal-900 dark:text-teal-200 hover:bg-teal-100 dark:hover:bg-teal-900/60 flex items-center gap-1 font-semibold disabled:opacity-50"
+                      >
+                        <Plus className="w-3 h-3 shrink-0" /> اسم الوحدة
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="add-field-unit-price"
+                        disabled={!canDesignLabels}
+                        onClick={() => addElement('dynamic_field', 'unit_price')}
+                        className="py-1.5 px-2 rounded bg-teal-50 dark:bg-teal-950/50 border border-teal-200/70 dark:border-teal-800 text-teal-900 dark:text-teal-200 hover:bg-teal-100 dark:hover:bg-teal-900/60 flex items-center gap-1 font-semibold disabled:opacity-50"
+                      >
+                        <Plus className="w-3 h-3 shrink-0" /> سعر الوحدة
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="add-field-unit-barcode"
+                        disabled={!canDesignLabels}
+                        onClick={() => addElement('dynamic_field', 'unit_barcode')}
+                        className="py-1.5 px-2 rounded bg-teal-50 dark:bg-teal-950/50 border border-teal-200/70 dark:border-teal-800 text-teal-900 dark:text-teal-200 hover:bg-teal-100 dark:hover:bg-teal-900/60 flex items-center gap-1 font-semibold col-span-2 disabled:opacity-50"
+                      >
+                        <Plus className="w-3 h-3 shrink-0" /> باركود الوحدة
+                      </button>
+                    </>
+                  )}
                   <button type="button" disabled={!canDesignLabels} onClick={() => addElement('fixed_text')} className="py-1.5 px-2 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1 col-span-2 disabled:opacity-50">
                     <Plus className="w-3 h-3 shrink-0" /> نص ثابت
                   </button>
@@ -1441,6 +1546,32 @@ export const LabelDesignerView: React.FC = () => {
                   <span>
                     معاينة حية لـ: <strong>{previewContext.product.name}</strong>
                   </span>
+                  {multiUnitOn && hasRealProducts && batchQueue[0] && (
+                    <label className="inline-flex items-center gap-1 text-[10px]">
+                      <span className="font-semibold text-slate-600 dark:text-slate-300">اختر الوحدة:</span>
+                      <select
+                        data-testid="preview-unit-select"
+                        aria-label="اختر الوحدة"
+                        value={batchQueue[0].unitId || previewContext.variant.unitId}
+                        onChange={(e) => {
+                          const nextUid = e.target.value;
+                          setBatchQueue((prev) =>
+                            prev.map((row, idx) => (idx === 0 ? { ...row, unitId: nextUid } : row))
+                          );
+                        }}
+                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                      >
+                        {getEffectiveVariantUnits(previewContext.variant, currentTenant.settings).map((vu) => {
+                          const uLabel = unitNameMap.get(vu.unitId) || vu.unitId;
+                          return (
+                            <option key={vu.unitId} value={vu.unitId}>
+                              {uLabel} {vu.isBase ? '(أساسية)' : `(×${vu.conversionFactor})`}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </label>
+                  )}
                   {activeIndicator && (
                     <span className="px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-300 font-mono-tabular">
                       {activeIndicator.mode === 'move'
@@ -1818,6 +1949,16 @@ export const LabelDesignerView: React.FC = () => {
                         <option value="sku">SKU</option>
                         <option value="branch_name">اسم الفرع</option>
                         <option value="tenant_name">اسم الشركة</option>
+                        {(multiUnitOn ||
+                          selectedElement.dynamicField === 'unit_name' ||
+                          selectedElement.dynamicField === 'unit_price' ||
+                          selectedElement.dynamicField === 'unit_barcode') && (
+                          <>
+                            <option value="unit_name">اسم الوحدة</option>
+                            <option value="unit_price">سعر الوحدة</option>
+                            <option value="unit_barcode">باركود الوحدة</option>
+                          </>
+                        )}
                       </select>
                     </div>
                   )}
@@ -2242,9 +2383,18 @@ export const LabelDesignerView: React.FC = () => {
                       key={variant.id}
                       onClick={() => {
                         setBatchQueue((prev) => {
-                          const exists = prev.find((x) => x.variantId === variant.id);
-                          if (exists) return prev.map((x) => (x.variantId === variant.id ? { ...x, copies: x.copies + 1 } : x));
-                          return [...prev, { productId: product.id, variantId: variant.id, copies: 5 }];
+                          const targetUid = variant.unitId;
+                          const exists = prev.find(
+                            (x) => x.variantId === variant.id && (x.unitId || variant.unitId) === targetUid
+                          );
+                          if (exists) {
+                            return prev.map((x) =>
+                              x.variantId === variant.id && (x.unitId || variant.unitId) === targetUid
+                                ? { ...x, copies: x.copies + 1 }
+                                : x
+                            );
+                          }
+                          return [...prev, { productId: product.id, variantId: variant.id, unitId: targetUid, copies: 5 }];
                         });
                         setBatchSearch('');
                       }}
@@ -2263,30 +2413,66 @@ export const LabelDesignerView: React.FC = () => {
                     ابحث عن منتج أعلاه لإضافته إلى دفعة الطباعة.
                   </div>
                 ) : (
-                  batchQueue.map((item) => {
+                  batchQueue.map((item, rowIdx) => {
                     const prod = products.find((p) => p.id === item.productId);
                     const vr = prod?.variants.find((v) => v.id === item.variantId);
                     if (!prod || !vr) return null;
+                    const rowUnitId = multiUnitOn ? item.unitId || vr.unitId : vr.unitId;
+                    const rowEffUnits = multiUnitOn
+                      ? getEffectiveVariantUnits(vr, currentTenant.settings)
+                      : [];
+                    const selectedVu = rowEffUnits.find((vu) => vu.unitId === rowUnitId) || rowEffUnits[0];
+                    const rowBarcode =
+                      (multiUnitOn && selectedVu && !selectedVu.isBase ? selectedVu.barcode : '') ||
+                      vr.barcode ||
+                      vr.sku ||
+                      '—';
                     return (
-                      <div key={item.variantId} className="py-2 flex items-center justify-between gap-2">
-                        <div>
-                          <div className="font-bold">{prod.name} ({vr.name})</div>
-                          <div className="text-slate-400 font-mono-tabular">{vr.barcode || vr.sku || '—'}</div>
+                      <div key={`${item.variantId}__${rowUnitId}__${rowIdx}`} className="py-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-bold truncate">{prod.name} ({vr.name})</div>
+                          <div className="text-slate-400 font-mono-tabular text-[11px]">{rowBarcode}</div>
+                          {multiUnitOn && (
+                            <div className="mt-1 flex items-center gap-1.5">
+                              <span className="text-[10px] text-slate-500">اختر الوحدة:</span>
+                              <select
+                                data-testid={`batch-unit-select-${item.variantId}`}
+                                aria-label="اختر الوحدة"
+                                value={rowUnitId}
+                                onChange={(e) => {
+                                  const nextUid = e.target.value;
+                                  setBatchQueue((prev) =>
+                                    prev.map((x, idx) => (idx === rowIdx ? { ...x, unitId: nextUid } : x))
+                                  );
+                                }}
+                                className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-1.5 py-0.5 text-[11px] font-semibold"
+                              >
+                                {rowEffUnits.map((vu) => {
+                                  const uLabel = unitNameMap.get(vu.unitId) || vu.unitId;
+                                  return (
+                                    <option key={vu.unitId} value={vu.unitId}>
+                                      {uLabel} {vu.isBase ? '(أساسية)' : `(×${vu.conversionFactor})`}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                            </div>
+                          )}
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 shrink-0">
                           <input
                             type="number"
                             min="1"
                             value={item.copies}
                             onChange={(e) =>
                               setBatchQueue((prev) =>
-                                prev.map((x) => (x.variantId === item.variantId ? { ...x, copies: Math.max(1, Number(e.target.value)) } : x))
+                                prev.map((x, idx) => (idx === rowIdx ? { ...x, copies: Math.max(1, Number(e.target.value)) } : x))
                               )
                             }
                             className="w-16 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-center tabular-nums"
                           />
                           <button
-                            onClick={() => setBatchQueue((prev) => prev.filter((x) => x.variantId !== item.variantId))}
+                            onClick={() => setBatchQueue((prev) => prev.filter((_, idx) => idx !== rowIdx))}
                             className="text-rose-600"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -2337,9 +2523,9 @@ export const LabelDesignerView: React.FC = () => {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 pt-2">
-                  {batchContexts.map(({ copies, ctx }) => (
+                  {batchContexts.map(({ key, copies, ctx, isAdditionalUnit }) => (
                     <div
-                      key={ctx.variant.id}
+                      key={key}
                       className="relative rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/60 p-3 flex flex-col items-center gap-2 shadow-sm hover:shadow-md transition-shadow"
                     >
                       <div
@@ -2356,9 +2542,10 @@ export const LabelDesignerView: React.FC = () => {
                       <div className="w-full text-center pt-1 border-t border-slate-200/70 dark:border-slate-800">
                         <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
                           {ctx.product.name} ({ctx.variant.name})
+                          {isAdditionalUnit && ctx.unitName ? ` — ${ctx.unitName}` : ''}
                         </div>
                         <div className="text-[10px] text-slate-500 font-mono-tabular">
-                          {ctx.variant.barcode || ctx.variant.sku || '—'}
+                          {resolveEffectiveLabelBarcode(ctx) || ctx.variant.sku || '—'}
                         </div>
                       </div>
                     </div>
@@ -2547,6 +2734,21 @@ export const LabelDesignerView: React.FC = () => {
                       : isMultiRoll
                       ? `${cols * activeTemplate.widthMm + (cols - 1) * gapX}mm ${activeTemplate.heightMm}mm`
                       : 'A4 portrait';
+                    const additionalUnitIds = Array.from(
+                      new Set(batchContexts.filter((b) => b.isAdditionalUnit).map((b) => b.unitId))
+                    );
+                    logPrintJob({
+                      branchId: currentBranch.id,
+                      userName: currentUser.name,
+                      templateName: activeTemplate.name,
+                      language: 'ZPL',
+                      transport: 'BROWSER',
+                      totalLabels: expandedPrintableLabels.length,
+                      ...(additionalUnitIds.length > 0
+                        ? { unitId: additionalUnitIds[0], unitIds: additionalUnitIds }
+                        : {}),
+                      summary: `طباعة ${expandedPrintableLabels.length} ملصق (${labelPrintLayoutMode})`,
+                    });
                     printDocument(`ملصقات-${activeTemplate.name}`, {
                       target: labelsPrintRef.current,
                       pageSize,
